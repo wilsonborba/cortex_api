@@ -288,6 +288,19 @@ elif args[0]=='is-active':sys.exit(0 if args[-1] in pids else 1)
             hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in files))
         self.run_script('--activate', success=False)
 
+    def test_failed_activation_restores_previous_binary(self):
+        (self.repo / 'target/release').mkdir(parents=True)
+        binary = self.repo / 'target/release' / self.names[0]
+        binary.write_text('previous executable')
+        self.run_script('--prepare')
+        self.helper('systemctl', '''import sys
+if sys.argv[1:] and sys.argv[1]=='restart': sys.exit(1)
+''')
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(binary.read_text(), 'previous executable')
+
 
 if __name__ == '__main__':
     unittest.main()

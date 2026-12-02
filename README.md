@@ -29,8 +29,13 @@ explicit verified installer inputs and are not stored in the repository.
   versioned runtime, persistent weights and fixed service/control files. It
   adds the `prism` read group to the Cortex unit before restart, leaves
   `prism.service` disabled and stopped, and keeps Prism on-demand.
+  Prior `target/release/cortex-api` and unit files are backed up and restored
+  if activation or binary verification fails.
   Missing, changed or stale prepared artifacts are rejected before service changes.
   Run only in the coordinated deployment window.
+- `./scripts/uninstall.sh`: administrator step. Stops and removes only
+  `cortex-api.service` and `prism.service` registrations; `/opt/prism/`,
+  `/var/lib/prism/models/bonsai/`, `/etc/prism/`, and backups remain intact.
 
 Installation never migrates a database. Back up Hippo and stop both legacy APIs
 before its schema migration. The original annotated `v1.0.0` tag stays available
@@ -55,7 +60,8 @@ jailbreak detection guarantee is made. Missing model files fail closed.
 Bonsai 2.5 T1 is disabled by default. To enable it, set the service-only
 `CORTEX_BONSAI_ENABLED=true`; clients cannot choose a runtime endpoint or model
 file. The API starts one owned Prism `llama-server` on loopback when a T1 chat
-needs it, then stops it before local T0 inference or Whisper uses the GPU.
+needs it, stops it after `ollama_keep_alive` (`2m` default) of idle time,
+and stops it before local T0 inference or Whisper uses the GPU.
 Omitted model selection defaults to the evaluated AtomicChat uncensored profile;
 the official profile remains selectable. Both profiles use text-only native
 calls. On T1 image requests, one bounded call through the existing T0 vision
@@ -82,6 +88,20 @@ artifact hash before spawning the single fixed Prism command. Unknown profile
 IDs, mismatched artifacts, failed readiness checks, and disabled T1 selection
 fail closed. The accepted runtime server hash and complete bundled dependency
 inventory are pinned in `deploy/prism/runtime-manifest.json`.
+
+Host resource and fallback contract (RTX 4070 Laptop 8 GB, 16 GB host RAM):
+
+- Measured 8192 context (`q8_0` KV) peak VRAM used: `6154 MiB` (`1780 MiB` free)
+  for `bonsai25-uncensored` and non-MTP `bonsai25-official`; `6924 MiB`
+  (`1010 MiB` free) for MTP `bonsai25-official`.
+- Pre-launch GPU gate requires `>= 7600 MiB` free VRAM, `>= 4 GiB`
+  `MemAvailable`, zero foreign GPU compute processes, and an empty Ollama
+  `/api/ps` list under the host GPU lock. Never unload unrelated GPU workloads
+  without explicit administrator authorization.
+- Bounded fallback order if free VRAM is below threshold or MTP allocation fails:
+  use `bonsai25-uncensored` (or Official without MTP at `6154 MiB` measured),
+  then reduce context to `4096` (`6014 MiB` measured). Never infer fit or speed
+  from model file sizes alone; each fallback requires a separate bounded check.
 
 Plain labelled context is the default selected by the fixed real-model experiment.
 JSON and TOON remain configurable for model context. Service traffic stays JSON.
