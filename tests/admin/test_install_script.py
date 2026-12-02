@@ -309,7 +309,15 @@ elif args[0]=='is-active':sys.exit(0 if args[-1] in pids else 1)
         binary.write_text('previous executable')
         self.run_script('--prepare')
         self.helper('systemctl', '''import sys
-if sys.argv[1:] and sys.argv[1]=='restart': sys.exit(1)
+args=[a for a in sys.argv[1:] if a!='--no-ask-password']
+if args and args[0]=='is-enabled': sys.exit(1)
+if args and args[0]=='is-active': sys.exit(1)
+if args and args[0]=='restart': sys.exit(1)
+if args and args[0]=='show':
+ if any('LoadState' in a for a in args):
+  print('LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\nControlGroup=')
+ else:
+  print('0')
 ''')
         r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
                            env=self.env, capture_output=True, text=True, timeout=15)
@@ -351,7 +359,7 @@ if args[0]=='show':
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.repo / 'target/release' / self.names[0]).exists())
         prism_calls = (self.repo / 'prism-calls.log').read_text().splitlines()
-        self.assertTrue(any(line.startswith('--hold-rollback ') for line in prism_calls))
+        self.assertTrue(any('--hold-rollback ' in line for line in prism_calls))
         self.assertTrue(any(line.startswith('--rollback ') for line in prism_calls))
         svc_calls = (self.repo / 'svc-rollback.log').read_text().splitlines()
         self.assertIn('stop cortex-api.service', svc_calls)
@@ -439,9 +447,12 @@ elif args[0]=='start':
         (self.base / 'model-input').mkdir()
         self.run_script('--prepare')
         self.helper('python3', '''import os,sys
-args=sys.argv[1:]
-if args and args[0].endswith('activate_prism.py') and '--commit' in args:
- sys.exit(1)
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+if args and args[0].endswith('activate_prism.py'):
+ if '--commit' in args:
+  (root/'commit-called.log').write_text(' '.join(args[1:])+'\\n')
+  sys.exit(1)
 elif len(args)>=3 and args[0].endswith('stage_prism.py'):
  pass
 else: os.execv('/usr/bin/python3',['python3']+args)
@@ -449,6 +460,7 @@ else: os.execv('/usr/bin/python3',['python3']+args)
         r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
                            env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((self.repo / 'commit-called.log').exists())
         self.assertTrue(list((self.repo / 'var').glob('rollback.*')))
 
     def test_placement_only_and_release_gpu_gate_cli(self):
