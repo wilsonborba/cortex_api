@@ -301,7 +301,7 @@ class PrismActivationTests(unittest.TestCase):
         outside.mkdir()
         (self.host / "opt").mkdir()
         (self.host / "opt/prism").symlink_to(outside, target_is_directory=True)
-        with self.assertRaisesRegex(RuntimeError, "symlinked parent"):
+        with self.assertRaisesRegex(RuntimeError, "activation destination cannot be a symlink"):
             activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
         self.assertEqual([command[1:3] for command in self.commands], [["--no-ask-password", "show"]])
         self.assertEqual(list(outside.iterdir()), [])
@@ -796,6 +796,10 @@ class PrismActivationTests(unittest.TestCase):
 
         def runner(args, check=False, **kwargs):
             self.commands.append(list(args))
+            if args[:2] == ["getent", "passwd"]:
+                return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                return subprocess.CompletedProcess(args, 0, stdout="prism:x:123\n", stderr="")
             if args[:3] == ["systemctl", "--no-ask-password", "show"]:
                 return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
             if args == ["systemctl", "daemon-reload"] and entered_rollback:
