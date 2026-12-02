@@ -124,14 +124,12 @@ impl Drop for ActivityGuard {
         if !self.handled {
             let (remaining, target_epoch) = self.release_inner();
             if remaining == 0
-                && self.policy != KeepAlivePolicy::Forever
                 && let Some(supervisor) = &self.supervisor
             {
-                schedule_idle_stop(
+                let _ = spawn_tracked_stop(
                     std::time::Duration::ZERO,
-                    target_epoch,
+                    Some((target_epoch, self.queue.clone())),
                     std::sync::Arc::clone(&self.state),
-                    self.queue.clone(),
                     std::sync::Arc::clone(supervisor),
                 );
             }
@@ -173,44 +171,64 @@ fn parse_keep_alive_policy(raw: &str) -> KeepAlivePolicy {
     }
 }
 
-async fn run_bounded_stop(
-    idle: &IdleUnloadState,
-    supervisor: &dyn PrismProcessControl,
-) -> Result<(), DriverError> {
-    let res = match tokio::time::timeout(BOUNDED_STOP_TIMEOUT, supervisor.stop()).await {
-        Ok(inner) => inner,
-        Err(_) => Err(DriverError::Ollama),
-    };
-    idle.record_stop_result(res.is_ok());
-    if let Err(err) = res {
-        tracing::warn!(?err, "Owned Prism runtime stop failed");
-    }
-    res
-}
-
-fn schedule_idle_stop(
+fn spawn_tracked_stop(
     delay: std::time::Duration,
-    target_epoch: u64,
+    require_idle: Option<(u64, Scheduler)>,
     idle: std::sync::Arc<IdleUnloadState>,
-    queue: Scheduler,
     supervisor: std::sync::Arc<dyn PrismProcessControl>,
-) {
+) -> Option<tokio::task::JoinHandle<Result<(), DriverError>>> {
     if tokio::runtime::Handle::try_current().is_err() {
-        return;
+        idle.record_stop_result(false);
+        return None;
     }
-    tokio::spawn(async move {
+    if delay.is_zero() {
+        // Record unverified/pending stop synchronously before awaiting or spawning so caller
+        // cancellation preserves unclean stop state until the spawned task confirms Ok(()).
+        idle.record_stop_result(false);
+    }
+    Some(tokio::spawn(async move {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
-        }
-        if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
-            return;
+            if let Some((target_epoch, ref queue)) = require_idle
+                && (!idle.is_idle_at(target_epoch) || queue.waiting_count() > 0)
+            {
+                return Ok(());
+            }
+            idle.record_stop_result(false);
         }
         let _gate = idle.gate.lock().await;
-        if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
-            return;
+        if let Some((target_epoch, ref queue)) = require_idle
+            && (!idle.is_idle_at(target_epoch) || queue.waiting_count() > 0)
+        {
+            idle.record_stop_result(true);
+            return Ok(());
         }
-        let _ = run_bounded_stop(&idle, supervisor.as_ref()).await;
-    });
+        let res = match tokio::time::timeout(BOUNDED_STOP_TIMEOUT, supervisor.stop()).await {
+            Ok(inner) => inner,
+            Err(_) => Err(DriverError::Ollama),
+        };
+        idle.record_stop_result(res.is_ok());
+        if let Err(err) = res {
+            tracing::warn!(?err, "Owned Prism runtime stop failed");
+        }
+        res
+    }))
+}
+
+async fn stop_owned_runtime(
+    idle: &std::sync::Arc<IdleUnloadState>,
+    supervisor: &std::sync::Arc<dyn PrismProcessControl>,
+    require_idle: Option<(u64, Scheduler)>,
+) -> Result<(), DriverError> {
+    let Some(handle) = spawn_tracked_stop(
+        std::time::Duration::ZERO,
+        require_idle,
+        std::sync::Arc::clone(idle),
+        std::sync::Arc::clone(supervisor),
+    ) else {
+        return Err(DriverError::Ollama);
+    };
+    handle.await.unwrap_or(Err(DriverError::Ollama))
 }
 
 async fn finish_idle_lifecycle(
@@ -225,28 +243,20 @@ async fn finish_idle_lifecycle(
     };
     match policy {
         KeepAlivePolicy::Immediate => {
-            if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
-                return Ok(());
-            }
-            let _gate = idle.gate.lock().await;
-            if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
-                return Ok(());
-            }
-            run_bounded_stop(&idle, supervisor.as_ref()).await
+            stop_owned_runtime(&idle, &supervisor, Some((target_epoch, queue))).await
         }
         KeepAlivePolicy::After(delay) => {
-            schedule_idle_stop(delay, target_epoch, idle, queue, supervisor);
+            let _ = spawn_tracked_stop(delay, Some((target_epoch, queue)), idle, supervisor);
             Ok(())
         }
         KeepAlivePolicy::Invalid => {
             tracing::warn!(
                 "Invalid keep-alive configuration for Prism; falling back to bounded default"
             );
-            schedule_idle_stop(
+            let _ = spawn_tracked_stop(
                 DEFAULT_KEEP_ALIVE_IDLE,
-                target_epoch,
+                Some((target_epoch, queue)),
                 idle,
-                queue,
                 supervisor,
             );
             Ok(())
@@ -477,7 +487,7 @@ impl Prism {
             if let Err(error) = ready {
                 activity.mark_handled();
                 if let Some(supervisor) = &self.supervisor {
-                    run_bounded_stop(&self.idle, supervisor.as_ref()).await?;
+                    stop_owned_runtime(&self.idle, supervisor, None).await?;
                 }
                 return Err(error);
             }
@@ -762,7 +772,7 @@ impl Prism {
                 Err(error) => {
                     activity.mark_handled();
                     if let Some(supervisor) = &self.supervisor {
-                        run_bounded_stop(&self.idle, supervisor.as_ref()).await?;
+                        stop_owned_runtime(&self.idle, supervisor, None).await?;
                     }
                     return Err(error);
                 }
@@ -773,7 +783,7 @@ impl Prism {
                 && let Some(supervisor) = &self.supervisor
             {
                 stopped_on_error = true;
-                if run_bounded_stop(&self.idle, supervisor.as_ref())
+                if stop_owned_runtime(&self.idle, supervisor, None)
                     .await
                     .is_err()
                 {
@@ -1747,11 +1757,10 @@ mod tests {
         );
         let (remaining, epoch1) = g1.finish();
         assert_eq!(remaining, 0);
-        schedule_idle_stop(
+        let _ = spawn_tracked_stop(
             std::time::Duration::from_millis(30),
-            epoch1,
+            Some((epoch1, queue.clone())),
             Arc::clone(&state),
-            queue.clone(),
             Arc::clone(&sup_dyn),
         );
 
@@ -1767,11 +1776,10 @@ mod tests {
         );
 
         let (_, epoch2) = g2.finish();
-        schedule_idle_stop(
+        let _ = spawn_tracked_stop(
             std::time::Duration::from_millis(20),
-            epoch2,
+            Some((epoch2, queue.clone())),
             Arc::clone(&state),
-            queue,
             sup_dyn,
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1928,5 +1936,138 @@ mod tests {
             1
         );
         server.await.unwrap();
+    }
+
+    struct BlockingStopProcessControl {
+        stops: std::sync::atomic::AtomicUsize,
+        fail_stop: bool,
+        entered_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl BlockingStopProcessControl {
+        fn new(
+            fail_stop: bool,
+        ) -> (
+            Arc<Self>,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            (
+                Arc::new(Self {
+                    stops: std::sync::atomic::AtomicUsize::new(0),
+                    fail_stop,
+                    entered_tx: tokio::sync::Mutex::new(Some(entered_tx)),
+                    release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+                }),
+                entered_rx,
+                release_tx,
+            )
+        }
+    }
+
+    impl PrismProcessControl for BlockingStopProcessControl {
+        fn ensure<'a>(
+            &'a self,
+            _: &'a Config,
+            _: ModelProfile,
+            _: &'a mut watch::Receiver<bool>,
+        ) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop<'a>(&'a self) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async move {
+                if let Some(tx) = self.entered_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_stop {
+                    Err(DriverError::Ollama)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn is_running<'a>(&'a self, _: ModelProfile) -> Pending<'a, Result<bool, DriverError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn final_stop_await_drop_still_completes_or_preserves_failure() {
+        // Case A: zero keep-alive stop continues to completion even if caller drops during await.
+        let (base_ok, server_ok) = spawn_ready_chat_server(false).await;
+        let queue_ok = Scheduler::new(Arc::new(EmptyLedger));
+        let (sup_ok, entered_ok, release_ok) = BlockingStopProcessControl::new(false);
+        let prism_ok = Arc::new(Prism::managed(
+            Config {
+                prism_url: base_ok,
+                bonsai_enabled: true,
+                ollama_keep_alive: "0".into(),
+                ..Config::default()
+            },
+            queue_ok,
+            sup_ok.clone(),
+        ));
+        let output = test_output();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let mut fut_ok = Box::pin(prism_ok.call(&output, input(), events, cancel));
+        tokio::select! {
+            res = &mut fut_ok => panic!("zero stop returned before unblock: {res:?}"),
+            _ = entered_ok => {}
+        }
+        assert!(prism_ok.last_idle_stop_failed());
+        drop(fut_ok);
+        let _ = release_ok.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(sup_ok.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!prism_ok.last_idle_stop_failed());
+        server_ok.await.unwrap();
+
+        // Case B: error-path stop continues after caller drop and preserves failed stop state.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_err = format!("http://{}", listener.local_addr().unwrap());
+        let server_err = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = request(&mut stream).await;
+            reply(
+                &mut stream,
+                "500 Internal Server Error",
+                "text/plain",
+                b"err",
+            )
+            .await;
+        });
+        let queue_err = Scheduler::new(Arc::new(EmptyLedger));
+        let (sup_err, entered_err, release_err) = BlockingStopProcessControl::new(true);
+        let prism_err = Arc::new(Prism::managed(
+            Config {
+                prism_url: base_err,
+                bonsai_enabled: true,
+                ollama_keep_alive: "2m".into(),
+                ..Config::default()
+            },
+            queue_err,
+            sup_err.clone(),
+        ));
+        let (events2, _rx2) = mpsc::unbounded_channel();
+        let (_cancel_tx2, cancel2) = watch::channel(false);
+        let mut fut_err = Box::pin(prism_err.call(&output, input(), events2, cancel2));
+        tokio::select! {
+            res = &mut fut_err => panic!("error stop returned before unblock: {res:?}"),
+            _ = entered_err => {}
+        }
+        drop(fut_err);
+        let _ = release_err.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(sup_err.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(prism_err.last_idle_stop_failed());
+        server_err.await.unwrap();
     }
 }

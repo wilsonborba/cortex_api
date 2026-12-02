@@ -355,6 +355,102 @@ else: os.execv('/usr/bin/python3',['python3']+args)
         logged = (self.repo / 'check-user.log').read_text()
         self.assertIn('--cortex-user ', logged)
 
+    def test_preflight_failure_after_stopping_active_cortex_rolls_back(self):
+        (self.repo / 'target/release').mkdir(parents=True)
+        prior_bin = self.repo / 'target/release' / self.names[0]
+        prior_bin.write_bytes(Path('/bin/sleep').read_bytes() + b'prior')
+        prior_bin.chmod(0o755)
+        unit_dir = self.repo / 'var/existing-unit'
+        unit_dir.mkdir(parents=True)
+        (unit_dir / 'cortex-api.service').write_text('[Unit]\nDescription=Prior\n')
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+args=sys.argv[1:]
+if args and args[0].endswith('activate_prism.py') and '--preflight' in args:
+ sys.exit(1)
+elif len(args)>=3 and args[0].endswith('stage_prism.py'):
+ pass
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        self.helper('systemctl', '''import json,os,signal,subprocess,sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:];state=root/'pids.json'
+pids=json.loads(state.read_text()) if state.exists() else {}
+with (root/'preflight-svc.log').open('a') as f:f.write(' '.join(args)+'\\n')
+if args[0]=='is-enabled': print('enabled'); sys.exit(0)
+if args[0]=='is-active': sys.exit(0 if args[-1] in pids else 1)
+if args[0]=='show': print(pids.get(args[1],0))
+if args[0]=='stop':
+ pid=pids.pop(args[1],0)
+ if pid:
+  try: os.kill(pid,signal.SIGTERM)
+  except ProcessLookupError: pass
+ state.write_text(json.dumps(pids))
+elif args[0]=='start':
+ p=subprocess.Popen([str(root/'target/release/cortex-api'),'60'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+ pids[args[1]]=p.pid
+ state.write_text(json.dumps(pids))
+''')
+        # Pretend prior cortex-api.service is running on disk via pids.json.
+        (self.repo / 'pids.json').write_text(json.dumps({'cortex-api.service': 0}))
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        svc = (self.repo / 'preflight-svc.log').read_text().splitlines()
+        self.assertIn('stop cortex-api.service', svc)
+        self.assertEqual(prior_bin.read_bytes(), Path('/bin/sleep').read_bytes() + b'prior')
+
+    def test_commit_failure_preserves_rollback_directory(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+args=sys.argv[1:]
+if args and args[0].endswith('activate_prism.py') and '--commit' in args:
+ sys.exit(1)
+elif len(args)>=3 and args[0].endswith('stage_prism.py'):
+ pass
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(list((self.repo / 'var').glob('rollback.*')))
+
+    def test_placement_only_and_release_gpu_gate_cli(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+if args and args[0].endswith('activate_prism.py'):
+ with (root/'gate.log').open('a') as f:f.write(' '.join(args[1:])+'\\n')
+elif len(args)>=3 and args[0].endswith('stage_prism.py'):
+ pass
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        r1 = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate', '--placement-only'],
+                            env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        r2 = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--release-gpu-gate'],
+                            env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        gate_log = (self.repo / 'gate.log').read_text().splitlines()
+        self.assertTrue(any('--placement-only' in line for line in gate_log))
+        self.assertIn('--release-gpu-hold', gate_log)
+
 
 if __name__ == '__main__':
     unittest.main()

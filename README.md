@@ -25,17 +25,19 @@ explicit verified installer inputs and are not stored in the repository.
   symlink targets, lengths and SHA-256 values are recorded in
   `deploy/prism/runtime-manifest.json`; invalid or incomplete bundles fail closed.
 - `./scripts/install.sh --check`: verify staged artifact hashes and source files.
-- `./scripts/install.sh --activate`: administrator step. Installs the staged
-  binaries before restart, then verifies each running executable hash.
-  If Prism artifacts are staged, this installs its dedicated service account,
-  versioned runtime, persistent weights and fixed service/control files. It
-  adds the `prism` read group to the Cortex unit before restart, leaves
-  `prism.service` disabled and stopped, and keeps Prism on-demand.
-  Prior `target/release/cortex-api`, unit files, enabled/active state, and held
-  Prism rollback state are restored (and newly created artifacts removed) if
-  activation or running binary verification fails.
+- `./scripts/install.sh --activate [--placement-only]`: administrator step.
+  Installs the staged binaries before restart, then verifies each running
+  executable hash. With `--placement-only`, places files and installs
+  `/etc/prism/gpu-validation-hold` plus `80-gpu-validation-hold.conf` so
+  `prism.service` stays blocked from starting GPU workloads until Root runs
+  `./scripts/install.sh --release-gpu-gate`. Prior `target/release/cortex-api`,
+  unit files/symlinks, enabled/masked/active state, and held Prism rollback
+  state are restored (and newly created artifacts/links removed) if activation,
+  signals, or verification fails; incomplete rollbacks preserve recovery state.
   Missing, changed or stale prepared artifacts are rejected before service changes.
   Run only in the coordinated deployment window.
+- `./scripts/install.sh --release-gpu-gate`: administrator step. Verifies empty
+  `prism.service` cgroup/quiescence and removes the placement GPU hold drop-in.
 - `./scripts/uninstall.sh`: administrator step. Stops and removes only
   `cortex-api.service` and `prism.service` registrations; `/opt/prism/`,
   `/var/lib/prism/models/bonsai/`, `/etc/prism/`, and backups remain intact.

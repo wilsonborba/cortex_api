@@ -4,14 +4,36 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root=$(pwd)
 mode=${1:---prepare}
-case "$mode" in --prepare|--check|--activate) ;; *) printf 'Use install.sh [--prepare|--check|--activate]\n' >&2; exit 1;; esac
-if [ "$mode" = --activate ] && [ "$(id -u)" != 0 ]; then
+placement_only=false
+case "$mode" in
+  --prepare|--check|--release-gpu-gate)
+    if [ "$#" -gt 1 ]; then printf 'Unexpected argument for %s.\n' "$mode" >&2; exit 1; fi
+    ;;
+  --activate)
+    if [ "${2:-}" = --placement-only ]; then
+      placement_only=true
+      if [ "$#" -gt 2 ]; then printf 'Use install.sh [--prepare|--check|--activate [--placement-only]|--release-gpu-gate]\n' >&2; exit 1; fi
+    elif [ "$#" -gt 1 ]; then
+      printf 'Use install.sh [--prepare|--check|--activate [--placement-only]|--release-gpu-gate]\n' >&2; exit 1;
+    fi
+    ;;
+  *)
+    printf 'Use install.sh [--prepare|--check|--activate [--placement-only]|--release-gpu-gate]\n' >&2
+    exit 1
+    ;;
+esac
+if { [ "$mode" = --activate ] || [ "$mode" = --release-gpu-gate ]; } && [ "$(id -u)" != 0 ]; then
   printf 'Administrator rights are required to activate the system services.\n' >&2
   exit 1
 fi
 mkdir -p var
 exec 9>var/deploy.lock
 flock -n 9 || { printf 'Another deployment is in progress.\n' >&2; exit 1; }
+if [ "$mode" = --release-gpu-gate ]; then
+  python3 scripts/activate_prism.py --release-gpu-hold
+  printf 'Prism GPU validation gate released.\n'
+  exit 0
+fi
 binaries=(cortex-api)
 units=(cortex-api)
 prism_enabled=false
@@ -121,33 +143,67 @@ if [ "$mode" = --check ]; then
   exit 0
 fi
 rollback_dir=$(mktemp -d "$root/var/rollback.XXXXXX")
+tx_dirty=false
+tx_committed=false
+rollback_ok=false
+rollback_preserved=false
 prism_held=false
 binaries_written=false
 units_written=false
-cleanup_rollback() { rm -rf "$rollback_dir"; }
+units_enabled=false
+cleanup_rollback() {
+  if [ "$tx_committed" = true ] || [ "$rollback_ok" = true ] || { [ "$tx_dirty" = false ] && [ "$rollback_preserved" != true ]; }; then
+    rm -rf "$rollback_dir"
+  else
+    printf 'Preserving rollback recovery directory: %s\n' "$rollback_dir" >&2
+  fi
+}
 trap cleanup_rollback EXIT
 
-declare -A prior_bin_exists prior_bin_sha prior_unit_exists prior_enabled prior_active
+declare -A prior_bin_exists prior_bin_sha prior_unit_kind prior_unit_target prior_unit_meta prior_enabled prior_active
 for binary in "${binaries[@]}"; do
   if [ -f "target/release/$binary" ] && [ ! -L "target/release/$binary" ]; then
     prior_bin_exists["$binary"]=true
     prior_bin_sha["$binary"]=$(sha256sum "target/release/$binary" | cut -d ' ' -f1)
     cp -p "target/release/$binary" "$rollback_dir/$binary"
+  elif [ -L "target/release/$binary" ] || [ -e "target/release/$binary" ]; then
+    printf 'Unsupported existing binary path type: target/release/%s\n' "$binary" >&2
+    exit 1
   else
     prior_bin_exists["$binary"]=false
   fi
 done
 for unit in "${units[@]}"; do
-  if [ -f "/etc/systemd/system/$unit.service" ]; then
-    prior_unit_exists["$unit"]=true
-    cp -p "/etc/systemd/system/$unit.service" "$rollback_dir/$unit.service"
+  unit_path="/etc/systemd/system/$unit.service"
+  if [ -L "$unit_path" ]; then
+    prior_unit_kind["$unit"]=symlink
+    prior_unit_target["$unit"]=$(readlink "$unit_path")
+  elif [ -f "$unit_path" ]; then
+    prior_unit_kind["$unit"]=file
+    prior_unit_meta["$unit"]=$(stat -c '%a:%u:%g' "$unit_path")
+    cp -p "$unit_path" "$rollback_dir/$unit.service"
+  elif [ -e "$unit_path" ]; then
+    printf 'Unsupported existing systemd unit path type: %s\n' "$unit_path" >&2
+    exit 1
   else
-    prior_unit_exists["$unit"]=false
+    prior_unit_kind["$unit"]=absent
   fi
   enabled_state=$(systemctl is-enabled "$unit.service" 2>/dev/null || true)
   case "$enabled_state" in
-    enabled|enabled-runtime|disabled|masked|static|indirect) prior_enabled["$unit"]=$enabled_state ;;
-    *) prior_enabled["$unit"]=absent ;;
+    enabled|disabled|static|masked) prior_enabled["$unit"]=$enabled_state ;;
+    ""|not-found)
+      if [ "${prior_unit_kind[$unit]}" = symlink ] && [ "${prior_unit_target[$unit]}" = "/dev/null" ]; then
+        prior_enabled["$unit"]=masked
+      elif [ "${prior_unit_kind[$unit]}" = absent ]; then
+        prior_enabled["$unit"]=absent
+      else
+        prior_enabled["$unit"]=disabled
+      fi
+      ;;
+    *)
+      printf 'Unsupported initial systemd state for %s.service: %s\n' "$unit" "$enabled_state" >&2
+      exit 1
+      ;;
   esac
   if systemctl is-active --quiet "$unit.service" 2>/dev/null; then
     prior_active["$unit"]=active
@@ -170,9 +226,36 @@ verify_unit_exe() {
   return 1
 }
 
+verify_unit_stopped() {
+  local unit=$1
+  local attempt pid
+  for attempt in {1..30}; do
+    if ! systemctl is-active --quiet "$unit.service" 2>/dev/null; then
+      pid=$(systemctl show "$unit.service" --property=MainPID --value 2>/dev/null || echo 0)
+      if [ -z "$pid" ] || [ "$pid" = 0 ]; then
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
 rollback_cortex() {
-  local restore_ok=true binary unit
+  local restore_ok=true binary unit mode_bits owner_uid owner_gid unit_path
   systemctl stop "${units[@]/%/.service}" || true
+  for unit in "${units[@]}"; do
+    if ! verify_unit_stopped "$unit"; then
+      restore_ok=false
+    fi
+  done
+  if [ "$units_enabled" = true ]; then
+    for unit in "${units[@]}"; do
+      if [ "${prior_enabled[$unit]}" != enabled ]; then
+        systemctl disable "$unit.service" || restore_ok=false
+      fi
+    done
+  fi
   if [ "$binaries_written" = true ]; then
     for binary in "${binaries[@]}"; do
       if [ "${prior_bin_exists[$binary]}" = true ]; then
@@ -188,70 +271,113 @@ rollback_cortex() {
   fi
   if [ "$units_written" = true ]; then
     for unit in "${units[@]}"; do
-      if [ "${prior_unit_exists[$unit]}" = true ]; then
-        install -m 644 "$rollback_dir/$unit.service" "/etc/systemd/system/$unit.service" || restore_ok=false
-      else
-        rm -f "/etc/systemd/system/$unit.service"
-      fi
+      unit_path="/etc/systemd/system/$unit.service"
+      case "${prior_unit_kind[$unit]}" in
+        file)
+          IFS=: read -r mode_bits owner_uid owner_gid <<< "${prior_unit_meta[$unit]}"
+          rm -f "$unit_path"
+          install -m "$mode_bits" -o "$owner_uid" -g "$owner_gid" "$rollback_dir/$unit.service" "$unit_path" || restore_ok=false
+          ;;
+        symlink)
+          rm -f "$unit_path"
+          ln -s "${prior_unit_target[$unit]}" "$unit_path" || restore_ok=false
+          ;;
+        absent)
+          rm -f "$unit_path"
+          ;;
+      esac
     done
   fi
   if [ "$prism_held" = true ]; then
-    python3 scripts/activate_prism.py --rollback "$rollback_dir/prism" || restore_ok=false
+    if python3 scripts/activate_prism.py --rollback "$rollback_dir/prism"; then
+      prism_held=false
+    else
+      restore_ok=false
+    fi
   fi
   systemctl daemon-reload || restore_ok=false
   for unit in "${units[@]}"; do
-    case "${prior_enabled[$unit]}" in
-      enabled) systemctl enable "$unit.service" || restore_ok=false ;;
-      disabled) systemctl disable "$unit.service" || restore_ok=false ;;
-    esac
+    if [ "${prior_enabled[$unit]}" = enabled ]; then
+      systemctl enable "$unit.service" || restore_ok=false
+    fi
   done
   for index in "${!units[@]}"; do
     unit=${units[$index]}
     binary=${binaries[$index]}
-    if [ "${prior_active[$unit]}" = active ] && [ "${prior_unit_exists[$unit]}" = true ] && [ "${prior_bin_exists[$unit]}" = true ]; then
+    if [ "${prior_active[$unit]}" = active ] && [ "${prior_unit_kind[$unit]}" != absent ] && [ "${prior_bin_exists[$unit]}" = true ]; then
       if ! systemctl start "$unit.service" || ! verify_unit_exe "$unit" "${prior_bin_sha[$unit]}"; then
         restore_ok=false
       fi
     fi
   done
-  if [ "$restore_ok" != true ]; then
-    printf 'Activation rollback was incomplete; inspect owned unit and binary state.\n' >&2
+  if [ "$restore_ok" = true ]; then
+    rollback_ok=true
+    return 0
   fi
+  rollback_preserved=true
+  printf 'Activation rollback was incomplete; inspect owned unit and binary state.\n' >&2
+  return 1
 }
+
+fail_and_rollback() {
+  local reason=$1
+  printf '%s\n' "$reason" >&2
+  rollback_cortex || true
+  exit 1
+}
+
+tx_dirty=true
+trap 'fail_and_rollback "Activation interrupted by signal."' INT TERM HUP
 
 if [ -d var/deploy/prism ]; then
   for unit in "${units[@]}"; do
     if [ "${prior_active[$unit]}" = active ]; then
-      systemctl stop "$unit.service" || { rollback_cortex; exit 1; }
+      systemctl stop "$unit.service" || fail_and_rollback "Failed to stop active $unit.service before Prism placement."
     fi
   done
-  python3 scripts/activate_prism.py --preflight
-  python3 scripts/activate_prism.py --cortex-user "$expected_cortex_user" --hold-rollback "$rollback_dir/prism" var/deploy/prism
+  python3 scripts/activate_prism.py --preflight || fail_and_rollback "Prism service preflight failed."
+  prism_activate_args=(--cortex-user "$expected_cortex_user" --hold-rollback "$rollback_dir/prism")
+  if [ "$placement_only" = true ]; then
+    prism_activate_args+=(--placement-only)
+  fi
   prism_held=true
+  python3 scripts/activate_prism.py "${prism_activate_args[@]}" var/deploy/prism || {
+    prism_held=false
+    fail_and_rollback "Prism activation failed."
+  }
 fi
 mkdir -p target/release
 binaries_written=true
 for binary in "${binaries[@]}"; do
-  install -m 755 "var/deploy/$binary" "target/release/$binary.new" || { rollback_cortex; exit 1; }
-  mv -f "target/release/$binary.new" "target/release/$binary" || { rollback_cortex; exit 1; }
+  install -m 755 "var/deploy/$binary" "target/release/$binary.new" || fail_and_rollback "Failed to stage $binary binary."
+  mv -f "target/release/$binary.new" "target/release/$binary" || fail_and_rollback "Failed to install $binary binary."
 done
 units_written=true
 for unit in "${units[@]}"; do
-  install -m 644 "var/deploy/$unit.service" "/etc/systemd/system/$unit.service" || { rollback_cortex; exit 1; }
+  install -m 644 "var/deploy/$unit.service" "/etc/systemd/system/$unit.service" || fail_and_rollback "Failed to install $unit.service."
 done
-systemctl daemon-reload || { rollback_cortex; exit 1; }
-for unit in "${units[@]}"; do systemctl enable "$unit.service" || { rollback_cortex; exit 1; }; done
-systemctl restart "${units[@]/%/.service}" || { rollback_cortex; exit 1; }
+systemctl daemon-reload || fail_and_rollback "systemctl daemon-reload failed."
+units_enabled=true
+for unit in "${units[@]}"; do
+  systemctl enable "$unit.service" || fail_and_rollback "Failed to enable $unit.service."
+done
+systemctl restart "${units[@]/%/.service}" || fail_and_rollback "Failed to restart Cortex service."
 for index in "${!units[@]}"; do
   unit=${units[$index]}
   binary=${binaries[$index]}
   expected=$(sha256sum "var/deploy/$binary" | cut -d ' ' -f1)
   if ! verify_unit_exe "$unit" "$expected"; then
-    rollback_cortex
-    printf 'Running binary verification failed for %s.\n' "$unit.service" >&2; exit 1
+    fail_and_rollback "Running binary verification failed for $unit.service."
   fi
 done
 if [ "$prism_held" = true ]; then
-  python3 scripts/activate_prism.py --commit "$rollback_dir/prism"
+  if ! python3 scripts/activate_prism.py --commit "$rollback_dir/prism"; then
+    rollback_preserved=true
+    printf 'Prism commit failed; preserving rollback directory %s\n' "$rollback_dir" >&2
+    exit 1
+  fi
+  prism_held=false
 fi
+tx_committed=true
+trap - INT TERM HUP
 printf 'Services are active and run the prepared release binaries.\n'

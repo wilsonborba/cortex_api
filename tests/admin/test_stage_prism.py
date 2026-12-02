@@ -462,19 +462,95 @@ class PrismActivationTests(unittest.TestCase):
                 self.group_output,
                 hold_dir=hold_dir,
             )
-        activator.commit_held(hold_dir)
+        activator.commit_held(hold_dir, self.command_runner())
         self.assertFalse(hold_dir.exists())
         self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
 
     def test_nonempty_prism_cgroup_with_main_pid_zero_refuses_before_mutation(self):
-        cgroup_procs = self.host / "sys/fs/cgroup/system.slice/prism.service/cgroup.procs"
-        cgroup_procs.parent.mkdir(parents=True)
-        cgroup_procs.write_text("4321\n")
+        cgroup_dir = self.host / "sys/fs/cgroup/system.slice/prism.service"
+        cgroup_dir.mkdir(parents=True)
+        (cgroup_dir / "cgroup.events").write_text("populated 0\n")
+        (cgroup_dir / "cgroup.procs").write_text("4321\n")
         with self.assertRaisesRegex(RuntimeError, "not empty"):
             activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
         self.assertEqual(len(self.commands), 1)
         self.assertFalse((self.host / "opt/prism").exists())
         self.assertFalse((self.host / "run/prism-activation.fence").exists())
+
+    def test_nested_descendant_cgroup_with_empty_top_procs_refuses(self):
+        cgroup_dir = self.host / "sys/fs/cgroup/system.slice/prism.service"
+        child_dir = cgroup_dir / "worker"
+        child_dir.mkdir(parents=True)
+        (cgroup_dir / "cgroup.events").write_text("populated 1\n")
+        (cgroup_dir / "cgroup.procs").write_text("")
+        (child_dir / "cgroup.procs").write_text("999\n")
+        with self.assertRaisesRegex(RuntimeError, "populated"):
+            activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
+        self.assertEqual(len(self.commands), 1)
+
+    def test_missing_cgroup_events_on_existing_cgroup_refuses(self):
+        cgroup_dir = self.host / "sys/fs/cgroup/system.slice/prism.service"
+        cgroup_dir.mkdir(parents=True)
+        (cgroup_dir / "cgroup.procs").write_text("")
+        with self.assertRaisesRegex(RuntimeError, "cgroup.events"):
+            activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
+
+    def test_existing_fence_collision_refuses_and_disarm_refuses_foreign_token(self):
+        fence_file = self.host / "run/prism-activation.fence"
+        fence_file.parent.mkdir(parents=True)
+        fence_file.write_text("token=foreign\n")
+        with self.assertRaisesRegex(RuntimeError, "existing Prism activation fence"):
+            activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
+        with self.assertRaisesRegex(RuntimeError, "foreign Prism activation fence"):
+            activator.StartupFence(self.host, token="ours").disarm(self.command_runner())
+        self.assertEqual(fence_file.read_text(), "token=foreign\n")
+
+    def test_failed_rollback_held_preserves_hold_dir_and_fence(self):
+        hold_dir = self.root / "held-preserve"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        with unittest.mock.patch.object(activator.Transaction, "rollback", side_effect=OSError("disk err")):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+    def test_commit_held_failure_preserves_hold_dir(self):
+        hold_dir = self.root / "held-commit-fail"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        with self.assertRaises(subprocess.CalledProcessError):
+            activator.commit_held(hold_dir, self.command_runner(fail_on="systemctl"))
+        self.assertTrue((hold_dir / "state.json").is_file())
+
+    def test_placement_only_sets_and_releases_gpu_hold(self):
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                placement_only=True,
+            )
+        marker = self.host / "etc/prism/gpu-validation-hold"
+        dropin = self.host / "etc/systemd/system/prism.service.d/80-gpu-validation-hold.conf"
+        self.assertTrue(marker.is_file())
+        self.assertIn(f"ConditionPathExists=!{marker}", dropin.read_text())
+        activator.release_gpu_hold(self.host, self.command_runner())
+        self.assertFalse(marker.exists())
+        self.assertFalse(dropin.exists())
 
     def test_start_racing_placement_triggers_rollback_and_cleans_or_retains_fence(self):
         (self.host / "opt/prism/releases").mkdir(parents=True)
