@@ -72,6 +72,10 @@ pub trait SystemdRunner: Send + Sync {
     fn show_unit<'a>(&'a self, unit: &'a str) -> Pending<'a, Result<UnitStatus, DriverError>>;
 }
 
+/// Exceeds `prism.service` `TimeoutStopSec=30` so synchronous `systemctl stop`
+/// does not time out while systemd finishes stopping the CUDA process.
+pub const DEFAULT_SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(35);
+
 pub struct SystemctlRunner {
     systemctl_path: std::path::PathBuf,
     timeout: Duration,
@@ -81,7 +85,7 @@ impl Default for SystemctlRunner {
     fn default() -> Self {
         Self {
             systemctl_path: std::path::PathBuf::from("/usr/bin/systemctl"),
-            timeout: Duration::from_secs(15),
+            timeout: DEFAULT_SYSTEMCTL_TIMEOUT,
         }
     }
 }
@@ -94,7 +98,7 @@ impl SystemctlRunner {
     pub fn with_path(path: std::path::PathBuf) -> Self {
         Self {
             systemctl_path: path,
-            timeout: Duration::from_secs(15),
+            timeout: DEFAULT_SYSTEMCTL_TIMEOUT,
         }
     }
 
@@ -2848,5 +2852,15 @@ InvocationID=
                 name
             );
         }
+    }
+
+    #[test]
+    fn systemctl_runner_timeout_exceeds_service_stop_budget() {
+        let runner = SystemctlRunner::default();
+        assert!(runner.timeout > Duration::from_secs(30));
+        assert_eq!(
+            SystemctlRunner::with_path(std::path::PathBuf::from("/usr/bin/systemctl")).timeout,
+            runner.timeout
+        );
     }
 }

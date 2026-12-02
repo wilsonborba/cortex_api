@@ -33,12 +33,111 @@ pub trait PrismProcessControl: Send + Sync {
     ) -> Pending<'a, Result<bool, DriverError>>;
 }
 
+#[derive(Default)]
+struct IdleUnloadState {
+    in_flight: std::sync::atomic::AtomicUsize,
+    epoch: std::sync::atomic::AtomicU64,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl IdleUnloadState {
+    fn enter(self: &std::sync::Arc<Self>) -> ActivityGuard {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ActivityGuard {
+            state: std::sync::Arc::clone(self),
+            released: false,
+        }
+    }
+
+    fn is_idle_at(&self, target_epoch: u64) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == target_epoch
+    }
+}
+
+struct ActivityGuard {
+    state: std::sync::Arc<IdleUnloadState>,
+    released: bool,
+}
+
+impl ActivityGuard {
+    fn finish(mut self) -> (usize, u64) {
+        self.released = true;
+        self.release_inner()
+    }
+
+    fn release_inner(&self) -> (usize, u64) {
+        let prev = self
+            .state
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let epoch = self
+            .state
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        (prev.saturating_sub(1), epoch)
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.release_inner();
+        }
+    }
+}
+
+fn parse_keep_alive_duration(raw: &str) -> Option<std::time::Duration> {
+    let trimmed = raw.trim();
+    let (digits, unit_ms) = if let Some(v) = trimmed.strip_suffix("ms") {
+        (v, 1u64)
+    } else if let Some(v) = trimmed.strip_suffix('s') {
+        (v, 1_000u64)
+    } else if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60_000u64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600_000u64)
+    } else {
+        (trimmed, 1_000u64)
+    };
+    let amount = digits.trim().parse::<u64>().ok()?;
+    let millis = amount.checked_mul(unit_ms)?;
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}
+
+fn schedule_idle_stop(
+    delay: std::time::Duration,
+    target_epoch: u64,
+    idle: std::sync::Arc<IdleUnloadState>,
+    queue: Scheduler,
+    supervisor: std::sync::Arc<dyn PrismProcessControl>,
+) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
+            return;
+        }
+        let _gate = idle.gate.lock().await;
+        if !idle.is_idle_at(target_epoch) || queue.waiting_count() > 0 {
+            return;
+        }
+        let _ = supervisor.stop().await;
+    });
+}
+
 #[derive(Clone)]
 pub struct Prism {
     client: reqwest::Client,
     queue: Scheduler,
     config: Config,
     supervisor: Option<std::sync::Arc<dyn PrismProcessControl>>,
+    idle: std::sync::Arc<IdleUnloadState>,
 }
 
 struct GeneratedAnswer {
@@ -95,6 +194,7 @@ impl Prism {
             queue,
             config,
             supervisor: None,
+            idle: std::sync::Arc::new(IdleUnloadState::default()),
         }
     }
 
@@ -193,6 +293,8 @@ impl Prism {
                     p = self.queue.acquire(output.actor.clone(), output.output_id) => p.map_err(DriverError::Queue)?,
                 },
             };
+            let activity = self.idle.enter();
+            drop(self.idle.gate.lock().await);
             let profile = output.profile();
             if let Some(supervisor) = &self.supervisor {
                 let _ = events.send(DriverEvent::ModelLoading {
@@ -567,6 +669,22 @@ impl Prism {
                 })?;
             let inspection = (input.role == "answer")
                 .then(|| inspection.finish(output.model_id(), &text, probabilities));
+            let (remaining, target_epoch) = activity.finish();
+            if error.is_none()
+                && remaining == 0
+                && let (Some(supervisor), Some(delay)) = (
+                    &self.supervisor,
+                    parse_keep_alive_duration(&self.config.ollama_keep_alive),
+                )
+            {
+                schedule_idle_stop(
+                    delay,
+                    target_epoch,
+                    std::sync::Arc::clone(&self.idle),
+                    self.queue.clone(),
+                    std::sync::Arc::clone(supervisor),
+                );
+            }
             Ok(CallOutcome {
                 inspection,
                 text,
@@ -1323,5 +1441,66 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Err(DriverError::Cancelled)));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_keep_alive_duration_handles_ollama_units() {
+        assert_eq!(
+            parse_keep_alive_duration("2m"),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_keep_alive_duration("45s"),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_keep_alive_duration("50ms"),
+            Some(std::time::Duration::from_millis(50))
+        );
+        assert_eq!(parse_keep_alive_duration("0"), None);
+        assert_eq!(parse_keep_alive_duration("0s"), None);
+        assert_eq!(parse_keep_alive_duration("bad"), None);
+    }
+
+    #[tokio::test]
+    async fn idle_stop_fires_only_when_epoch_remains_unchanged() {
+        let state = Arc::new(IdleUnloadState::default());
+        let ledger = Arc::new(EmptyLedger);
+        let queue = Scheduler::new(ledger);
+        let supervisor = Arc::new(FakeProcessControl {
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let g1 = state.enter();
+        let (remaining, epoch1) = g1.finish();
+        assert_eq!(remaining, 0);
+        schedule_idle_stop(
+            std::time::Duration::from_millis(30),
+            epoch1,
+            Arc::clone(&state),
+            queue.clone(),
+            supervisor.clone(),
+        );
+
+        let g2 = state.enter();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            supervisor.stops.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let (_, epoch2) = g2.finish();
+        schedule_idle_stop(
+            std::time::Duration::from_millis(20),
+            epoch2,
+            Arc::clone(&state),
+            queue,
+            supervisor.clone(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            supervisor.stops.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 }
