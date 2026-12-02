@@ -1,10 +1,13 @@
 """Focused, filesystem-only tests for the Prism staging verifier."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -752,12 +755,15 @@ class PrismActivationTests(unittest.TestCase):
 
     def test_interrupt_during_fence_arm_retains_fence_token_in_state(self):
         hold_dir = self.root / "held-fence-interrupt"
+        reloaded = False
 
         def runner(args, check=False, **kwargs):
+            nonlocal reloaded
             self.commands.append(list(args))
             if args[:3] == ["systemctl", "--no-ask-password", "show"]:
                 return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
-            if args == ["systemctl", "daemon-reload"]:
+            if args == ["systemctl", "daemon-reload"] and not reloaded:
+                reloaded = True
                 raise KeyboardInterrupt("interrupted during daemon-reload")
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
@@ -773,6 +779,394 @@ class PrismActivationTests(unittest.TestCase):
         state = json.loads((hold_dir / "state.json").read_text())
         fence_text = (self.host / "run/prism-activation.fence").read_text()
         self.assertEqual(fence_text, f"token={state['fence_token']}\n")
+
+    def test_repeated_interrupt_during_rollback_retains_hold_backups_and_fence(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        hold_dir = self.root / "held-repeat-interrupt"
+        original_replace_link = activator.Transaction.replace_link
+        entered_rollback = False
+
+        def interrupt_on_link(tx_self, target, destination):
+            nonlocal entered_rollback
+            original_replace_link(tx_self, target, destination)
+            entered_rollback = True
+            raise KeyboardInterrupt("first interrupt during activation")
+
+        def runner(args, check=False, **kwargs):
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args == ["systemctl", "daemon-reload"] and entered_rollback:
+                raise KeyboardInterrupt("second interrupt during rollback")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        status = {}
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator.Transaction, "replace_link", interrupt_on_link):
+                with unittest.mock.patch.object(activator.StartupFence, "disarm") as disarm_mock:
+                    with self.assertRaises(KeyboardInterrupt):
+                        activator.activate(
+                            self.stage,
+                            self.host,
+                            runner,
+                            self.group_output,
+                            hold_dir=hold_dir,
+                            recovery_status=status,
+                        )
+        disarm_mock.assert_not_called()
+        self.assertEqual(status["state"], "mutating_or_holding")
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertTrue(any((hold_dir / "backups").iterdir()))
+        self.assertEqual((self.host / "run/prism-activation.fence").read_text(), f"token={state['fence_token']}\n")
+
+    def test_cli_reports_incomplete_recovery_on_interrupted_rollback(self):
+        def fake_activate(staged, **kwargs):
+            status = kwargs.get("recovery_status")
+            if status is not None:
+                status["state"] = "mutating_or_holding"
+            raise KeyboardInterrupt("second interrupt")
+
+        buf = io.StringIO()
+        with unittest.mock.patch.object(activator, "activate", side_effect=fake_activate):
+            with unittest.mock.patch.object(sys, "argv", ["activate_prism.py", str(self.stage)]):
+                with unittest.mock.patch.object(sys, "stderr", buf):
+                    rc = activator.main()
+        self.assertEqual(rc, 1)
+        err = buf.getvalue()
+        self.assertIn("rollback is incomplete", err)
+        self.assertNotIn("installed files were rolled back", err)
+
+        def fake_clean_rollback(staged, **kwargs):
+            status = kwargs.get("recovery_status")
+            if status is not None:
+                status["state"] = "rolled_back"
+            raise RuntimeError("clean rollback failure")
+
+        buf2 = io.StringIO()
+        with unittest.mock.patch.object(activator, "activate", side_effect=fake_clean_rollback):
+            with unittest.mock.patch.object(sys, "argv", ["activate_prism.py", str(self.stage)]):
+                with unittest.mock.patch.object(sys, "stderr", buf2):
+                    rc2 = activator.main()
+        self.assertEqual(rc2, 1)
+        self.assertIn("installed files were rolled back", buf2.getvalue())
+
+    def test_cleanup_failure_retains_incomplete_status_and_evidence(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        hold_dir = self.root / "held-cleanup-fail"
+        original_replace_link = activator.Transaction.replace_link
+        original_remove_strict = activator._remove_tree_strict
+
+        def fail_on_link(tx_self, target, destination):
+            original_replace_link(tx_self, target, destination)
+            raise RuntimeError("trigger rollback with backup")
+
+        def block_backup_cleanup(path):
+            if "held-cleanup-fail" in str(path):
+                raise PermissionError("backup cleanup blocked")
+            return original_remove_strict(path)
+
+        status = {}
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator.Transaction, "replace_link", fail_on_link):
+                with unittest.mock.patch.object(activator, "_remove_tree_strict", side_effect=block_backup_cleanup):
+                    with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                        activator.activate(
+                            self.stage,
+                            self.host,
+                            self.command_runner(),
+                            self.group_output,
+                            hold_dir=hold_dir,
+                            recovery_status=status,
+                        )
+        self.assertEqual(status["state"], "mutating_or_holding")
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertTrue(any((hold_dir / "backups").iterdir()))
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertGreater(len(state["tx"]["temp_paths"]), 0)
+
+        # Held rollback must also fail with incomplete error if hold_dir cleanup fails.
+        hold_dir2 = self.root / "held-rollback-cleanup-fail"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir2,
+            )
+
+        blocked_paths = []
+
+        def block_held_cleanup(path):
+            if Path(path) == hold_dir2:
+                blocked_paths.append(Path(path))
+                raise PermissionError("held dir cleanup blocked")
+            return original_remove_strict(path)
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator, "_remove_tree_strict", side_effect=block_held_cleanup):
+                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    activator.rollback_held(hold_dir2, self.command_runner(), self.group_output)
+        self.assertEqual(blocked_paths, [hold_dir2])
+        self.assertTrue((hold_dir2 / "state.json").is_file())
+
+    def test_late_commit_cleanup_failure_never_rolls_back_from_deleted_backups(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        (self.host / "etc/prism").mkdir(parents=True)
+        (self.host / "etc/prism/manifest.json").write_text('{"old": true}\n')
+        original_remove_strict = activator._remove_tree_strict
+        cleanup_calls = []
+
+        def fail_second_backup_cleanup(path):
+            cleanup_calls.append(Path(path))
+            if len(cleanup_calls) == 2:
+                raise PermissionError("second backup delete blocked")
+            return original_remove_strict(path)
+
+        status = {}
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator.Transaction, "rollback", side_effect=AssertionError("rollback must not run")):
+                with unittest.mock.patch.object(activator, "_remove_tree_strict", side_effect=fail_second_backup_cleanup):
+                    with self.assertRaisesRegex(RuntimeError, "commit cleanup was incomplete"):
+                        activator.activate(
+                            self.stage,
+                            self.host,
+                            self.command_runner(),
+                            self.group_output,
+                            recovery_status=status,
+                        )
+        self.assertGreaterEqual(len(cleanup_calls), 2)
+        self.assertFalse(os.path.lexists(cleanup_calls[0]))
+        self.assertTrue(os.path.lexists(cleanup_calls[1]))
+        self.addCleanup(shutil.rmtree, cleanup_calls[1], ignore_errors=True)
+        self.assertEqual(status["state"], "committed_cleanup_incomplete")
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+        self.assertEqual((self.host / "etc/prism/manifest.json").read_bytes(), (self.stage / "system/manifest.json").read_bytes())
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+        err_buf = io.StringIO()
+        with unittest.mock.patch.object(
+            activator,
+            "activate",
+            side_effect=lambda *a, **kw: (
+                kw["recovery_status"].update({"state": "committed_cleanup_incomplete"}),
+                (_ for _ in ()).throw(RuntimeError("Prism commit cleanup was incomplete")),
+            ),
+        ):
+            with unittest.mock.patch.object(sys, "argv", ["activate_prism.py", str(self.stage)]):
+                with unittest.mock.patch.object(sys, "stderr", err_buf):
+                    rc = activator.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("commit cleanup", err_buf.getvalue())
+        self.assertNotIn("rolled back", err_buf.getvalue())
+
+    def test_restart_after_partial_commit_held_cleanup_resumes_and_refuses_rollback(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        (self.host / "etc/prism").mkdir(parents=True)
+        (self.host / "etc/prism/manifest.json").write_text('{"old": true}\n')
+        hold_dir = self.root / "held-partial-commit"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        original_remove_strict = activator._remove_tree_strict
+        calls = []
+
+        def fail_second_delete(path):
+            calls.append(Path(path))
+            if len(calls) == 2:
+                raise PermissionError("second backup delete blocked")
+            return original_remove_strict(path)
+
+        with unittest.mock.patch.object(activator, "_remove_tree_strict", side_effect=fail_second_delete):
+            with self.assertRaises(RuntimeError):
+                activator.commit_held(hold_dir, self.command_runner())
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertFalse(os.path.lexists(calls[0]))
+        self.assertTrue(os.path.lexists(calls[1]))
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertEqual(state["phase"], "commit_cleanup")
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+        before_cmds = len(self.commands)
+        with unittest.mock.patch.object(activator.Transaction, "rollback", side_effect=AssertionError("rollback forbidden")):
+            with self.assertRaisesRegex(RuntimeError, "refusing rollback_held"):
+                activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertEqual(len(self.commands), before_cmds)
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+        self.assertEqual((self.host / "etc/prism/manifest.json").read_bytes(), (self.stage / "system/manifest.json").read_bytes())
+
+        activator.commit_held(hold_dir, self.command_runner())
+        self.assertFalse(hold_dir.exists())
+        self.assertFalse((self.host / "run/prism-activation.fence").exists())
+
+    def test_restart_after_partial_rollback_cleanup_resumes_without_re_restoring(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        (self.host / "etc/prism").mkdir(parents=True)
+        (self.host / "etc/prism/manifest.json").write_text('{"old": true}\n')
+        hold_dir = self.root / "held-partial-rollback"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        original_remove_strict = activator._remove_tree_strict
+        calls = []
+
+        def fail_second_delete(path):
+            calls.append(Path(path))
+            if len(calls) == 2:
+                raise PermissionError("second backup delete blocked")
+            return original_remove_strict(path)
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator, "_remove_tree_strict", side_effect=fail_second_delete):
+                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertFalse(os.path.lexists(calls[0]))
+        self.assertTrue(os.path.lexists(calls[1]))
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertEqual(state["phase"], "rollback_cleanup")
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), "releases/previous")
+        self.assertEqual((self.host / "etc/prism/manifest.json").read_text(), '{"old": true}\n')
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+        with self.assertRaisesRegex(RuntimeError, "refusing commit_held"):
+            activator.commit_held(hold_dir, self.command_runner())
+
+        with unittest.mock.patch.object(activator.Transaction, "rollback", side_effect=AssertionError("must not replay rollback")):
+            activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertFalse(hold_dir.exists())
+        self.assertFalse((self.host / "run/prism-activation.fence").exists())
+        self.assertEqual((self.host / "etc/prism/manifest.json").read_text(), '{"old": true}\n')
+
+    def test_missing_backup_before_first_rollback_and_corrupt_journal_refuse_cleanly(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        (self.host / "etc/prism").mkdir(parents=True)
+        (self.host / "etc/prism/manifest.json").write_text('{"old": true}\n')
+        (self.host / "run/prism").mkdir(parents=True)
+        (self.host / "run/prism/profile").write_text("old-profile\n")
+        group_present = False
+        user_present = False
+
+        def account_runner(args, check=False, **kwargs):
+            nonlocal group_present, user_present
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                return subprocess.CompletedProcess(args, 0 if group_present else 2, stdout="prism:x:123:\n" if group_present else "", stderr="")
+            if args[:2] == ["groupadd", "--system"]:
+                group_present = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if args[:2] == ["getent", "passwd"]:
+                return subprocess.CompletedProcess(args, 0 if user_present else 2, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n" if user_present else "", stderr="")
+            if args[0] == "useradd":
+                user_present = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        hold_dir = self.root / "held-missing-backup"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                account_runner,
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        (self.host / "run/prism/profile").write_text("active-profile\n")
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertTrue(state["created_group"])
+        self.assertTrue(state["created_user"])
+        shutil.rmtree(state["tx"]["temp_paths"][0])
+
+        with unittest.mock.patch.object(activator.RuntimePathSnapshot, "restore", side_effect=AssertionError("must not restore runtime")):
+            with unittest.mock.patch.object(activator, "_cleanup_account_state", side_effect=AssertionError("must not clean accounts")):
+                with self.assertRaisesRegex(RuntimeError, "missing Prism rollback backup"):
+                    activator.rollback_held(hold_dir, account_runner, self.group_output)
+        self.assertFalse(any(cmd[0] in ("userdel", "groupdel") for cmd in self.commands))
+        self.assertEqual((self.host / "run/prism/profile").read_text(), "active-profile\n")
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+        self.assertEqual((self.host / "etc/prism/manifest.json").read_bytes(), (self.stage / "system/manifest.json").read_bytes())
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+        self.assertEqual(json.loads((hold_dir / "state.json").read_text())["phase"], "mutating_or_held")
+
+        # Also verify automatic activate() rollback refuses whole recovery if a backup vanishes before rollback.
+        auto_host = self.root / "auto-missing-backup-host"
+        (auto_host / "opt/prism/releases").mkdir(parents=True)
+        (auto_host / "opt/prism/releases/previous").mkdir()
+        (auto_host / "opt/prism/current").symlink_to("releases/previous")
+        (auto_host / "etc/prism").mkdir(parents=True)
+        (auto_host / "etc/prism/manifest.json").write_text('{"old": true}\n')
+        (auto_host / "run/prism").mkdir(parents=True)
+        (auto_host / "run/prism/profile").write_text("old-auto-profile\n")
+        auto_group = False
+        auto_user = False
+
+        def auto_runner(args, check=False, **kwargs):
+            nonlocal auto_group, auto_user
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                return subprocess.CompletedProcess(args, 0 if auto_group else 2, stdout="prism:x:123:\n" if auto_group else "", stderr="")
+            if args[:2] == ["groupadd", "--system"]:
+                auto_group = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if args[:2] == ["getent", "passwd"]:
+                return subprocess.CompletedProcess(args, 0 if auto_user else 2, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n" if auto_user else "", stderr="")
+            if args[0] == "useradd":
+                auto_user = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        orig_replace_link = activator.Transaction.replace_link
+
+        def sabotage_backup_on_link(tx_self, target, destination):
+            orig_replace_link(tx_self, target, destination)
+            shutil.rmtree(tx_self.temp_paths[0])
+            (auto_host / "run/prism/profile").write_text("auto-active-profile\n")
+            raise RuntimeError("trigger automatic rollback with missing backup")
+
+        auto_hold = self.root / "auto-missing-backup-hold"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator.Transaction, "replace_link", sabotage_backup_on_link):
+                with unittest.mock.patch.object(activator.RuntimePathSnapshot, "restore", side_effect=AssertionError("must not restore auto runtime")):
+                    with unittest.mock.patch.object(activator, "_cleanup_account_state", side_effect=AssertionError("must not clean auto accounts")):
+                        with self.assertRaisesRegex(RuntimeError, "missing Prism rollback backup"):
+                            activator.activate(self.stage, auto_host, auto_runner, self.group_output, hold_dir=auto_hold)
+        self.assertEqual((auto_host / "run/prism/profile").read_text(), "auto-active-profile\n")
+        self.assertEqual(os.readlink(auto_host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+        self.assertTrue((auto_host / "run/prism-activation.fence").is_file())
+        self.assertTrue((auto_hold / "state.json").is_file())
+
+        corrupt_dir = self.root / "held-corrupt-phase"
+        corrupt_dir.mkdir(parents=True)
+        state["phase"] = "unknown_phase"
+        (corrupt_dir / "state.json").write_text(json.dumps(state))
+        with self.assertRaisesRegex(RuntimeError, "unknown or missing journal phase"):
+            activator.commit_held(corrupt_dir, self.command_runner())
 
 
 if __name__ == "__main__":

@@ -276,6 +276,16 @@ class RuntimePathSnapshot:
         return instance
 
 
+def _remove_tree_strict(path):
+    target = Path(path)
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif os.path.lexists(target):
+        shutil.rmtree(target)
+    if os.path.lexists(target):
+        raise RuntimeError(f"cleanup path still exists after removal: {target}")
+
+
 class Transaction:
     def __init__(self, check_output=subprocess.check_output, hold_dir=None, on_change=None):
         self.backups = {}
@@ -397,7 +407,26 @@ class Transaction:
             if tmp.exists() or tmp.is_symlink():
                 tmp.unlink()
 
+    def _preflight_backups(self):
+        for path, saved_state in self.backups.items():
+            if saved_state is None:
+                continue
+            saved, _mode, _uid, _gid = saved_state
+            if not os.path.lexists(saved):
+                raise RuntimeError(f"missing Prism rollback backup for {path}: {saved}")
+            if saved.is_symlink():
+                os.readlink(saved)
+            elif saved.is_dir():
+                with os.scandir(saved):
+                    pass
+            elif saved.is_file():
+                with saved.open("rb") as handle:
+                    handle.read(1)
+            else:
+                raise RuntimeError(f"unsupported Prism rollback backup type for {path}: {saved}")
+
     def rollback(self, clean_backups=True):
+        self._preflight_backups()
         for path, saved_state in reversed(list(self.backups.items())):
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
@@ -428,9 +457,17 @@ class Transaction:
             self.discard_backups()
 
     def discard_backups(self):
+        remaining = []
+        errors = []
         for path in self.temp_paths:
-            shutil.rmtree(path, ignore_errors=True)
-        self.temp_paths.clear()
+            try:
+                _remove_tree_strict(path)
+            except Exception as error:
+                remaining.append(path)
+                errors.append(f"{path}: {error}")
+        self.temp_paths = remaining
+        if errors:
+            raise RuntimeError("failed to remove Prism rollback backup(s): " + "; ".join(errors))
 
     def commit(self):
         self.discard_backups()
@@ -593,13 +630,38 @@ def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
         raise RuntimeError(f"activation destination cannot be a symlink: {path}")
 
 
-def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths, created_group, created_user, pending_group=False, pending_user=False):
+_HOLD_PHASES = ("mutating_or_held", "commit_cleanup", "rollback_cleanup")
+
+
+def _fsync_dir(directory):
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_hold_state(
+    hold_path,
+    filesystem_root,
+    fence_token,
+    tx,
+    runtime_paths,
+    created_group,
+    created_user,
+    pending_group=False,
+    pending_user=False,
+    phase="mutating_or_held",
+):
     if hold_path is None:
         return
+    if phase not in _HOLD_PHASES:
+        raise ValueError(f"unsupported Prism hold journal phase: {phase}")
     hold_path.mkdir(parents=True, exist_ok=True)
     state_file = hold_path / "state.json"
     tmp_state = hold_path / f".state.{uuid.uuid4().hex}.tmp"
     payload = {
+        "phase": phase,
         "filesystem_root": str(filesystem_root),
         "fence_token": fence_token,
         "tx": tx.export_state(),
@@ -609,15 +671,100 @@ def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths
         "pending_group": pending_group,
         "pending_user": pending_user,
     }
-    tmp_state.write_text(json.dumps(payload))
+    encoded = json.dumps(payload).encode("utf-8")
+    fd = os.open(tmp_state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.replace(tmp_state, state_file)
+    _fsync_dir(hold_path)
+
+
+def _load_and_validate_hold_state(hold_path):
+    if hold_path.is_symlink() or not hold_path.is_dir():
+        raise RuntimeError(f"refusing unsafe Prism hold recovery; invalid hold directory: {hold_path}")
+    state_file = hold_path / "state.json"
+    if state_file.is_symlink() or not state_file.is_file():
+        raise RuntimeError(f"refusing unsafe Prism hold recovery; missing or invalid journal: {state_file}")
+    try:
+        payload = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception as error:
+        raise RuntimeError(f"refusing unsafe Prism hold recovery; corrupt journal {state_file}: {error}") from error
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"refusing unsafe Prism hold recovery; journal must be a JSON object: {state_file}")
+    phase = payload.get("phase")
+    if phase not in _HOLD_PHASES:
+        raise RuntimeError(f"refusing unsafe Prism hold recovery; unknown or missing journal phase: {phase!r}")
+    fs_root = payload.get("filesystem_root")
+    token = payload.get("fence_token")
+    if not isinstance(fs_root, str) or not fs_root or not isinstance(token, str) or not token:
+        raise RuntimeError("refusing unsafe Prism hold recovery; missing filesystem_root or fence_token in journal")
+    tx_state = payload.get("tx")
+    rt_state = payload.get("runtime_paths")
+    if not isinstance(tx_state, dict) or not isinstance(rt_state, dict):
+        raise RuntimeError("refusing unsafe Prism hold recovery; missing tx or runtime_paths in journal")
+    for list_key in ("backups", "metadata", "created_dirs", "temp_paths"):
+        if not isinstance(tx_state.get(list_key), list):
+            raise RuntimeError(f"refusing unsafe Prism hold recovery; invalid tx.{list_key} in journal")
+    return payload
+
+
+def _remove_hold_journal_last(hold_path, tx=None):
+    if tx is not None:
+        tx.discard_backups()
+    backups_dir = hold_path / "backups"
+    if os.path.lexists(backups_dir):
+        _remove_tree_strict(backups_dir)
+    if (tx is not None and tx.temp_paths) or os.path.lexists(backups_dir):
+        raise RuntimeError(f"Prism hold backup cleanup was incomplete before journal removal: {hold_path}")
+    _remove_tree_strict(hold_path)
+    if hold_path.parent.is_dir():
+        _fsync_dir(hold_path.parent)
 
 
 class _SignalInterrupt(BaseException):
     pass
 
 
-def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None, expected_cortex_user=None, placement_only=False):
+def _run_whole_recovery(
+    tx,
+    runtime_paths,
+    run,
+    created_group,
+    created_user,
+    pending_group,
+    pending_user,
+    rollback_errors,
+):
+    try:
+        tx._preflight_backups()
+    except Exception as preflight_error:
+        rollback_errors.append(str(preflight_error))
+        return
+    for rollback in (lambda: tx.rollback(clean_backups=False), runtime_paths.restore):
+        try:
+            rollback()
+        except Exception as rollback_error:
+            rollback_errors.append(str(rollback_error))
+    run(["systemctl", "daemon-reload"], check=False)
+    _cleanup_account_state(
+        run,
+        created_group,
+        created_user,
+        pending_group,
+        pending_user,
+        rollback_errors,
+    )
+
+
+def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None, expected_cortex_user=None, placement_only=False, recovery_status=None):
+    if recovery_status is not None:
+        recovery_status["state"] = "pre_mutation"
     stager.verify_staged(staged, cortex_user=expected_cortex_user)
     staged = staged.resolve(strict=True)
     if os.geteuid() != 0 and filesystem_root == Path("/"):
@@ -658,12 +805,13 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
     assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
     runtime_paths = RuntimePathSnapshot(host("/run/prism"), host("/run/prism/profile"))
     fence_armed = False
+    commit_cleanup_started = False
     created_group = False
     created_user = False
     pending_group = False
     pending_user = False
 
-    def persist_state():
+    def persist_state(phase="mutating_or_held"):
         _write_hold_state(
             hold_path,
             filesystem_root,
@@ -674,6 +822,7 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             created_user,
             pending_group,
             pending_user,
+            phase=phase,
         )
 
     def update_account_state(group_owned, user_owned, group_pend, user_pend):
@@ -697,6 +846,8 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
     try:
         # Write-ahead fence token and account/dir intents before mutating host paths or accounts.
         fence_armed = True
+        if recovery_status is not None:
+            recovery_status["state"] = "mutating_or_holding"
         persist_state()
         fence.arm(run)
         assert_prism_quiescent(run, filesystem_root=filesystem_root)
@@ -768,18 +919,38 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
         if hold_path is not None:
             persist_state()
+            if recovery_status is not None:
+                recovery_status["state"] = "held"
         else:
-            tx.commit()
-            fence.disarm(run)
-    except BaseException:
-        rollback_errors = []
-        for rollback in (lambda: tx.rollback(clean_backups=False), runtime_paths.restore):
+            commit_cleanup_started = True
+            if recovery_status is not None:
+                recovery_status["state"] = "committed_cleanup_incomplete"
+            commit_errors = []
             try:
-                rollback()
-            except Exception as rollback_error:
-                rollback_errors.append(str(rollback_error))
-        run(["systemctl", "daemon-reload"], check=False)
-        _cleanup_account_state(
+                tx.commit()
+            except Exception as commit_error:
+                commit_errors.append(str(commit_error))
+            if not commit_errors:
+                try:
+                    fence.disarm(run)
+                except Exception as disarm_error:
+                    commit_errors.append(str(disarm_error))
+            if commit_errors or tx.temp_paths:
+                raise RuntimeError(
+                    "Prism commit cleanup was incomplete (installed files preserved; inspect retained fence/backups): "
+                    + "; ".join(commit_errors or [f"remaining backups: {len(tx.temp_paths)}"])
+                )
+            if recovery_status is not None:
+                recovery_status["state"] = "committed"
+    except BaseException:
+        if commit_cleanup_started:
+            if recovery_status is not None:
+                recovery_status["state"] = "committed_cleanup_incomplete"
+            raise
+        rollback_errors = []
+        _run_whole_recovery(
+            tx,
+            runtime_paths,
             run,
             created_group,
             created_user,
@@ -794,15 +965,32 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
                 quiescent_after_rollback = True
             except Exception as verify_error:
                 rollback_errors.append(str(verify_error))
+        if not rollback_errors and quiescent_after_rollback and hold_path is not None:
+            try:
+                persist_state(phase="rollback_cleanup")
+            except Exception as journal_error:
+                rollback_errors.append(str(journal_error))
         if not rollback_errors and quiescent_after_rollback and fence_armed:
             try:
                 fence.disarm(run, check_reload=False)
             except Exception as disarm_error:
                 rollback_errors.append(str(disarm_error))
         if not rollback_errors and quiescent_after_rollback:
-            tx.discard_backups()
-            if hold_path is not None:
-                shutil.rmtree(hold_path, ignore_errors=True)
+            try:
+                if hold_path is not None:
+                    _remove_hold_journal_last(hold_path, tx)
+                else:
+                    tx.discard_backups()
+            except Exception as cleanup_error:
+                rollback_errors.append(str(cleanup_error))
+        if (
+            not rollback_errors
+            and quiescent_after_rollback
+            and not tx.temp_paths
+            and (hold_path is None or not os.path.lexists(hold_path))
+        ):
+            if recovery_status is not None:
+                recovery_status["state"] = "rolled_back"
         if rollback_errors:
             raise RuntimeError("activation rollback was incomplete: " + "; ".join(rollback_errors))
         raise
@@ -829,53 +1017,105 @@ def release_gpu_hold(filesystem_root=Path("/"), run=subprocess.run):
 
 def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_output):
     hold_path = Path(hold_dir)
-    payload = json.loads((hold_path / "state.json").read_text())
-    filesystem_root = Path(payload.get("filesystem_root", "/"))
-    fence = StartupFence(filesystem_root, token=payload.get("fence_token"))
-    try:
-        assert_prism_quiescent(run, filesystem_root=filesystem_root)
-    except RuntimeError:
-        run(["systemctl", "stop", "prism.service"], check=False)
-        assert_prism_quiescent(run, filesystem_root=filesystem_root)
+    payload = _load_and_validate_hold_state(hold_path)
+    phase = payload["phase"]
+    if phase == "commit_cleanup":
+        raise RuntimeError("refusing rollback_held after irreversible commit cleanup started (phase=commit_cleanup)")
+    filesystem_root = Path(payload["filesystem_root"])
+    if os.geteuid() != 0 and filesystem_root == Path("/"):
+        raise PermissionError("Rolling back held Prism activation requires administrator rights")
+    fence = StartupFence(filesystem_root, token=payload["fence_token"])
     tx = Transaction.from_state(payload["tx"], check_output=check_output)
     runtime_paths = RuntimePathSnapshot.from_state(payload["runtime_paths"])
     rollback_errors = []
-    for rollback in (lambda: tx.rollback(clean_backups=False), runtime_paths.restore):
+    if phase == "mutating_or_held":
         try:
-            rollback()
-        except Exception as rollback_error:
-            rollback_errors.append(str(rollback_error))
-    run(["systemctl", "daemon-reload"], check=False)
-    _cleanup_account_state(
-        run,
-        bool(payload.get("created_group")),
-        bool(payload.get("created_user")),
-        bool(payload.get("pending_group")),
-        bool(payload.get("pending_user")),
-        rollback_errors,
-    )
-    if not rollback_errors:
+            assert_prism_quiescent(run, filesystem_root=filesystem_root)
+        except RuntimeError:
+            run(["systemctl", "stop", "prism.service"], check=False)
+            assert_prism_quiescent(run, filesystem_root=filesystem_root)
+        _run_whole_recovery(
+            tx,
+            runtime_paths,
+            run,
+            bool(payload.get("created_group")),
+            bool(payload.get("created_user")),
+            bool(payload.get("pending_group")),
+            bool(payload.get("pending_user")),
+            rollback_errors,
+        )
+        if not rollback_errors:
+            try:
+                assert_prism_quiescent(run, filesystem_root=filesystem_root)
+            except Exception as verify_error:
+                rollback_errors.append(str(verify_error))
+        if not rollback_errors:
+            try:
+                _write_hold_state(
+                    hold_path,
+                    filesystem_root,
+                    payload["fence_token"],
+                    tx,
+                    runtime_paths,
+                    False,
+                    False,
+                    False,
+                    False,
+                    phase="rollback_cleanup",
+                )
+            except Exception as journal_error:
+                rollback_errors.append(str(journal_error))
+    else:
         try:
             assert_prism_quiescent(run, filesystem_root=filesystem_root)
         except Exception as verify_error:
             rollback_errors.append(str(verify_error))
     if not rollback_errors:
         try:
+            tx.discard_backups()
+        except Exception as cleanup_error:
+            rollback_errors.append(str(cleanup_error))
+    if not rollback_errors:
+        try:
             fence.disarm(run)
         except Exception as disarm_error:
             rollback_errors.append(str(disarm_error))
+    if not rollback_errors:
+        try:
+            _remove_hold_journal_last(hold_path, tx=None)
+        except Exception as hold_error:
+            rollback_errors.append(str(hold_error))
     if rollback_errors:
         raise RuntimeError("held activation rollback was incomplete: " + "; ".join(rollback_errors))
-    tx.discard_backups()
-    shutil.rmtree(hold_path, ignore_errors=True)
 
 
-def commit_held(hold_dir, run=subprocess.run):
+def commit_held(hold_dir, run=subprocess.run, check_output=subprocess.check_output):
     hold_path = Path(hold_dir)
-    payload = json.loads((hold_path / "state.json").read_text())
-    filesystem_root = Path(payload.get("filesystem_root", "/"))
-    StartupFence(filesystem_root, token=payload.get("fence_token")).disarm(run, check_reload=True)
-    shutil.rmtree(hold_path, ignore_errors=True)
+    payload = _load_and_validate_hold_state(hold_path)
+    phase = payload["phase"]
+    if phase == "rollback_cleanup":
+        raise RuntimeError("refusing commit_held while hold journal phase is rollback_cleanup")
+    filesystem_root = Path(payload["filesystem_root"])
+    if os.geteuid() != 0 and filesystem_root == Path("/"):
+        raise PermissionError("Committing held Prism activation requires administrator rights")
+    tx = Transaction.from_state(payload["tx"], check_output=check_output)
+    runtime_paths = RuntimePathSnapshot.from_state(payload["runtime_paths"])
+    if phase == "mutating_or_held":
+        _write_hold_state(
+            hold_path,
+            filesystem_root,
+            payload["fence_token"],
+            tx,
+            runtime_paths,
+            bool(payload.get("created_group")),
+            bool(payload.get("created_user")),
+            bool(payload.get("pending_group")),
+            bool(payload.get("pending_user")),
+            phase="commit_cleanup",
+        )
+    tx.discard_backups()
+    StartupFence(filesystem_root, token=payload["fence_token"]).disarm(run, check_reload=True)
+    _remove_hold_journal_last(hold_path, tx=None)
 
 
 def main():
@@ -890,6 +1130,7 @@ def main():
     parser.add_argument("--commit", type=Path)
     parser.add_argument("staged", type=Path, nargs="?")
     args = parser.parse_args()
+    recovery_status = {"state": "pre_mutation"}
     try:
         if args.assert_quiescent is not None:
             assert_unit_quiescent(args.assert_quiescent)
@@ -918,9 +1159,19 @@ def main():
             hold_dir=args.hold_rollback,
             expected_cortex_user=args.cortex_user,
             placement_only=args.placement_only,
+            recovery_status=recovery_status,
         )
     except (_SignalInterrupt, KeyboardInterrupt, Exception) as error:
-        print(f"Prism activation failed and installed files were rolled back: {error}", file=sys.stderr)
+        if args.staged is None:
+            print(f"Prism operation failed: {error}", file=sys.stderr)
+        elif recovery_status.get("state") == "rolled_back":
+            print(f"Prism activation failed and installed files were rolled back: {error}", file=sys.stderr)
+        elif recovery_status.get("state") == "committed_cleanup_incomplete":
+            print(f"Prism activation succeeded, but commit cleanup or fence disarm was incomplete; inspect retained fence/backups: {error}", file=sys.stderr)
+        elif recovery_status.get("state") == "pre_mutation":
+            print(f"Prism activation failed before modifying host state: {error}", file=sys.stderr)
+        else:
+            print(f"Prism activation failed; rollback is incomplete and retained recovery state/backups must be inspected: {error}", file=sys.stderr)
         return 1
     print("Prism files installed and verified. prism.service remains disabled and stopped.")
     return 0
