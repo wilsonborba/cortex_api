@@ -16,7 +16,9 @@ explicit verified installer inputs and are not stored in the repository.
 - `cargo run --bin migrate -- test`: explicit test database migrations.
 - `cargo run --bin migrate -- cortex`: explicit production Cortex migrations.
 - `./scripts/install.sh --prepare`: locked release build, staged binaries and units.
-  `CARGO_TARGET_DIR` is supported. Run this step in the production checkout.
+  Builds into `var/build-target` unless `CARGO_TARGET_DIR` is set to another
+  non-deployed directory, leaving `target/release/` untouched until activation.
+  Run this step in the production checkout.
   When `CORTEX_BONSAI_ENABLED=true`, also set `CORTEX_PRISM_RUNTIME_SOURCE` to
   the pinned, extracted Prism runtime bundle and `CORTEX_BONSAI_MODEL_SOURCE`
   to the directory containing the two pinned model files. The runtime file list,
@@ -29,8 +31,9 @@ explicit verified installer inputs and are not stored in the repository.
   versioned runtime, persistent weights and fixed service/control files. It
   adds the `prism` read group to the Cortex unit before restart, leaves
   `prism.service` disabled and stopped, and keeps Prism on-demand.
-  Prior `target/release/cortex-api` and unit files are backed up and restored
-  if activation or binary verification fails.
+  Prior `target/release/cortex-api`, unit files, enabled/active state, and held
+  Prism rollback state are restored (and newly created artifacts removed) if
+  activation or running binary verification fails.
   Missing, changed or stale prepared artifacts are rejected before service changes.
   Run only in the coordinated deployment window.
 - `./scripts/uninstall.sh`: administrator step. Stops and removes only
@@ -60,8 +63,10 @@ jailbreak detection guarantee is made. Missing model files fail closed.
 Bonsai 2.5 T1 is disabled by default. To enable it, set the service-only
 `CORTEX_BONSAI_ENABLED=true`; clients cannot choose a runtime endpoint or model
 file. The API starts one owned Prism `llama-server` on loopback when a T1 chat
-needs it, stops it after `ollama_keep_alive` (`2m` default) of idle time,
-and stops it before local T0 inference or Whisper uses the GPU.
+needs it, stops it according to `ollama_keep_alive` (`0`/`0s` unloads
+immediately after the response, positive durations such as `2m` unload after
+idle, `-1`/`forever` keeps it loaded until T0/Whisper/stop), and stops it
+before local T0 inference or Whisper uses the GPU.
 Omitted model selection defaults to the evaluated AtomicChat uncensored profile;
 the official profile remains selectable. Both profiles use text-only native
 calls. On T1 image requests, one bounded call through the existing T0 vision

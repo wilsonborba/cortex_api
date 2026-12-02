@@ -36,6 +36,12 @@ if [ "$mode" = --prepare ]; then
     [ -d "$CORTEX_BONSAI_MODEL_SOURCE" ] || { printf 'Bonsai model source directory is missing.\n' >&2; exit 1; }
   fi
   before=$(source_hash)
+  if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    export CARGO_TARGET_DIR="$root/var/build-target"
+  elif ! python3 -c 'import os,sys; sys.exit(0 if os.path.realpath(sys.argv[1])!=os.path.realpath(sys.argv[2]) else 1)' "$CARGO_TARGET_DIR" "$root/target"; then
+    printf 'CARGO_TARGET_DIR cannot match %s during --prepare.\n' "$root/target" >&2
+    exit 1
+  fi
   cargo build --release --locked --bins -j "${CARGO_BUILD_JOBS:-2}"
   [ "$before" = "$(source_hash)" ] || {
     printf 'Source changed during the build. Prepare again.\n' >&2; exit 1;
@@ -112,41 +118,116 @@ if [ "$mode" = --check ]; then
   exit 0
 fi
 rollback_dir=$(mktemp -d "$root/var/rollback.XXXXXX")
+prism_held=false
+binaries_written=false
+units_written=false
 cleanup_rollback() { rm -rf "$rollback_dir"; }
 trap cleanup_rollback EXIT
+
+declare -A prior_bin_exists prior_bin_sha prior_unit_exists prior_enabled prior_active
 for binary in "${binaries[@]}"; do
-  if [ -e "target/release/$binary" ]; then
+  if [ -f "target/release/$binary" ] && [ ! -L "target/release/$binary" ]; then
+    prior_bin_exists["$binary"]=true
+    prior_bin_sha["$binary"]=$(sha256sum "target/release/$binary" | cut -d ' ' -f1)
     cp -p "target/release/$binary" "$rollback_dir/$binary"
+  else
+    prior_bin_exists["$binary"]=false
   fi
 done
 for unit in "${units[@]}"; do
   if [ -f "/etc/systemd/system/$unit.service" ]; then
+    prior_unit_exists["$unit"]=true
     cp -p "/etc/systemd/system/$unit.service" "$rollback_dir/$unit.service"
+  else
+    prior_unit_exists["$unit"]=false
+  fi
+  enabled_state=$(systemctl is-enabled "$unit.service" 2>/dev/null || true)
+  case "$enabled_state" in
+    enabled|enabled-runtime|disabled|masked|static|indirect) prior_enabled["$unit"]=$enabled_state ;;
+    *) prior_enabled["$unit"]=absent ;;
+  esac
+  if systemctl is-active --quiet "$unit.service" 2>/dev/null; then
+    prior_active["$unit"]=active
+  else
+    prior_active["$unit"]=inactive
   fi
 done
-rollback_cortex() {
-  for binary in "${binaries[@]}"; do
-    if [ -e "$rollback_dir/$binary" ]; then
-      install -m 755 "$rollback_dir/$binary" "target/release/$binary.rollback"
-      mv -f "target/release/$binary.rollback" "target/release/$binary"
+
+verify_unit_exe() {
+  local unit=$1 expected_sha=$2
+  local attempt pid
+  for attempt in {1..30}; do
+    pid=$(systemctl show "$unit.service" --property=MainPID --value 2>/dev/null || true)
+    if systemctl is-active --quiet "$unit.service" && [ -n "$pid" ] && [ "$pid" != 0 ] &&
+       [ "$(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d ' ' -f1)" = "$expected_sha" ]; then
+      return 0
     fi
+    sleep 0.2
   done
-  for unit in "${units[@]}"; do
-    if [ -f "$rollback_dir/$unit.service" ]; then
-      install -m 644 "$rollback_dir/$unit.service" "/etc/systemd/system/$unit.service"
-    fi
-  done
-  systemctl daemon-reload || true
+  return 1
 }
+
+rollback_cortex() {
+  local restore_ok=true binary unit
+  systemctl stop "${units[@]/%/.service}" || true
+  if [ "$binaries_written" = true ]; then
+    for binary in "${binaries[@]}"; do
+      if [ "${prior_bin_exists[$binary]}" = true ]; then
+        install -m 755 "$rollback_dir/$binary" "target/release/$binary.rollback" || restore_ok=false
+        mv -f "target/release/$binary.rollback" "target/release/$binary" || restore_ok=false
+        if [ "$(sha256sum "target/release/$binary" 2>/dev/null | cut -d ' ' -f1)" != "${prior_bin_sha[$binary]}" ]; then
+          restore_ok=false
+        fi
+      else
+        rm -f "target/release/$binary" "target/release/$binary.new"
+      fi
+    done
+  fi
+  if [ "$units_written" = true ]; then
+    for unit in "${units[@]}"; do
+      if [ "${prior_unit_exists[$unit]}" = true ]; then
+        install -m 644 "$rollback_dir/$unit.service" "/etc/systemd/system/$unit.service" || restore_ok=false
+      else
+        rm -f "/etc/systemd/system/$unit.service"
+      fi
+    done
+  fi
+  if [ "$prism_held" = true ]; then
+    python3 scripts/activate_prism.py --rollback "$rollback_dir/prism" || restore_ok=false
+  fi
+  systemctl daemon-reload || restore_ok=false
+  for unit in "${units[@]}"; do
+    case "${prior_enabled[$unit]}" in
+      enabled) systemctl enable "$unit.service" || restore_ok=false ;;
+      disabled) systemctl disable "$unit.service" || restore_ok=false ;;
+    esac
+  done
+  for index in "${!units[@]}"; do
+    unit=${units[$index]}
+    binary=${binaries[$index]}
+    if [ "${prior_active[$unit]}" = active ] && [ "${prior_unit_exists[$unit]}" = true ] && [ "${prior_bin_exists[$unit]}" = true ]; then
+      if ! systemctl start "$unit.service" || ! verify_unit_exe "$unit" "${prior_bin_sha[$unit]}"; then
+        restore_ok=false
+      fi
+    fi
+  done
+  if [ "$restore_ok" != true ]; then
+    printf 'Activation rollback was incomplete; inspect owned unit and binary state.\n' >&2
+  fi
+}
+
 if [ -d var/deploy/prism ]; then
   python3 scripts/activate_prism.py --preflight
-  python3 scripts/activate_prism.py var/deploy/prism
+  python3 scripts/activate_prism.py --hold-rollback "$rollback_dir/prism" var/deploy/prism
+  prism_held=true
 fi
 mkdir -p target/release
+binaries_written=true
 for binary in "${binaries[@]}"; do
   install -m 755 "var/deploy/$binary" "target/release/$binary.new" || { rollback_cortex; exit 1; }
   mv -f "target/release/$binary.new" "target/release/$binary" || { rollback_cortex; exit 1; }
 done
+units_written=true
 for unit in "${units[@]}"; do
   install -m 644 "var/deploy/$unit.service" "/etc/systemd/system/$unit.service" || { rollback_cortex; exit 1; }
 done
@@ -157,18 +238,12 @@ for index in "${!units[@]}"; do
   unit=${units[$index]}
   binary=${binaries[$index]}
   expected=$(sha256sum "var/deploy/$binary" | cut -d ' ' -f1)
-  matched=false
-  for attempt in {1..30}; do
-    pid=$(systemctl show "$unit.service" --property=MainPID --value)
-    if systemctl is-active --quiet "$unit.service" && [ "$pid" != 0 ] &&
-       [ "$(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d ' ' -f1)" = "$expected" ]; then
-      matched=true; break
-    fi
-    sleep 0.2
-  done
-  if [ "$matched" != true ]; then
+  if ! verify_unit_exe "$unit" "$expected"; then
     rollback_cortex
     printf 'Running binary verification failed for %s.\n' "$unit.service" >&2; exit 1
   fi
 done
+if [ "$prism_held" = true ]; then
+  python3 scripts/activate_prism.py --commit "$rollback_dir/prism"
+fi
 printf 'Services are active and run the prepared release binaries.\n'

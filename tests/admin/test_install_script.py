@@ -301,6 +301,42 @@ if sys.argv[1:] and sys.argv[1]=='restart': sys.exit(1)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(binary.read_text(), 'previous executable')
 
+    def test_failed_verification_stops_service_rolls_back_prism_and_removes_new_binary(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+if len(args)>=3 and args[0].endswith('stage_prism.py') and args[1]=='stage':
+ p=Path(args[2]);p.mkdir(parents=True,exist_ok=True)
+elif len(args)>=3 and args[0].endswith('stage_prism.py') and args[1]=='check':
+ pass
+elif args and args[0].endswith('activate_prism.py'):
+ with (root/'prism-calls.log').open('a') as f:f.write(' '.join(args[1:])+'\\n')
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        self.helper('systemctl', '''import sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+with (root/'svc-rollback.log').open('a') as f:f.write(' '.join(args)+'\\n')
+if args[0]=='is-enabled': sys.exit(1)
+if args[0]=='is-active': sys.exit(1)
+if args[0]=='show': print('0')
+''')
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                           env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.repo / 'target/release' / self.names[0]).exists())
+        prism_calls = (self.repo / 'prism-calls.log').read_text().splitlines()
+        self.assertTrue(any(line.startswith('--hold-rollback ') for line in prism_calls))
+        self.assertTrue(any(line.startswith('--rollback ') for line in prism_calls))
+        svc_calls = (self.repo / 'svc-rollback.log').read_text().splitlines()
+        self.assertIn('stop cortex-api.service', svc_calls)
+
 
 if __name__ == '__main__':
     unittest.main()

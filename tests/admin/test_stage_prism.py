@@ -412,6 +412,44 @@ class PrismActivationTests(unittest.TestCase):
         self.assertTrue(created_group)
         self.assertFalse(created_user)
 
+    def test_held_activation_commits_and_rolls_back_across_phases(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        target = self.host / "etc/systemd/system/prism.service"
+        target.parent.mkdir(parents=True)
+        target.write_text("previous unit\n")
+        hold_dir = self.root / "held-rollback"
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+
+        activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertFalse(hold_dir.exists())
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), "releases/previous")
+        self.assertEqual(target.read_text(), "previous unit\n")
+        self.assertFalse((self.host / "opt/prism/releases" / stager.RUNTIME_RELEASE).exists())
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        activator.commit_held(hold_dir)
+        self.assertFalse(hold_dir.exists())
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+
 
 if __name__ == "__main__":
     unittest.main()

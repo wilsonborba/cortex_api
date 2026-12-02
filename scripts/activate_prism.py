@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Install the verified Prism host files without enabling or starting the service."""
 import argparse
+import base64
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -107,13 +109,50 @@ class RuntimePathSnapshot:
     def restore(self):
         self._restore(self.selector, self.selector_state)
         self._restore(self.directory, self.directory_state)
+
+    def export_state(self):
+        def dump_state(state):
+            if state is None:
+                return None
+            kind, content, mode, uid, gid = state
+            encoded = base64.b64encode(content).decode("ascii") if content is not None else None
+            return [kind, encoded, mode, uid, gid]
+
+        return {
+            "directory": str(self.directory),
+            "selector": str(self.selector),
+            "directory_state": dump_state(self.directory_state),
+            "selector_state": dump_state(self.selector_state),
+        }
+
+    @classmethod
+    def from_state(cls, payload):
+        def load_state(state):
+            if state is None:
+                return None
+            kind, encoded, mode, uid, gid = state
+            content = base64.b64decode(encoded) if encoded is not None else None
+            return kind, content, mode, uid, gid
+
+        instance = cls.__new__(cls)
+        instance.directory = Path(payload["directory"])
+        instance.selector = Path(payload["selector"])
+        instance.directory_state = load_state(payload["directory_state"])
+        instance.selector_state = load_state(payload["selector_state"])
+        return instance
+
+
 class Transaction:
-    def __init__(self, check_output=subprocess.check_output):
+    def __init__(self, check_output=subprocess.check_output, hold_dir=None):
         self.backups = {}
         self.metadata = {}
         self.created_dirs = []
         self.temp_paths = []
         self.check_output = check_output
+        self.hold_dir = Path(hold_dir) if hold_dir is not None else None
+        self.backup_counter = 0
+        if self.hold_dir is not None:
+            (self.hold_dir / "backups").mkdir(parents=True, exist_ok=True)
 
     def mkdir(self, path, mode, group=None):
         self.remember_metadata(path)
@@ -150,7 +189,12 @@ class Transaction:
         if not path.exists() and not path.is_symlink():
             self.backups[path] = None
             return
-        backup_root = Path(tempfile.mkdtemp(prefix="prism-rollback-"))
+        if self.hold_dir is not None:
+            backup_root = self.hold_dir / "backups" / str(self.backup_counter)
+            self.backup_counter += 1
+            backup_root.mkdir(parents=True, exist_ok=True)
+        else:
+            backup_root = Path(tempfile.mkdtemp(prefix="prism-rollback-"))
         self.temp_paths.append(backup_root)
         saved = backup_root / "saved"
         if path.is_symlink():
@@ -226,6 +270,37 @@ class Transaction:
         for path in self.temp_paths:
             shutil.rmtree(path, ignore_errors=True)
 
+    def export_state(self):
+        backups = []
+        for path, saved_state in self.backups.items():
+            if saved_state is None:
+                backups.append([str(path), None])
+            else:
+                saved, mode, uid, gid = saved_state
+                backups.append([str(path), [str(saved), mode, uid, gid]])
+        return {
+            "backups": backups,
+            "metadata": [[str(path), list(vals)] for path, vals in self.metadata.items()],
+            "created_dirs": [str(path) for path in self.created_dirs],
+            "temp_paths": [str(path) for path in self.temp_paths],
+        }
+
+    @classmethod
+    def from_state(cls, payload, check_output=subprocess.check_output):
+        tx = cls(check_output=check_output)
+        for raw_path, raw_saved in payload["backups"]:
+            path = Path(raw_path)
+            if raw_saved is None:
+                tx.backups[path] = None
+            else:
+                saved, mode, uid, gid = raw_saved
+                tx.backups[path] = (Path(saved), mode, uid, gid)
+        for raw_path, vals in payload["metadata"]:
+            tx.metadata[Path(raw_path)] = tuple(vals)
+        tx.created_dirs = [Path(path) for path in payload["created_dirs"]]
+        tx.temp_paths = [Path(path) for path in payload["temp_paths"]]
+        return tx
+
 
 def prism_gid(check_output=subprocess.check_output):
     return int(check_output(["getent", "group", "prism"], text=True).split(":")[2])
@@ -284,13 +359,14 @@ def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
         raise RuntimeError(f"activation destination cannot be a symlink: {path}")
 
 
-def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output):
+def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None):
     stager.verify_staged(staged)
     staged = staged.resolve(strict=True)
     if os.geteuid() != 0 and filesystem_root == Path("/"):
         raise PermissionError("Prism activation requires administrator rights")
     assert_prism_quiescent(run)
-    tx = Transaction(check_output)
+    hold_path = Path(hold_dir) if hold_dir is not None else None
+    tx = Transaction(check_output, hold_dir=hold_path)
     host = lambda path: filesystem_root / path.lstrip("/")
     stage_manifest = stager.load_manifest()
     release_name = stage_manifest["release"]
@@ -370,7 +446,19 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         run(["systemctl", "daemon-reload"], check=True)
         # Create only the runtime profile directory and selector; never start or enable Prism.
         run(["systemd-tmpfiles", "--create", str(host("/etc/tmpfiles.d/prism.conf"))], check=True)
-        tx.commit()
+        if hold_path is not None:
+            state_file = hold_path / "state.json"
+            tmp_state = hold_path / f".state.{uuid.uuid4().hex}.tmp"
+            payload = {
+                "tx": tx.export_state(),
+                "runtime_paths": runtime_paths.export_state(),
+                "created_group": created_group,
+                "created_user": created_user,
+            }
+            tmp_state.write_text(json.dumps(payload))
+            os.replace(tmp_state, state_file)
+        else:
+            tx.commit()
     except Exception:
         rollback_errors = []
         for rollback in (tx.rollback, runtime_paths.restore):
@@ -383,26 +471,68 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             run(["userdel", "prism"], check=False)
         if created_group:
             run(["groupdel", "prism"], check=False)
+        if hold_path is not None:
+            shutil.rmtree(hold_path, ignore_errors=True)
         if rollback_errors:
             raise RuntimeError("activation rollback was incomplete: " + "; ".join(rollback_errors))
         raise
 
 
+def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_output):
+    hold_path = Path(hold_dir)
+    payload = json.loads((hold_path / "state.json").read_text())
+    try:
+        assert_prism_quiescent(run)
+    except RuntimeError:
+        run(["systemctl", "stop", "prism.service"], check=False)
+        assert_prism_quiescent(run)
+    tx = Transaction.from_state(payload["tx"], check_output=check_output)
+    runtime_paths = RuntimePathSnapshot.from_state(payload["runtime_paths"])
+    rollback_errors = []
+    for rollback in (tx.rollback, runtime_paths.restore):
+        try:
+            rollback()
+        except Exception as rollback_error:
+            rollback_errors.append(str(rollback_error))
+    run(["systemctl", "daemon-reload"], check=False)
+    if payload.get("created_user"):
+        run(["userdel", "prism"], check=False)
+    if payload.get("created_group"):
+        run(["groupdel", "prism"], check=False)
+    shutil.rmtree(hold_path, ignore_errors=True)
+    if rollback_errors:
+        raise RuntimeError("held activation rollback was incomplete: " + "; ".join(rollback_errors))
+
+
+def commit_held(hold_dir):
+    shutil.rmtree(Path(hold_dir), ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--hold-rollback", type=Path)
+    parser.add_argument("--rollback", type=Path)
+    parser.add_argument("--commit", type=Path)
     parser.add_argument("staged", type=Path, nargs="?")
     args = parser.parse_args()
     try:
+        if args.rollback is not None:
+            rollback_held(args.rollback)
+            print("Held Prism activation rolled back.")
+            return 0
+        if args.commit is not None:
+            commit_held(args.commit)
+            return 0
         if args.preflight:
-            if args.staged is not None:
-                parser.error("--preflight does not accept a staged directory")
+            if args.staged is not None or args.hold_rollback is not None:
+                parser.error("--preflight does not accept extra arguments")
             assert_prism_quiescent()
             print("Prism service is quiescent (inactive/failed/not-found with MainPID=0).")
             return 0
         if args.staged is None:
             parser.error("a verified staged Prism directory is required")
-        activate(args.staged)
+        activate(args.staged, hold_dir=args.hold_rollback)
     except Exception as error:
         print(f"Prism activation failed and installed files were rolled back: {error}", file=sys.stderr)
         return 1
