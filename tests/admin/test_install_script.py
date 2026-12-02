@@ -334,7 +334,7 @@ elif args and args[0].endswith('activate_prism.py'):
  with (root/'prism-calls.log').open('a') as f:f.write(' '.join(args[1:])+'\\n')
 else: os.execv('/usr/bin/python3',['python3']+args)
 ''')
-        self.helper('systemctl', '''import sys
+        self.helper('systemctl', '''import os,sys
 from pathlib import Path
 root=Path(os.environ['TEST_REPO']);args=[a for a in sys.argv[1:] if a!='--no-ask-password']
 with (root/'svc-rollback.log').open('a') as f:f.write(' '.join(args)+'\\n')
@@ -520,7 +520,7 @@ if args[0]=='show': sys.exit(1)
                          (self.build / 'release' / self.names[0]).read_bytes())
         self.assertTrue(list((self.repo / 'var').glob('rollback.*')))
 
-        shutil.rmtree(self.repo / 'var/rollback.' + next((self.repo / 'var').glob('rollback.*')).name.split('.', 1)[1], ignore_errors=True)
+        shutil.rmtree(next((self.repo / 'var').glob('rollback.*')), ignore_errors=True)
         cg = self.base / 'cgroup/system.slice/cortex-api.service'
         (cg / 'child').mkdir(parents=True)
         (cg / 'cgroup.events').write_text('populated 1\n')
