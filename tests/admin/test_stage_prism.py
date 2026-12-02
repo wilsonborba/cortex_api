@@ -627,6 +627,66 @@ class PrismActivationTests(unittest.TestCase):
         self.assertTrue(any((hold_dir / "backups").iterdir()))
         self.assertTrue((self.host / "run/prism-activation.fence").is_file())
 
+    def test_interrupt_between_group_creation_and_account_return_persists_created_group(self):
+        hold_dir = self.root / "held-account-interrupt"
+        group_created = False
+
+        def runner(args, check=False, **kwargs):
+            nonlocal group_created
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                if group_created:
+                    return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:\n", stderr="")
+                return subprocess.CompletedProcess(args, 2, stdout="", stderr="")
+            if args[:2] == ["groupadd", "--system"]:
+                group_created = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if args[:2] == ["getent", "passwd"]:
+                return subprocess.CompletedProcess(args, 2, stdout="", stderr="")
+            if args[0] == "useradd":
+                raise KeyboardInterrupt("simulated SIGTERM/SIGINT during useradd")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with unittest.mock.patch.object(activator.StartupFence, "disarm", side_effect=OSError("disarm failed")):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                activator.activate(
+                    self.stage,
+                    self.host,
+                    runner,
+                    self.group_output,
+                    hold_dir=hold_dir,
+                )
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertTrue(state["created_group"])
+        self.assertTrue(state["created_user"])
+        self.assertIn(["groupdel", "prism"], self.commands)
+
+    def test_interrupt_during_fence_arm_retains_fence_token_in_state(self):
+        hold_dir = self.root / "held-fence-interrupt"
+
+        def runner(args, check=False, **kwargs):
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args == ["systemctl", "daemon-reload"]:
+                raise KeyboardInterrupt("interrupted during daemon-reload")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with unittest.mock.patch.object(activator.StartupFence, "disarm", side_effect=OSError("disarm blocked")):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                activator.activate(
+                    self.stage,
+                    self.host,
+                    runner,
+                    self.group_output,
+                    hold_dir=hold_dir,
+                )
+        state = json.loads((hold_dir / "state.json").read_text())
+        fence_text = (self.host / "run/prism-activation.fence").read_text()
+        self.assertEqual(fence_text, f"token={state['fence_token']}\n")
+
 
 if __name__ == "__main__":
     unittest.main()

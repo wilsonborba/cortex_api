@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -298,10 +300,11 @@ class Transaction:
         while not current.exists() and not current.is_symlink():
             missing.append(current)
             current = current.parent
+        # Write-ahead directory intent before mkdir so interrupts cannot orphan untracked paths.
+        if missing:
+            self.created_dirs.extend(reversed(missing))
+            self._notify_change()
         path.mkdir(parents=True, exist_ok=True)
-        for item in reversed(missing):
-            self.created_dirs.append(item)
-        self._notify_change()
         os.chmod(path, mode)
         if group is not None:
             gid = int(self.check_output(["getent", "group", group], text=True).split(":")[2])
@@ -319,10 +322,10 @@ class Transaction:
         while not current.exists() and not current.is_symlink():
             missing.append(current)
             current = current.parent
-        path.mkdir(parents=True, exist_ok=True)
-        self.created_dirs.extend(reversed(missing))
         if missing:
+            self.created_dirs.extend(reversed(missing))
             self._notify_change()
+        path.mkdir(parents=True, exist_ok=True)
 
     def backup(self, path):
         if path in self.backups:
@@ -482,26 +485,30 @@ def apply_release_permissions(release_dir, gid, tx=None):
         os.chmod(path, 0o750 if path.name == "llama-server" else 0o640)
 
 
-def ensure_prism_account(run=subprocess.run):
+def ensure_prism_account(run=subprocess.run, on_state=None):
     created_group = False
     created_user = False
     groups = run(["getent", "group", "prism"], check=False, capture_output=True, text=True)
     if groups.returncode:
-        run(["groupadd", "--system", "prism"], check=True)
         created_group = True
+        if on_state is not None:
+            on_state(created_group, created_user)
+        run(["groupadd", "--system", "prism"], check=True)
         groups = run(["getent", "group", "prism"], check=True, capture_output=True, text=True)
     try:
         users = run(["getent", "passwd", "prism"], check=False, capture_output=True, text=True)
         if users.returncode:
-            run(["useradd", "--system", "--gid", "prism", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "prism"], check=True)
             created_user = True
+            if on_state is not None:
+                on_state(created_group, created_user)
+            run(["useradd", "--system", "--gid", "prism", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "prism"], check=True)
         else:
             fields = users.stdout.strip().split(":")
             groups = groups.stdout.strip().split(":") if groups.stdout else []
             if (len(fields) < 7 or fields[0] != "prism" or fields[6] != "/usr/sbin/nologin"
                     or fields[5] != "/nonexistent" or len(groups) < 3 or fields[3] != groups[2]):
                 raise RuntimeError("existing prism account does not match the dedicated service account contract")
-    except Exception:
+    except BaseException:
         if created_group:
             run(["groupdel", "prism"], check=False)
         raise
@@ -537,6 +544,10 @@ def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths
     }
     tmp_state.write_text(json.dumps(payload))
     os.replace(tmp_state, state_file)
+
+
+class _SignalInterrupt(BaseException):
+    pass
 
 
 def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None, expected_cortex_user=None, placement_only=False):
@@ -594,14 +605,33 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             created_user,
         )
 
+    def update_account_state(group_owned, user_owned):
+        nonlocal created_group, created_user
+        created_group = group_owned
+        created_user = user_owned
+        persist_state()
+
     tx = Transaction(check_output, hold_dir=hold_path, on_change=persist_state if hold_path is not None else None)
+    prior_signals = {}
+    if threading.current_thread() is threading.main_thread():
+        def handle_signal(signum, _frame):
+            raise _SignalInterrupt(f"Prism activation interrupted by signal {signum}")
+
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                prior_signals[sig] = signal.signal(sig, handle_signal)
     try:
-        fence.arm(run)
+        # Write-ahead fence token and account/dir intents before mutating host paths or accounts.
         fence_armed = True
         persist_state()
+        fence.arm(run)
         assert_prism_quiescent(run, filesystem_root=filesystem_root)
         assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
-        created_group, created_user = ensure_prism_account(run)
+        created_group, created_user = ensure_prism_account(
+            run,
+            on_state=update_account_state if hold_path is not None else None,
+        )
         persist_state()
         gid = prism_gid(check_output)
         for directory, mode, group in (
@@ -699,6 +729,9 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         if rollback_errors:
             raise RuntimeError("activation rollback was incomplete: " + "; ".join(rollback_errors))
         raise
+    finally:
+        for sig, prev_handler in prior_signals.items():
+            signal.signal(sig, prev_handler)
 
 
 def release_gpu_hold(filesystem_root=Path("/"), run=subprocess.run):
@@ -805,7 +838,7 @@ def main():
             expected_cortex_user=args.cortex_user,
             placement_only=args.placement_only,
         )
-    except Exception as error:
+    except (_SignalInterrupt, KeyboardInterrupt, Exception) as error:
         print(f"Prism activation failed and installed files were rolled back: {error}", file=sys.stderr)
         return 1
     print("Prism files installed and verified. prism.service remains disabled and stopped.")
