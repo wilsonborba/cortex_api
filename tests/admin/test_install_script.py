@@ -22,6 +22,9 @@ class InstallerTests(unittest.TestCase):
         self.names = ['cortex-api'] if self.script == 'install.sh' else ['hippocampus-api', 'hippocampus']
         (self.repo / 'scripts').mkdir()
         shutil.copy2(source / 'scripts' / self.script, self.repo / 'scripts' / self.script)
+        for helper in ['stage_prism.py', 'activate_prism.py']:
+            shutil.copy2(source / 'scripts' / helper, self.repo / 'scripts' / helper)
+        shutil.copytree(source / 'deploy' / 'prism', self.repo / 'deploy' / 'prism')
         (self.repo / 'src').mkdir()
         (self.repo / 'src/main.rs').write_text('fn main() {}\n')
         (self.repo / 'Cargo.toml').write_text('[package]\nname="synthetic"\n')
@@ -40,7 +43,9 @@ class InstallerTests(unittest.TestCase):
                         TEST_REPO=str(self.repo), TEST_BUILD=str(self.build), TEST_ADMIN='1')
         self.helper('cargo', '''import json,os,sys
 from pathlib import Path
-if sys.argv[1]=='metadata': print(json.dumps({'target_directory':os.environ['TEST_BUILD']}))
+args=sys.argv[1:]
+if args and args[0]=='build': (Path(os.environ['TEST_REPO'])/'cargo.log').write_text(json.dumps(args))
+if args[0]=='metadata': print(json.dumps({'target_directory':os.environ['TEST_BUILD']}))
 elif os.environ.get('TEST_BUILD_FAIL')=='1': sys.exit(1)
 elif os.environ.get('TEST_CHANGE_SOURCE')=='1': (Path(os.environ['TEST_REPO'])/'src/main.rs').write_text('changed during build')
 ''')
@@ -51,15 +56,30 @@ else: os.execv('/usr/bin/id',['id']+sys.argv[1:])
         self.helper('install', '''import os,sys
 from pathlib import Path
 args=sys.argv[1:]
+with (Path(os.environ['TEST_REPO'])/'order.log').open('a') as f:f.write('install:'+args[-1]+'\\n')
 if args[-1].startswith('/etc/systemd/system/'):
  p=Path(os.environ['TEST_REPO'])/'units'/Path(args[-1]).name;p.parent.mkdir(exist_ok=True);args[-1]=str(p)
 os.execv('/usr/bin/install',['install']+args)
+''')
+        self.helper('python3', '''import os,sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+if len(args)>=3 and args[0].endswith('stage_prism.py') and args[1]=='stage':
+ p=Path(args[2]);p.mkdir(parents=True,exist_ok=True)
+ with (root/'order.log').open('a') as f:f.write('stage-prism\\n')
+elif len(args)>=3 and args[0].endswith('stage_prism.py') and args[1]=='check':
+ with (root/'order.log').open('a') as f:f.write('check-prism\\n')
+elif args and args[0].endswith('activate_prism.py'):
+ event='preflight-prism' if len(args)>1 and args[1]=='--preflight' else 'activate-prism'
+ with (root/'order.log').open('a') as f:f.write(event+'\\n')
+else: os.execv('/usr/bin/python3',['python3']+args)
 ''')
         self.helper('systemctl', '''import json,os,subprocess,sys
 from pathlib import Path
 root=Path(os.environ['TEST_REPO']);args=sys.argv[1:];state=root/'pids.json'
 pids=json.loads(state.read_text()) if state.exists() else {}
 with (root/'service.log').open('a') as f:f.write(' '.join(args)+'\\n')
+with (root/'order.log').open('a') as f:f.write('systemctl:'+' '.join(args)+'\\n')
 if args[0]=='restart':
  for unit in args[1:]:
   name='hippocampus' if unit=='hippocampus-scheduler.service' else unit.removesuffix('.service')
@@ -99,9 +119,95 @@ elif args[0]=='is-active':sys.exit(0 if args[-1] in pids else 1)
         self.run_script('--prepare')
         self.run_script('--check')
         self.assertFalse((self.repo / 'target').exists())
+        self.assertNotIn('SupplementaryGroups=prism', (self.repo / 'var/deploy/cortex-api.service').read_text())
         for name in self.names:
             self.assertEqual((self.repo / 'var/deploy' / name).read_bytes(),
                              (self.build / 'release' / name).read_bytes())
+
+    def test_prepare_respects_cargo_build_jobs_environment(self):
+        self.env['CARGO_BUILD_JOBS'] = '1'
+        self.run_script('--prepare')
+        args = json.loads((self.repo / 'cargo.log').read_text())
+        jobs_index = args.index('-j')
+        self.assertEqual(args[jobs_index + 1], '1')
+
+    def test_enabled_prism_requires_explicit_asset_directories_before_build(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        result = self.run_script('--prepare', success=False)
+        self.assertIn('CORTEX_PRISM_RUNTIME_SOURCE', result.stderr)
+        self.assertFalse((self.repo / 'service.log').exists())
+        self.assertFalse((self.repo / 'var/deploy').exists())
+
+    def test_explicit_false_overrides_dotenv_prism_enablement(self):
+        (self.repo / '.env').write_text('CORTEX_BONSAI_ENABLED=true\n')
+        self.env['CORTEX_BONSAI_ENABLED'] = 'false'
+        self.run_script('--prepare')
+        self.assertFalse((self.repo / 'var/deploy/prism').exists())
+        self.assertNotIn('SupplementaryGroups=prism', (self.repo / 'var/deploy/cortex-api.service').read_text())
+
+    def test_explicit_empty_overrides_dotenv_prism_enablement(self):
+        (self.repo / '.env').write_text('CORTEX_BONSAI_ENABLED=true\n')
+        self.env['CORTEX_BONSAI_ENABLED'] = ''
+        self.run_script('--prepare')
+        self.assertFalse((self.repo / 'var/deploy/prism').exists())
+        self.assertNotIn('SupplementaryGroups=prism', (self.repo / 'var/deploy/cortex-api.service').read_text())
+
+    def test_service_runtime_enablement_matches_prepared_prism_choice(self):
+        cases = [
+            ('true', 'false', True),
+            ('false', 'true', False),
+            ('', 'true', False),
+            (None, 'true', True),
+            (None, 'false', False),
+        ]
+        for caller_value, dotenv_value, expected in cases:
+            with self.subTest(caller=caller_value, dotenv=dotenv_value):
+                shutil.rmtree(self.repo / 'var', ignore_errors=True)
+                (self.repo / '.env').write_text(f'CORTEX_BONSAI_ENABLED={dotenv_value}\n')
+                self.env.pop('CORTEX_BONSAI_ENABLED', None)
+                if caller_value is not None:
+                    self.env['CORTEX_BONSAI_ENABLED'] = caller_value
+                if expected:
+                    for key, path in [('CORTEX_PRISM_RUNTIME_SOURCE', 'runtime-input'),
+                                      ('CORTEX_BONSAI_MODEL_SOURCE', 'model-input')]:
+                        source = self.base / path
+                        source.mkdir(exist_ok=True)
+                        self.env[key] = str(source)
+                self.run_script('--prepare')
+                unit = (self.repo / 'var/deploy/cortex-api.service').read_text()
+                self.assertEqual('SupplementaryGroups=prism' in unit, expected)
+                self.assertEqual((self.repo / 'var/deploy/prism').is_dir(), expected)
+                exec_line = next(line.removeprefix('ExecStart=') for line in unit.splitlines()
+                                 if line.startswith('ExecStart='))
+                argv = exec_line.split()
+                self.assertEqual(argv[:2], ['/usr/bin/env', f'CORTEX_BONSAI_ENABLED={str(expected).lower()}'])
+                # Model systemd's EnvironmentFile first, then run the rendered ExecStart.
+                runtime = dict(os.environ, CORTEX_BONSAI_ENABLED=dotenv_value)
+                command = argv[:2] + ['/usr/bin/python3', '-c',
+                                      'import os; print(os.environ["CORTEX_BONSAI_ENABLED"])']
+                result = subprocess.run(command, env=runtime, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), str(expected).lower())
+
+    def test_prism_group_is_rendered_and_assets_install_before_cortex_restart(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        unit = self.repo / 'var/deploy/cortex-api.service'
+        self.assertIn('SupplementaryGroups=prism', unit.read_text())
+        self.assertTrue((self.repo / 'var/deploy/prism').is_dir())
+
+        self.run_script('--activate')
+        events = (self.repo / 'order.log').read_text().splitlines()
+        prism_install = events.index('activate-prism')
+        prism_preflight = events.index('preflight-prism')
+        cortex_unit_install = events.index('install:/etc/systemd/system/cortex-api.service')
+        cortex_restart = events.index('systemctl:restart cortex-api.service')
+        self.assertLess(prism_preflight, prism_install)
+        self.assertLess(prism_install, cortex_unit_install)
+        self.assertLess(cortex_unit_install, cortex_restart)
 
     def test_activation_replaces_old_binaries_and_checks_running_artifacts(self):
         (self.repo / 'target/release').mkdir(parents=True)
@@ -156,6 +262,12 @@ elif args[0]=='is-active':sys.exit(0 if args[-1] in pids else 1)
         subprocess.run(['git', '-C', str(self.repo), 'add', 'migrations'], check=True)
         self.run_script('--prepare')
         migration.write_text('SELECT 2;')
+        self.run_script('--activate', success=False)
+
+    def test_changed_prism_deployment_input_is_rejected(self):
+        self.run_script('--prepare')
+        unit = self.repo / 'deploy/prism/prism.service'
+        unit.write_text(unit.read_text() + '\n# changed after prepare\n')
         self.run_script('--activate', success=False)
 
     def test_activation_requires_administrator(self):
