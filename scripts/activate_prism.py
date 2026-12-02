@@ -485,34 +485,99 @@ def apply_release_permissions(release_dir, gid, tx=None):
         os.chmod(path, 0o750 if path.name == "llama-server" else 0o640)
 
 
+def _verify_group_entry(stdout):
+    fields = stdout.strip().split(":")
+    if len(fields) < 3 or fields[0] != "prism" or not fields[2].isdigit():
+        raise RuntimeError("prism group entry does not match dedicated group contract")
+    return fields
+
+
+def _verify_passwd_entry(stdout, gid):
+    fields = stdout.strip().split(":")
+    if (len(fields) < 7 or fields[0] != "prism" or fields[3] != gid
+            or fields[5] != "/nonexistent" or fields[6] != "/usr/sbin/nologin"):
+        raise RuntimeError("prism account does not match dedicated service account contract")
+    return fields
+
+
 def ensure_prism_account(run=subprocess.run, on_state=None):
     created_group = False
     created_user = False
+    pending_group = False
+    pending_user = False
+
+    def emit():
+        if on_state is not None:
+            on_state(created_group, created_user, pending_group, pending_user)
+
     groups = run(["getent", "group", "prism"], check=False, capture_output=True, text=True)
     if groups.returncode:
-        created_group = True
-        if on_state is not None:
-            on_state(created_group, created_user)
+        pending_group = True
+        emit()
         run(["groupadd", "--system", "prism"], check=True)
         groups = run(["getent", "group", "prism"], check=True, capture_output=True, text=True)
+        group_fields = _verify_group_entry(groups.stdout)
+        created_group = True
+        pending_group = False
+        emit()
+    else:
+        group_fields = _verify_group_entry(groups.stdout)
+    gid = group_fields[2]
     try:
         users = run(["getent", "passwd", "prism"], check=False, capture_output=True, text=True)
         if users.returncode:
-            created_user = True
-            if on_state is not None:
-                on_state(created_group, created_user)
+            pending_user = True
+            emit()
             run(["useradd", "--system", "--gid", "prism", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "prism"], check=True)
+            created_users = run(["getent", "passwd", "prism"], check=True, capture_output=True, text=True)
+            _verify_passwd_entry(created_users.stdout, gid)
+            created_user = True
+            pending_user = False
+            emit()
         else:
-            fields = users.stdout.strip().split(":")
-            groups = groups.stdout.strip().split(":") if groups.stdout else []
-            if (len(fields) < 7 or fields[0] != "prism" or fields[6] != "/usr/sbin/nologin"
-                    or fields[5] != "/nonexistent" or len(groups) < 3 or fields[3] != groups[2]):
-                raise RuntimeError("existing prism account does not match the dedicated service account contract")
+            _verify_passwd_entry(users.stdout, gid)
     except BaseException:
-        if created_group:
+        if on_state is None and created_group:
             run(["groupdel", "prism"], check=False)
         raise
     return created_group, created_user
+
+
+def _cleanup_account_state(run, created_group, created_user, pending_group, pending_user, rollback_errors):
+    user_uncertain = False
+    if created_user:
+        res = run(["userdel", "prism"], check=False, capture_output=True, text=True)
+        if res.returncode != 0:
+            chk = run(["getent", "passwd", "prism"], check=False, capture_output=True, text=True)
+            if chk.returncode != 2:
+                rollback_errors.append("failed to remove confirmed prism user during rollback")
+                user_uncertain = True
+    elif pending_user:
+        chk = run(["getent", "passwd", "prism"], check=False, capture_output=True, text=True)
+        if chk.returncode == 0:
+            rollback_errors.append("unconfirmed pending prism user exists; refusing destructive userdel")
+            user_uncertain = True
+        elif chk.returncode != 2:
+            rollback_errors.append("could not verify pending prism user status; retaining recovery state")
+            user_uncertain = True
+
+    if user_uncertain:
+        if pending_group and not created_group:
+            rollback_errors.append("unconfirmed pending prism group requires inspection alongside user")
+        return
+
+    if created_group:
+        res = run(["groupdel", "prism"], check=False, capture_output=True, text=True)
+        if res.returncode != 0:
+            chk = run(["getent", "group", "prism"], check=False, capture_output=True, text=True)
+            if chk.returncode != 2:
+                rollback_errors.append("failed to remove confirmed prism group during rollback")
+    elif pending_group:
+        chk = run(["getent", "group", "prism"], check=False, capture_output=True, text=True)
+        if chk.returncode == 0:
+            rollback_errors.append("unconfirmed pending prism group exists; refusing destructive groupdel")
+        elif chk.returncode != 2:
+            rollback_errors.append("could not verify pending prism group status; retaining recovery state")
 
 
 def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
@@ -528,7 +593,7 @@ def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
         raise RuntimeError(f"activation destination cannot be a symlink: {path}")
 
 
-def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths, created_group, created_user):
+def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths, created_group, created_user, pending_group=False, pending_user=False):
     if hold_path is None:
         return
     hold_path.mkdir(parents=True, exist_ok=True)
@@ -541,6 +606,8 @@ def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths
         "runtime_paths": runtime_paths.export_state(),
         "created_group": created_group,
         "created_user": created_user,
+        "pending_group": pending_group,
+        "pending_user": pending_user,
     }
     tmp_state.write_text(json.dumps(payload))
     os.replace(tmp_state, state_file)
@@ -593,6 +660,8 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
     fence_armed = False
     created_group = False
     created_user = False
+    pending_group = False
+    pending_user = False
 
     def persist_state():
         _write_hold_state(
@@ -603,12 +672,16 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             runtime_paths,
             created_group,
             created_user,
+            pending_group,
+            pending_user,
         )
 
-    def update_account_state(group_owned, user_owned):
-        nonlocal created_group, created_user
+    def update_account_state(group_owned, user_owned, group_pend, user_pend):
+        nonlocal created_group, created_user, pending_group, pending_user
         created_group = group_owned
         created_user = user_owned
+        pending_group = group_pend
+        pending_user = user_pend
         persist_state()
 
     tx = Transaction(check_output, hold_dir=hold_path, on_change=persist_state if hold_path is not None else None)
@@ -706,10 +779,14 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             except Exception as rollback_error:
                 rollback_errors.append(str(rollback_error))
         run(["systemctl", "daemon-reload"], check=False)
-        if created_user:
-            run(["userdel", "prism"], check=False)
-        if created_group:
-            run(["groupdel", "prism"], check=False)
+        _cleanup_account_state(
+            run,
+            created_group,
+            created_user,
+            pending_group,
+            pending_user,
+            rollback_errors,
+        )
         quiescent_after_rollback = False
         if not rollback_errors:
             try:
@@ -769,10 +846,14 @@ def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_ou
         except Exception as rollback_error:
             rollback_errors.append(str(rollback_error))
     run(["systemctl", "daemon-reload"], check=False)
-    if payload.get("created_user"):
-        run(["userdel", "prism"], check=False)
-    if payload.get("created_group"):
-        run(["groupdel", "prism"], check=False)
+    _cleanup_account_state(
+        run,
+        bool(payload.get("created_group")),
+        bool(payload.get("created_user")),
+        bool(payload.get("pending_group")),
+        bool(payload.get("pending_user")),
+        rollback_errors,
+    )
     if not rollback_errors:
         try:
             assert_prism_quiescent(run, filesystem_root=filesystem_root)

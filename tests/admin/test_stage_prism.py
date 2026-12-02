@@ -304,10 +304,34 @@ class PrismActivationTests(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_new_service_account_is_removed_when_activation_rolls_back(self):
+        group_present = False
+        user_present = False
+
         def missing_account_runner(args, check=False, **kwargs):
+            nonlocal group_present, user_present
             self.commands.append(list(args))
-            if args[:2] in (["getent", "group"], ["getent", "passwd"]):
-                result = subprocess.CompletedProcess(args, 1, stdout="", stderr="not found")
+            if args[:2] == ["getent", "group"]:
+                if group_present:
+                    result = subprocess.CompletedProcess(args, 0, stdout="prism:x:123:\n", stderr="")
+                else:
+                    result = subprocess.CompletedProcess(args, 2, stdout="", stderr="not found")
+            elif args[:2] == ["getent", "passwd"]:
+                if user_present:
+                    result = subprocess.CompletedProcess(args, 0, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n", stderr="")
+                else:
+                    result = subprocess.CompletedProcess(args, 2, stdout="", stderr="not found")
+            elif args[:2] == ["groupadd", "--system"]:
+                group_present = True
+                result = subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            elif args[0] == "useradd":
+                user_present = True
+                result = subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            elif args[0] == "groupdel":
+                group_present = False
+                result = subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            elif args[0] == "userdel":
+                user_present = False
+                result = subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             elif args[:3] == ["systemctl", "--no-ask-password", "show"]:
                 status = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
                 result = subprocess.CompletedProcess(args, 0, stdout=status, stderr="")
@@ -660,8 +684,71 @@ class PrismActivationTests(unittest.TestCase):
                 )
         state = json.loads((hold_dir / "state.json").read_text())
         self.assertTrue(state["created_group"])
-        self.assertTrue(state["created_user"])
-        self.assertIn(["groupdel", "prism"], self.commands)
+        self.assertFalse(state["created_user"])
+        self.assertTrue(state["pending_user"])
+        self.assertTrue(any(cmd[:2] == ["groupdel", "prism"] for cmd in self.commands))
+        self.assertFalse(any(cmd[0] == "userdel" for cmd in self.commands))
+
+    def test_failed_useradd_or_existing_race_refuses_userdel_and_retains_recovery(self):
+        hold_dir = self.root / "held-useradd-race"
+        group_created = False
+        user_exists_now = False
+
+        def runner(args, check=False, **kwargs):
+            nonlocal group_created, user_exists_now
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                if group_created:
+                    return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:\n", stderr="")
+                return subprocess.CompletedProcess(args, 2, stdout="", stderr="")
+            if args[:2] == ["groupadd", "--system"]:
+                group_created = True
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if args[:2] == ["getent", "passwd"]:
+                if user_exists_now:
+                    return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n", stderr="")
+                return subprocess.CompletedProcess(args, 2, stdout="", stderr="")
+            if args[0] == "useradd":
+                user_exists_now = True
+                raise subprocess.CalledProcessError(9, args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with self.assertRaisesRegex(RuntimeError, "refusing destructive userdel"):
+            activator.activate(self.stage, self.host, runner, self.group_output, hold_dir=hold_dir)
+        self.assertFalse(any(cmd[0] == "userdel" for cmd in self.commands))
+        self.assertFalse(any(cmd[0] == "groupdel" for cmd in self.commands))
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertTrue(state["pending_user"])
+        self.assertFalse(state["created_user"])
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+    def test_interrupted_groupadd_refuses_unconfirmed_groupdel_and_retains_fence(self):
+        hold_dir = self.root / "held-groupadd-interrupt"
+        group_exists_now = False
+
+        def runner(args, check=False, **kwargs):
+            nonlocal group_exists_now
+            self.commands.append(list(args))
+            if args[:3] == ["systemctl", "--no-ask-password", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                if group_exists_now:
+                    return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:\n", stderr="")
+                return subprocess.CompletedProcess(args, 2, stdout="", stderr="")
+            if args[:2] == ["groupadd", "--system"]:
+                group_exists_now = True
+                raise KeyboardInterrupt("interrupted during groupadd")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with self.assertRaisesRegex(RuntimeError, "refusing destructive groupdel"):
+            activator.activate(self.stage, self.host, runner, self.group_output, hold_dir=hold_dir)
+        self.assertFalse(any(cmd[0] == "groupdel" for cmd in self.commands))
+        state = json.loads((hold_dir / "state.json").read_text())
+        self.assertTrue(state["pending_group"])
+        self.assertFalse(state["created_group"])
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
 
     def test_interrupt_during_fence_arm_retains_fence_token_in_state(self):
         hold_dir = self.root / "held-fence-interrupt"
