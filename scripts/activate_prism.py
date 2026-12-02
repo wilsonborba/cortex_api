@@ -35,17 +35,76 @@ def parse_unit_status(output):
     return fields, main_pid
 
 
-def assert_prism_quiescent(run=subprocess.run):
+def _cgroup_procs_empty(cgroup_dir, require_present=False):
+    procs_file = cgroup_dir / "cgroup.procs"
+    if procs_file.is_symlink():
+        raise RuntimeError(f"cgroup procs path cannot be a symlink: {procs_file}")
+    if not procs_file.exists():
+        if require_present:
+            raise RuntimeError(f"missing cgroup procs file for active/lingering cgroup: {procs_file}")
+        return
+    try:
+        content = procs_file.read_text()
+    except OSError as error:
+        raise RuntimeError(f"could not read cgroup procs {procs_file}: {error}") from error
+    pids = content.split()
+    if pids:
+        raise RuntimeError(f"cgroup {cgroup_dir} is not empty: PIDs={','.join(pids)}")
+
+
+def assert_unit_quiescent(unit_name, run=subprocess.run, filesystem_root=Path("/")):
     result = run([
-        "systemctl", "--no-ask-password", "show", "prism.service",
+        "systemctl", "--no-ask-password", "show", unit_name,
         "--property=LoadState,ActiveState,SubState,MainPID,ControlGroup,InvocationID",
     ], check=False, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError("could not query Prism service quiescence")
+        raise RuntimeError(f"could not query {unit_name} quiescence")
     fields, main_pid = parse_unit_status(result.stdout)
     inactive = fields["ActiveState"] in {"inactive", "failed"} or fields["LoadState"] == "not-found"
     if not inactive or main_pid != 0:
-        raise RuntimeError(f"Prism service is not quiescent: {fields['ActiveState']}/{fields['SubState']} MainPID={main_pid}")
+        raise RuntimeError(f"{unit_name} is not quiescent: {fields['ActiveState']}/{fields['SubState']} MainPID={main_pid}")
+    cgroup_fs = filesystem_root / "sys/fs/cgroup"
+    pinned_cgroup = cgroup_fs / "system.slice" / unit_name
+    _cgroup_procs_empty(pinned_cgroup, require_present=False)
+    control_group = fields.get("ControlGroup", "").strip()
+    if control_group:
+        if not control_group.startswith("/"):
+            raise RuntimeError(f"unexpected ControlGroup path for {unit_name}: {control_group}")
+        reported_cgroup = cgroup_fs / control_group.lstrip("/")
+        _cgroup_procs_empty(reported_cgroup, require_present=cgroup_fs.is_dir())
+
+
+def assert_prism_quiescent(run=subprocess.run, filesystem_root=Path("/")):
+    assert_unit_quiescent("prism.service", run=run, filesystem_root=filesystem_root)
+
+
+class StartupFence:
+    """Blocks on-demand or manual prism.service starts throughout placement/rollback."""
+
+    def __init__(self, filesystem_root):
+        self.root = Path(filesystem_root)
+        self.fence_file = self.root / "run/prism-activation.fence"
+        self.dropin_dir = self.root / "run/systemd/system/prism.service.d"
+        self.dropin_file = self.dropin_dir / "99-activation-fence.conf"
+
+    def arm(self, run=subprocess.run):
+        self.fence_file.parent.mkdir(parents=True, exist_ok=True)
+        self.dropin_dir.mkdir(parents=True, exist_ok=True)
+        self.fence_file.write_text("prism activation in progress\n")
+        self.dropin_file.write_text(f"[Unit]\nConditionPathExists=!{self.fence_file}\n")
+        run(["systemctl", "daemon-reload"], check=True)
+
+    def disarm(self, run=subprocess.run):
+        if self.dropin_file.exists() or self.dropin_file.is_symlink():
+            self.dropin_file.unlink()
+        if self.dropin_dir.is_dir():
+            try:
+                self.dropin_dir.rmdir()
+            except OSError:
+                pass
+        if self.fence_file.exists() or self.fence_file.is_symlink():
+            self.fence_file.unlink()
+        run(["systemctl", "daemon-reload"], check=False)
 
 
 class RuntimePathSnapshot:
@@ -359,12 +418,12 @@ def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
         raise RuntimeError(f"activation destination cannot be a symlink: {path}")
 
 
-def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None):
-    stager.verify_staged(staged)
+def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None, expected_cortex_user=None):
+    stager.verify_staged(staged, cortex_user=expected_cortex_user)
     staged = staged.resolve(strict=True)
     if os.geteuid() != 0 and filesystem_root == Path("/"):
         raise PermissionError("Prism activation requires administrator rights")
-    assert_prism_quiescent(run)
+    assert_prism_quiescent(run, filesystem_root=filesystem_root)
     hold_path = Path(hold_dir) if hold_dir is not None else None
     tx = Transaction(check_output, hold_dir=hold_path)
     host = lambda path: filesystem_root / path.lstrip("/")
@@ -374,6 +433,7 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
     release_dst = host(f"/opt/prism/releases/{release_name}")
     models_src = staged / "models/bonsai"
     system_src = staged / "system"
+    fence = StartupFence(filesystem_root)
     destinations = [
         (host("/opt/prism"), False),
         (host("/opt/prism/releases"), False), (release_dst, False),
@@ -387,14 +447,21 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         (host("/etc/tmpfiles.d/prism.conf"), False),
         (host("/etc/polkit-1/rules.d/49-prism-systemd.rules"), False),
         (host("/run/prism"), False), (host("/run/prism/profile"), False),
+        (fence.fence_file, False), (fence.dropin_dir, False), (fence.dropin_file, False),
         (host("/var/lib/prism/models/bonsai") / next(iter(stager.MODELS)), False),
         (host("/var/lib/prism/models/bonsai") / list(stager.MODELS)[1], False),
     ]
     for destination, allow_symlink in destinations:
         assert_safe_destination(destination, filesystem_root, allow_symlink)
+    assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
     runtime_paths = RuntimePathSnapshot(host("/run/prism"), host("/run/prism/profile"))
-    created_group, created_user = ensure_prism_account(run)
+    fence.arm(run)
+    created_group = False
+    created_user = False
     try:
+        assert_prism_quiescent(run, filesystem_root=filesystem_root)
+        assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
+        created_group, created_user = ensure_prism_account(run)
         gid = prism_gid(check_output)
         for directory, mode, group in (
             (host("/opt/prism"), 0o755, "prism"),
@@ -446,10 +513,13 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         run(["systemctl", "daemon-reload"], check=True)
         # Create only the runtime profile directory and selector; never start or enable Prism.
         run(["systemd-tmpfiles", "--create", str(host("/etc/tmpfiles.d/prism.conf"))], check=True)
+        assert_prism_quiescent(run, filesystem_root=filesystem_root)
+        assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
         if hold_path is not None:
             state_file = hold_path / "state.json"
             tmp_state = hold_path / f".state.{uuid.uuid4().hex}.tmp"
             payload = {
+                "filesystem_root": str(filesystem_root),
                 "tx": tx.export_state(),
                 "runtime_paths": runtime_paths.export_state(),
                 "created_group": created_group,
@@ -459,6 +529,7 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             os.replace(tmp_state, state_file)
         else:
             tx.commit()
+            fence.disarm(run)
     except Exception:
         rollback_errors = []
         for rollback in (tx.rollback, runtime_paths.restore):
@@ -473,6 +544,15 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
             run(["groupdel", "prism"], check=False)
         if hold_path is not None:
             shutil.rmtree(hold_path, ignore_errors=True)
+        quiescent_after_rollback = False
+        if not rollback_errors:
+            try:
+                assert_prism_quiescent(run, filesystem_root=filesystem_root)
+                quiescent_after_rollback = True
+            except Exception as verify_error:
+                rollback_errors.append(str(verify_error))
+        if not rollback_errors and quiescent_after_rollback:
+            fence.disarm(run)
         if rollback_errors:
             raise RuntimeError("activation rollback was incomplete: " + "; ".join(rollback_errors))
         raise
@@ -481,11 +561,13 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
 def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_output):
     hold_path = Path(hold_dir)
     payload = json.loads((hold_path / "state.json").read_text())
+    filesystem_root = Path(payload.get("filesystem_root", "/"))
+    fence = StartupFence(filesystem_root)
     try:
-        assert_prism_quiescent(run)
+        assert_prism_quiescent(run, filesystem_root=filesystem_root)
     except RuntimeError:
         run(["systemctl", "stop", "prism.service"], check=False)
-        assert_prism_quiescent(run)
+        assert_prism_quiescent(run, filesystem_root=filesystem_root)
     tx = Transaction.from_state(payload["tx"], check_output=check_output)
     runtime_paths = RuntimePathSnapshot.from_state(payload["runtime_paths"])
     rollback_errors = []
@@ -500,17 +582,31 @@ def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_ou
     if payload.get("created_group"):
         run(["groupdel", "prism"], check=False)
     shutil.rmtree(hold_path, ignore_errors=True)
+    if not rollback_errors:
+        try:
+            assert_prism_quiescent(run, filesystem_root=filesystem_root)
+        except Exception as verify_error:
+            rollback_errors.append(str(verify_error))
     if rollback_errors:
         raise RuntimeError("held activation rollback was incomplete: " + "; ".join(rollback_errors))
+    fence.disarm(run)
 
 
-def commit_held(hold_dir):
-    shutil.rmtree(Path(hold_dir), ignore_errors=True)
+def commit_held(hold_dir, run=subprocess.run):
+    hold_path = Path(hold_dir)
+    filesystem_root = Path("/")
+    state_file = hold_path / "state.json"
+    if state_file.exists():
+        payload = json.loads(state_file.read_text())
+        filesystem_root = Path(payload.get("filesystem_root", "/"))
+    StartupFence(filesystem_root).disarm(run)
+    shutil.rmtree(hold_path, ignore_errors=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--cortex-user", default=None)
     parser.add_argument("--hold-rollback", type=Path)
     parser.add_argument("--rollback", type=Path)
     parser.add_argument("--commit", type=Path)
@@ -528,11 +624,11 @@ def main():
             if args.staged is not None or args.hold_rollback is not None:
                 parser.error("--preflight does not accept extra arguments")
             assert_prism_quiescent()
-            print("Prism service is quiescent (inactive/failed/not-found with MainPID=0).")
+            print("Prism service is quiescent (inactive/failed/not-found with empty cgroup and MainPID=0).")
             return 0
         if args.staged is None:
             parser.error("a verified staged Prism directory is required")
-        activate(args.staged, hold_dir=args.hold_rollback)
+        activate(args.staged, hold_dir=args.hold_rollback, expected_cortex_user=args.cortex_user)
     except Exception as error:
         print(f"Prism activation failed and installed files were rolled back: {error}", file=sys.stderr)
         return 1

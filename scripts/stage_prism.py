@@ -105,7 +105,10 @@ def check_runtime(source, entries):
         raise ValueError("runtime inventory does not match the pinned file list")
     for entry in entries:
         path = source / entry["path"]
-        if path.is_symlink():
+        is_link = path.is_symlink()
+        if bool(entry.get("symlink")) != is_link:
+            raise ValueError(f"runtime file type mismatch: {path.name}")
+        if is_link:
             target = os.readlink(path)
             if target != entry.get("target") or Path(target).name != target:
                 raise ValueError(f"runtime symlink target mismatch: {path.name}")
@@ -178,10 +181,16 @@ def verify_staged(destination, manifest=None, cortex_user=None):
     user_file = destination / "cortex-user.txt"
     if user_file.is_symlink() or not user_file.is_file():
         raise ValueError("staged Cortex service identity file is invalid")
-    if cortex_user is None:
-        cortex_user = user_file.read_text().strip()
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", cortex_user):
+    file_user = user_file.read_text().strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", file_user):
         raise ValueError("invalid staged Cortex service username")
+    if cortex_user is None:
+        cortex_user = file_user
+    else:
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", cortex_user):
+            raise ValueError("invalid expected Cortex service username")
+        if file_user != cortex_user:
+            raise ValueError("staged Cortex service identity does not match verified Cortex unit")
     for directory_name in ("releases", "models", "system"):
         directory = destination / directory_name
         if directory.is_symlink() or not directory.is_dir():
@@ -232,7 +241,9 @@ def main():
                 raise ValueError("stage requires runtime, models, and a valid Cortex service username")
             stage(args.runtime, args.models, args.destination, args.cortex_user)
         else:
-            verify_staged(args.destination, manifest)
+            if not args.cortex_user or "/" in args.cortex_user:
+                raise ValueError("check requires --cortex-user matching the verified Cortex unit")
+            verify_staged(args.destination, manifest, args.cortex_user)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"Prism staging verification failed: {error}", file=sys.stderr)
         return 1

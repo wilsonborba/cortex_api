@@ -100,8 +100,11 @@ fi
 (cd var/deploy; sha256sum --check --status artifacts.sha256) || {
   printf 'Prepared artifacts changed. Run install.sh --prepare again.\n' >&2; exit 1;
 }
+expected_cortex_user=$(python3 -c 'import pathlib,sys; users=[l.split("=",1)[1].strip() for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if l.startswith("User=")]; print(users[0]) if len(users)==1 and users[0] else sys.exit(1)' var/deploy/cortex-api.service) || {
+  printf 'Prepared Cortex unit is missing a valid User setting.\n' >&2; exit 1;
+}
 if [ -d var/deploy/prism ]; then
-  python3 scripts/stage_prism.py check var/deploy/prism || {
+  python3 scripts/stage_prism.py check var/deploy/prism --cortex-user "$expected_cortex_user" || {
     printf 'Prepared Prism assets changed or failed verification. Run install.sh --prepare again.\n' >&2; exit 1;
   }
 elif [ "$prism_enabled" = true ]; then
@@ -217,8 +220,13 @@ rollback_cortex() {
 }
 
 if [ -d var/deploy/prism ]; then
+  for unit in "${units[@]}"; do
+    if [ "${prior_active[$unit]}" = active ]; then
+      systemctl stop "$unit.service" || { rollback_cortex; exit 1; }
+    fi
+  done
   python3 scripts/activate_prism.py --preflight
-  python3 scripts/activate_prism.py --hold-rollback "$rollback_dir/prism" var/deploy/prism
+  python3 scripts/activate_prism.py --cortex-user "$expected_cortex_user" --hold-rollback "$rollback_dir/prism" var/deploy/prism
   prism_held=true
 fi
 mkdir -p target/release

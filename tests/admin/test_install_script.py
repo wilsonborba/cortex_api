@@ -337,6 +337,24 @@ if args[0]=='show': print('0')
         svc_calls = (self.repo / 'svc-rollback.log').read_text().splitlines()
         self.assertIn('stop cortex-api.service', svc_calls)
 
+    def test_check_binds_prism_identity_to_verified_cortex_unit(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+from pathlib import Path
+root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+if len(args)>=3 and args[0].endswith('stage_prism.py') and args[1]=='check':
+ with (root/'check-user.log').open('w') as f:f.write(' '.join(args[2:])+'\\n')
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        self.run_script('--check')
+        logged = (self.repo / 'check-user.log').read_text()
+        self.assertIn('--cortex-user ', logged)
+
 
 if __name__ == '__main__':
     unittest.main()

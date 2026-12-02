@@ -129,6 +129,22 @@ class PrismStagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile binding mismatch"):
             stager.load_manifest()
 
+    def test_same_byte_regular_file_replacing_pinned_symlink_fails_closed(self):
+        target_bytes = (self.runtime / "libllama.so.1").read_bytes()
+        (self.runtime / "libllama.so").unlink()
+        (self.runtime / "libllama.so").write_bytes(target_bytes)
+        with self.assertRaisesRegex(ValueError, "file type mismatch"):
+            stager.check_runtime(self.runtime, stager.load_manifest()["entries"])
+
+    def test_coherent_alternate_cortex_user_in_staged_files_fails_check(self):
+        stager.stage(self.runtime, self.models, self.stage, "cortex")
+        (self.stage / "cortex-user.txt").write_text("otheruser\n")
+        for name in stager.DEPLOYMENTS:
+            path = self.stage / "system" / name
+            path.write_text(path.read_text().replace("cortex", "otheruser"))
+        with self.assertRaisesRegex(ValueError, "does not match verified Cortex unit"):
+            stager.verify_staged(self.stage, cortex_user="cortex")
+
     def test_deployment_source_pin_mismatch_fails_closed(self):
         with (self.deploy / "prism-launch").open("a") as stream:
             stream.write("arbitrary shell command\n")
@@ -449,6 +465,45 @@ class PrismActivationTests(unittest.TestCase):
         activator.commit_held(hold_dir)
         self.assertFalse(hold_dir.exists())
         self.assertEqual(os.readlink(self.host / "opt/prism/current"), f"releases/{stager.RUNTIME_RELEASE}")
+
+    def test_nonempty_prism_cgroup_with_main_pid_zero_refuses_before_mutation(self):
+        cgroup_procs = self.host / "sys/fs/cgroup/system.slice/prism.service/cgroup.procs"
+        cgroup_procs.parent.mkdir(parents=True)
+        cgroup_procs.write_text("4321\n")
+        with self.assertRaisesRegex(RuntimeError, "not empty"):
+            activator.activate(self.stage, self.host, self.command_runner(), self.group_output)
+        self.assertEqual(len(self.commands), 1)
+        self.assertFalse((self.host / "opt/prism").exists())
+        self.assertFalse((self.host / "run/prism-activation.fence").exists())
+
+    def test_start_racing_placement_triggers_rollback_and_cleans_or_retains_fence(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        show_calls = 0
+
+        def racing_runner(args, check=False, **kwargs):
+            nonlocal show_calls
+            self.commands.append(list(args))
+            if args[:2] == ["getent", "passwd"]:
+                return subprocess.CompletedProcess(args, 0, stdout="prism:x:123:123:Prism:/nonexistent:/usr/sbin/nologin\n", stderr="")
+            if args[:2] == ["getent", "group"]:
+                return subprocess.CompletedProcess(args, 0, stdout="prism:x:123\n", stderr="")
+            if args[:4] == ["systemctl", "--no-ask-password", "show", "prism.service"]:
+                show_calls += 1
+                if show_calls >= 3:
+                    return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=777\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            if args[:4] == ["systemctl", "--no-ask-password", "show", "cortex-api.service"]:
+                return subprocess.CompletedProcess(args, 0, stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with self.assertRaisesRegex(RuntimeError, "not quiescent"):
+                activator.activate(self.stage, self.host, racing_runner, self.group_output)
+        self.assertEqual(os.readlink(self.host / "opt/prism/current"), "releases/previous")
+        self.assertFalse((self.host / "opt/prism/releases" / stager.RUNTIME_RELEASE).exists())
+        self.assertTrue((self.host / "run/prism-activation.fence").exists())
 
 
 if __name__ == "__main__":

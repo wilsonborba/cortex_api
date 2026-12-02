@@ -94,19 +94,26 @@ IDs, mismatched artifacts, failed readiness checks, and disabled T1 selection
 fail closed. The accepted runtime server hash and complete bundled dependency
 inventory are pinned in `deploy/prism/runtime-manifest.json`.
 
-Host resource and fallback contract (RTX 4070 Laptop 8 GB, 16 GB host RAM):
+Host resource and evaluation limits (RTX 4070 Laptop 8 GB, 16 GB host RAM):
 
-- Measured 8192 context (`q8_0` KV) peak VRAM used: `6154 MiB` (`1780 MiB` free)
-  for `bonsai25-uncensored` and non-MTP `bonsai25-official`; `6924 MiB`
-  (`1010 MiB` free) for MTP `bonsai25-official`.
-- Pre-launch GPU gate requires `>= 7600 MiB` free VRAM, `>= 4 GiB`
-  `MemAvailable`, zero foreign GPU compute processes, and an empty Ollama
-  `/api/ps` list under the host GPU lock. Never unload unrelated GPU workloads
-  without explicit administrator authorization.
-- Bounded fallback order if free VRAM is below threshold or MTP allocation fails:
-  use `bonsai25-uncensored` (or Official without MTP at `6154 MiB` measured),
-  then reduce context to `4096` (`6014 MiB` measured). Never infer fit or speed
-  from model file sizes alone; each fallback requires a separate bounded check.
+- Production `prism-launch` fixes two 8192-context profiles (`--cache-type-k q8_0`
+  and `--cache-type-v q8_0`): `bonsai25-uncensored` and `bonsai25-official`
+  (MTP). Official non-MTP and `4096` context are not selectable production
+  variants, and smaller per-request `context_tokens` inputs do not change the
+  fixed server allocation.
+- Measured 8192 context (`q8_0` KV) peak VRAM used in retained benchmarks:
+  `6154 MiB` (`1780 MiB` free) for `bonsai25-uncensored` and non-MTP
+  `bonsai25-official`; `6924 MiB` (`1010 MiB` free) for MTP `bonsai25-official`.
+- The `>= 7600 MiB` free VRAM and `>= 4 GiB` `MemAvailable` guards in
+  `src/dal/remote/prism_supervisor.rs` (`evaluation_resources_ok`) apply only
+  to the ignored real-model GPU evaluation tests, not automatic production
+  launch admission.
+- Because `bonsai25-official` (MTP) leaves `1010 MiB` VRAM headroom at 8192
+  context, the immediate selectable mitigation under VRAM pressure is switching
+  to `bonsai25-uncensored` (`6154 MiB` peak measured). Non-MTP Official
+  (`6154 MiB` measured) or `4096` context (`6014 MiB` measured) would require a
+  separately reviewed launcher update and separate bounded evaluation. Never
+  infer fit or speed from model file sizes alone.
 
 Plain labelled context is the default selected by the fixed real-model experiment.
 JSON and TOON remain configurable for model context. Service traffic stays JSON.
