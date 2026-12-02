@@ -8,20 +8,89 @@ use crate::{
             cache::{CacheKey, Lifetime},
             memory_graph::GraphError,
             memory_overview::{
-                Cursor, ItemsQuery, SourceFilter, SourceKind, normalize_title, relation_kind,
-                short_summary, tag_label, type_label,
+                Cursor, ItemsQuery, Period, SourceFilter, SourceKind, normalize_title,
+                relation_kind, short_summary, tag_label, type_label,
             },
             storage::AppUser,
         },
         services::memory_graph::MemoryGraph,
     },
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One group of `/items`: title, count, first and last date.
 type GroupRow<'a> = (&'a str, usize, DateTime<Utc>, DateTime<Utc>);
+
+const MAX_GROUP_CURSOR_BYTES: usize = 4096;
+const MAX_GROUP_ID_BYTES: usize = 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupPageCursor {
+    version: u8,
+    kind: String,
+    source: SourceFilter,
+    period: Period,
+    query_sha256: String,
+    last_at: DateTime<Utc>,
+    id: String,
+}
+
+impl GroupPageCursor {
+    fn new(
+        source: SourceFilter,
+        period: Period,
+        query: &str,
+        last_at: DateTime<Utc>,
+        id: &str,
+    ) -> Self {
+        let digest = Sha256::digest(query.as_bytes());
+        Self {
+            version: 1,
+            kind: "memory_group".into(),
+            source,
+            period,
+            query_sha256: format!("{digest:x}"),
+            last_at,
+            id: id.to_owned(),
+        }
+    }
+
+    fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("group cursor is serializable"))
+    }
+
+    fn decode(raw: &str, query: &ItemsQuery, normalized_query: &str) -> Option<Self> {
+        if raw.is_empty() || raw.len() > MAX_GROUP_CURSOR_BYTES {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
+        if URL_SAFE_NO_PAD.encode(&bytes) != raw {
+            return None;
+        }
+        let cursor: Self = serde_json::from_slice(&bytes).ok()?;
+        let expected = Self::new(
+            query.source,
+            query.period,
+            normalized_query,
+            cursor.last_at.clone(),
+            &cursor.id,
+        );
+        (cursor.version == 1
+            && cursor.kind == "memory_group"
+            && !cursor.id.is_empty()
+            && cursor.id.len() <= MAX_GROUP_ID_BYTES
+            && cursor.source == expected.source
+            && cursor.period == expected.period
+            && cursor.query_sha256 == expected.query_sha256)
+            .then_some(cursor)
+    }
+}
 
 /// Default and largest page size of `/items`.
 pub const DEFAULT_LIMIT: usize = 50;
@@ -427,10 +496,6 @@ impl Index {
         if limit == 0 || limit > MAX_LIMIT {
             return Err(GraphError::Invalid);
         }
-        let cursor = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
-            Some(raw) => Some(Cursor::decode(raw).ok_or(GraphError::Invalid)?),
-            None => None,
-        };
         let since = query.period.since(now);
         let needle = query
             .q
@@ -438,6 +503,33 @@ impl Index {
             .map(|q| q.trim().to_lowercase())
             .filter(|q| !q.is_empty());
         let group = query.group_id.as_deref().filter(|g| !g.is_empty());
+        let grouped = matches!(
+            query.source,
+            SourceFilter::Chat | SourceFilter::File | SourceFilter::Person | SourceFilter::Topic
+        );
+        if query.group_page && (!grouped || group.is_some()) {
+            return Err(GraphError::Invalid);
+        }
+        let group_cursor = if query.group_page {
+            query
+                .cursor
+                .as_deref()
+                .map(|raw| {
+                    GroupPageCursor::decode(raw, query, needle.as_deref().unwrap_or(""))
+                        .ok_or(GraphError::Invalid)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let cursor = if query.group_page {
+            None
+        } else {
+            match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+                Some(raw) => Some(Cursor::decode(raw).ok_or(GraphError::Invalid)?),
+                None => None,
+            }
+        };
         let filtered: Vec<&Memory> = self
             .memories
             .iter()
@@ -470,10 +562,6 @@ impl Index {
             })
             .collect();
         let total = filtered.len();
-        let grouped = matches!(
-            query.source,
-            SourceFilter::Chat | SourceFilter::File | SourceFilter::Person | SourceFilter::Topic
-        );
         if grouped && group.is_none() {
             let mut groups: HashMap<&str, GroupRow> = HashMap::new();
             for m in &filtered {
@@ -494,6 +582,38 @@ impl Index {
                 SourceFilter::Person => "person",
                 _ => "topic",
             };
+            if query.group_page {
+                let start = group_cursor.as_ref().map_or(0, |cursor| {
+                    list.iter()
+                        .position(|(id, row)| {
+                            row.3 < cursor.last_at
+                                || (row.3 == cursor.last_at && *id > cursor.id.as_str())
+                        })
+                        .unwrap_or(list.len())
+                });
+                let end = start.saturating_add(limit).min(list.len());
+                let page = &list[start..end];
+                let next_cursor = (end < list.len()).then(|| {
+                    let (id, (_, _, _, last_at)) = page.last().expect("non-empty page has next");
+                    GroupPageCursor::new(
+                        query.source,
+                        query.period,
+                        needle.as_deref().unwrap_or(""),
+                        last_at.to_owned(),
+                        id,
+                    )
+                    .encode()
+                });
+                return Ok(json!({
+                    "items": [],
+                    "groups": page.iter().map(|(id, (title, count, first, last))| json!({
+                        "id": id, "kind": kind, "title": title, "count": count,
+                        "first_at": first, "last_at": last,
+                    })).collect::<Vec<_>>(),
+                    "next_cursor": next_cursor,
+                    "total": total,
+                }));
+            }
             return Ok(json!({
                 "items": [],
                 "groups": list.iter().map(|(id, (title, count, first, last))| json!({

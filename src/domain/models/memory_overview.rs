@@ -23,9 +23,11 @@ pub struct ItemsQuery {
     pub q: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub group_page: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFilter {
     #[default]
@@ -37,7 +39,7 @@ pub enum SourceFilter {
     Topic,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Period {
     /// The last 24 hours: the server does not know the local midnight.
     #[serde(rename = "today")]
