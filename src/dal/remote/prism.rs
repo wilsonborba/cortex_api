@@ -57,7 +57,6 @@ impl IdleUnloadState {
         self: &std::sync::Arc<Self>,
         queue: Scheduler,
         supervisor: Option<std::sync::Arc<dyn PrismProcessControl>>,
-        policy: KeepAlivePolicy,
     ) -> ActivityGuard {
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -66,7 +65,6 @@ impl IdleUnloadState {
             state: std::sync::Arc::clone(self),
             queue,
             supervisor,
-            policy,
             handled: false,
         }
     }
@@ -90,7 +88,6 @@ struct ActivityGuard {
     state: std::sync::Arc<IdleUnloadState>,
     queue: Scheduler,
     supervisor: Option<std::sync::Arc<dyn PrismProcessControl>>,
-    policy: KeepAlivePolicy,
     handled: bool,
 }
 
@@ -435,7 +432,6 @@ impl Prism {
             let activity = self.idle.enter(
                 self.queue.clone(),
                 self.supervisor.as_ref().map(std::sync::Arc::clone),
-                keep_alive_policy,
             );
             drop(self.idle.gate.lock().await);
             let profile = output.profile();
@@ -1750,11 +1746,7 @@ mod tests {
         let supervisor = Arc::new(ControllableProcessControl::new(false));
         let sup_dyn: Arc<dyn PrismProcessControl> = supervisor.clone();
 
-        let g1 = state.enter(
-            queue.clone(),
-            Some(Arc::clone(&sup_dyn)),
-            KeepAlivePolicy::After(std::time::Duration::from_millis(30)),
-        );
+        let g1 = state.enter(queue.clone(), Some(Arc::clone(&sup_dyn)));
         let (remaining, epoch1) = g1.finish();
         assert_eq!(remaining, 0);
         let _ = spawn_tracked_stop(
@@ -1764,11 +1756,7 @@ mod tests {
             Arc::clone(&sup_dyn),
         );
 
-        let g2 = state.enter(
-            queue.clone(),
-            Some(Arc::clone(&sup_dyn)),
-            KeepAlivePolicy::After(std::time::Duration::from_millis(20)),
-        );
+        let g2 = state.enter(queue.clone(), Some(Arc::clone(&sup_dyn)));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(
             supervisor.stops.load(std::sync::atomic::Ordering::SeqCst),

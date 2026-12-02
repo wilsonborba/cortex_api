@@ -581,6 +581,52 @@ class PrismActivationTests(unittest.TestCase):
         self.assertFalse((self.host / "opt/prism/releases" / stager.RUNTIME_RELEASE).exists())
         self.assertTrue((self.host / "run/prism-activation.fence").exists())
 
+    def test_interrupt_before_normal_end_leaves_serialized_state_and_backups(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        hold_dir = self.root / "held-interrupt"
+        original_replace_link = activator.Transaction.replace_link
+
+        def interrupt_on_link(tx_self, target, destination):
+            original_replace_link(tx_self, target, destination)
+            raise KeyboardInterrupt("simulated SIGINT")
+
+        with unittest.mock.patch.object(activator.os, "chown"):
+            with unittest.mock.patch.object(activator.Transaction, "replace_link", interrupt_on_link):
+                with unittest.mock.patch.object(activator.RuntimePathSnapshot, "restore", side_effect=OSError("restore failed")):
+                    with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                        activator.activate(
+                            self.stage,
+                            self.host,
+                            self.command_runner(),
+                            self.group_output,
+                            hold_dir=hold_dir,
+                        )
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertTrue(any((hold_dir / "backups").iterdir()))
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
+    def test_runtime_restore_failure_after_tx_rollback_preserves_backups_and_state(self):
+        (self.host / "opt/prism/releases").mkdir(parents=True)
+        (self.host / "opt/prism/releases/previous").mkdir()
+        (self.host / "opt/prism/current").symlink_to("releases/previous")
+        hold_dir = self.root / "held-runtime-fail"
+        with unittest.mock.patch.object(activator.os, "chown"):
+            activator.activate(
+                self.stage,
+                self.host,
+                self.command_runner(),
+                self.group_output,
+                hold_dir=hold_dir,
+            )
+        with unittest.mock.patch.object(activator.RuntimePathSnapshot, "restore", side_effect=OSError("runtime err")):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                activator.rollback_held(hold_dir, self.command_runner(), self.group_output)
+        self.assertTrue((hold_dir / "state.json").is_file())
+        self.assertTrue(any((hold_dir / "backups").iterdir()))
+        self.assertTrue((self.host / "run/prism-activation.fence").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

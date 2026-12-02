@@ -40,7 +40,8 @@ class InstallerTests(unittest.TestCase):
         self.bin = self.base / 'bin'
         self.bin.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + ':' + os.environ['PATH'],
-                        TEST_REPO=str(self.repo), TEST_BUILD=str(self.build), TEST_ADMIN='1')
+                        TEST_REPO=str(self.repo), TEST_BUILD=str(self.build), TEST_ADMIN='1',
+                        CORTEX_CGROUP_ROOT=str(self.base / 'cgroup'))
         self.helper('cargo', '''import json,os,sys
 from pathlib import Path
 args=sys.argv[1:]
@@ -74,9 +75,9 @@ elif args and args[0].endswith('activate_prism.py'):
  with (root/'order.log').open('a') as f:f.write(event+'\\n')
 else: os.execv('/usr/bin/python3',['python3']+args)
 ''')
-        self.helper('systemctl', '''import json,os,subprocess,sys
+        self.helper('systemctl', '''import json,os,signal,subprocess,sys
 from pathlib import Path
-root=Path(os.environ['TEST_REPO']);args=sys.argv[1:];state=root/'pids.json'
+root=Path(os.environ['TEST_REPO']);args=[a for a in sys.argv[1:] if a!='--no-ask-password'];state=root/'pids.json'
 pids=json.loads(state.read_text()) if state.exists() else {}
 with (root/'service.log').open('a') as f:f.write(' '.join(args)+'\\n')
 with (root/'order.log').open('a') as f:f.write('systemctl:'+' '.join(args)+'\\n')
@@ -86,7 +87,21 @@ if args[0]=='restart':
   p=subprocess.Popen([str(root/'target/release'/name),'60'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
   pids[unit]=p.pid
  state.write_text(json.dumps(pids))
-elif args[0]=='show':print(pids.get(args[1],0))
+elif args[0]=='stop':
+ for unit in args[1:]:
+  pid=pids.pop(unit,0)
+  if pid:
+   try: os.kill(pid,signal.SIGTERM)
+   except ProcessLookupError: pass
+ state.write_text(json.dumps(pids))
+elif args[0]=='show':
+ pid=pids.get(args[1],0)
+ if any('LoadState' in a for a in args):
+  active='active' if args[1] in pids else 'inactive'
+  sub='running' if args[1] in pids else 'dead'
+  print(f'LoadState=loaded\\nActiveState={active}\\nSubState={sub}\\nMainPID={pid}\\nControlGroup=')
+ else:
+  print(pid)
 elif args[0]=='is-active':sys.exit(0 if args[-1] in pids else 1)
 ''')
         self.addCleanup(self.stop_doubles)
@@ -321,11 +336,15 @@ else: os.execv('/usr/bin/python3',['python3']+args)
 ''')
         self.helper('systemctl', '''import sys
 from pathlib import Path
-root=Path(os.environ['TEST_REPO']);args=sys.argv[1:]
+root=Path(os.environ['TEST_REPO']);args=[a for a in sys.argv[1:] if a!='--no-ask-password']
 with (root/'svc-rollback.log').open('a') as f:f.write(' '.join(args)+'\\n')
 if args[0]=='is-enabled': sys.exit(1)
 if args[0]=='is-active': sys.exit(1)
-if args[0]=='show': print('0')
+if args[0]=='show':
+ if any('LoadState' in a for a in args):
+  print('LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\nControlGroup=')
+ else:
+  print('0')
 ''')
         r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
                            env=self.env, capture_output=True, text=True, timeout=20)
@@ -379,12 +398,19 @@ else: os.execv('/usr/bin/python3',['python3']+args)
 ''')
         self.helper('systemctl', '''import json,os,signal,subprocess,sys
 from pathlib import Path
-root=Path(os.environ['TEST_REPO']);args=sys.argv[1:];state=root/'pids.json'
+root=Path(os.environ['TEST_REPO']);args=[a for a in sys.argv[1:] if a!='--no-ask-password'];state=root/'pids.json'
 pids=json.loads(state.read_text()) if state.exists() else {}
 with (root/'preflight-svc.log').open('a') as f:f.write(' '.join(args)+'\\n')
 if args[0]=='is-enabled': print('enabled'); sys.exit(0)
 if args[0]=='is-active': sys.exit(0 if args[-1] in pids else 1)
-if args[0]=='show': print(pids.get(args[1],0))
+if args[0]=='show':
+ pid=pids.get(args[1],0)
+ if any('LoadState' in a for a in args):
+  active='active' if args[1] in pids else 'inactive'
+  sub='running' if args[1] in pids else 'dead'
+  print(f'LoadState=loaded\\nActiveState={active}\\nSubState={sub}\\nMainPID={pid}\\nControlGroup=')
+ else:
+  print(pid)
 if args[0]=='stop':
  pid=pids.pop(args[1],0)
  if pid:
@@ -450,6 +476,72 @@ else: os.execv('/usr/bin/python3',['python3']+args)
         gate_log = (self.repo / 'gate.log').read_text().splitlines()
         self.assertTrue(any('--placement-only' in line for line in gate_log))
         self.assertIn('--release-gpu-hold', gate_log)
+
+    def test_activator_partial_failure_preserving_hold_dir_keeps_rollback_dir(self):
+        self.env['CORTEX_BONSAI_ENABLED'] = 'true'
+        self.env['CORTEX_PRISM_RUNTIME_SOURCE'] = str(self.base / 'runtime-input')
+        self.env['CORTEX_BONSAI_MODEL_SOURCE'] = str(self.base / 'model-input')
+        (self.base / 'runtime-input').mkdir()
+        (self.base / 'model-input').mkdir()
+        self.run_script('--prepare')
+        self.helper('python3', '''import os,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args and args[0].endswith('activate_prism.py') and '--hold-rollback' in args:
+ hold=Path(args[args.index('--hold-rollback')+1])
+ hold.mkdir(parents=True,exist_ok=True)
+ (hold/'state.json').write_text('{"retained":true}')
+ sys.exit(1)
+elif len(args)>=3 and args[0].endswith('stage_prism.py'):
+ pass
+else: os.execv('/usr/bin/python3',['python3']+args)
+''')
+        r = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        retained = list((self.repo / 'var').glob('rollback.*/prism/state.json'))
+        self.assertTrue(retained)
+
+    def test_rollback_refuses_overwrite_when_quiescence_unknown_or_cgroup_populated(self):
+        (self.repo / 'target/release').mkdir(parents=True)
+        (self.repo / 'target/release' / self.names[0]).write_text('prior binary')
+        self.run_script('--prepare')
+        self.helper('systemctl', '''import sys
+args=[a for a in sys.argv[1:] if a!='--no-ask-password']
+if args[0]=='is-enabled': sys.exit(1)
+if args[0]=='is-active': sys.exit(1)
+if args[0]=='restart': sys.exit(1)
+if args[0]=='show': sys.exit(1)
+''')
+        r1 = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                            env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertEqual((self.repo / 'target/release' / self.names[0]).read_bytes(),
+                         (self.build / 'release' / self.names[0]).read_bytes())
+        self.assertTrue(list((self.repo / 'var').glob('rollback.*')))
+
+        shutil.rmtree(self.repo / 'var/rollback.' + next((self.repo / 'var').glob('rollback.*')).name.split('.', 1)[1], ignore_errors=True)
+        cg = self.base / 'cgroup/system.slice/cortex-api.service'
+        (cg / 'child').mkdir(parents=True)
+        (cg / 'cgroup.events').write_text('populated 1\n')
+        (cg / 'cgroup.procs').write_text('')
+        (cg / 'child/cgroup.procs').write_text('888\n')
+        self.helper('systemctl', '''import sys
+args=[a for a in sys.argv[1:] if a!='--no-ask-password']
+if args[0]=='is-enabled': sys.exit(1)
+if args[0]=='is-active': sys.exit(1)
+if args[0]=='restart': sys.exit(1)
+if args[0]=='show':
+ if any('LoadState' in a for a in args):
+  print('LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\nControlGroup=/system.slice/cortex-api.service')
+ else:
+  print('0')
+''')
+        r2 = subprocess.run(['bash', str(self.repo / 'scripts' / self.script), '--activate'],
+                            env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn('refusing file restoration', r2.stderr)
+        self.assertTrue(list((self.repo / 'var').glob('rollback.*')))
 
 
 if __name__ == '__main__':

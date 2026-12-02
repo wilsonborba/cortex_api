@@ -275,16 +275,21 @@ class RuntimePathSnapshot:
 
 
 class Transaction:
-    def __init__(self, check_output=subprocess.check_output, hold_dir=None):
+    def __init__(self, check_output=subprocess.check_output, hold_dir=None, on_change=None):
         self.backups = {}
         self.metadata = {}
         self.created_dirs = []
         self.temp_paths = []
         self.check_output = check_output
         self.hold_dir = Path(hold_dir) if hold_dir is not None else None
+        self.on_change = on_change
         self.backup_counter = 0
         if self.hold_dir is not None:
             (self.hold_dir / "backups").mkdir(parents=True, exist_ok=True)
+
+    def _notify_change(self):
+        if self.on_change is not None:
+            self.on_change()
 
     def mkdir(self, path, mode, group=None):
         self.remember_metadata(path)
@@ -296,6 +301,7 @@ class Transaction:
         path.mkdir(parents=True, exist_ok=True)
         for item in reversed(missing):
             self.created_dirs.append(item)
+        self._notify_change()
         os.chmod(path, mode)
         if group is not None:
             gid = int(self.check_output(["getent", "group", group], text=True).split(":")[2])
@@ -305,6 +311,7 @@ class Transaction:
         if path.exists() and not path.is_symlink() and path not in self.metadata:
             old = path.stat()
             self.metadata[path] = (old.st_mode & 0o7777, old.st_uid, old.st_gid)
+            self._notify_change()
 
     def ensure_parent(self, path):
         missing = []
@@ -314,12 +321,15 @@ class Transaction:
             current = current.parent
         path.mkdir(parents=True, exist_ok=True)
         self.created_dirs.extend(reversed(missing))
+        if missing:
+            self._notify_change()
 
     def backup(self, path):
         if path in self.backups:
             return
         if not path.exists() and not path.is_symlink():
             self.backups[path] = None
+            self._notify_change()
             return
         if self.hold_dir is not None:
             backup_root = self.hold_dir / "backups" / str(self.backup_counter)
@@ -337,6 +347,7 @@ class Transaction:
             shutil.copy2(path, saved)
         old = path.lstat()
         self.backups[path] = (saved, old.st_mode & 0o7777, old.st_uid, old.st_gid)
+        self._notify_change()
 
     @staticmethod
     def temporary_sibling(path):
@@ -383,7 +394,7 @@ class Transaction:
             if tmp.exists() or tmp.is_symlink():
                 tmp.unlink()
 
-    def rollback(self):
+    def rollback(self, clean_backups=True):
         for path, saved_state in reversed(list(self.backups.items())):
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
@@ -410,12 +421,16 @@ class Transaction:
                 path.rmdir()
             except OSError:
                 pass
+        if clean_backups:
+            self.discard_backups()
+
+    def discard_backups(self):
         for path in self.temp_paths:
             shutil.rmtree(path, ignore_errors=True)
+        self.temp_paths.clear()
 
     def commit(self):
-        for path in self.temp_paths:
-            shutil.rmtree(path, ignore_errors=True)
+        self.discard_backups()
 
     def export_state(self):
         backups = []
@@ -506,6 +521,24 @@ def assert_safe_destination(path, filesystem_root, allow_leaf_symlink=False):
         raise RuntimeError(f"activation destination cannot be a symlink: {path}")
 
 
+def _write_hold_state(hold_path, filesystem_root, fence_token, tx, runtime_paths, created_group, created_user):
+    if hold_path is None:
+        return
+    hold_path.mkdir(parents=True, exist_ok=True)
+    state_file = hold_path / "state.json"
+    tmp_state = hold_path / f".state.{uuid.uuid4().hex}.tmp"
+    payload = {
+        "filesystem_root": str(filesystem_root),
+        "fence_token": fence_token,
+        "tx": tx.export_state(),
+        "runtime_paths": runtime_paths.export_state(),
+        "created_group": created_group,
+        "created_user": created_user,
+    }
+    tmp_state.write_text(json.dumps(payload))
+    os.replace(tmp_state, state_file)
+
+
 def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output=subprocess.check_output, hold_dir=None, expected_cortex_user=None, placement_only=False):
     stager.verify_staged(staged, cortex_user=expected_cortex_user)
     staged = staged.resolve(strict=True)
@@ -513,7 +546,6 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         raise PermissionError("Prism activation requires administrator rights")
     assert_prism_quiescent(run, filesystem_root=filesystem_root)
     hold_path = Path(hold_dir) if hold_dir is not None else None
-    tx = Transaction(check_output, hold_dir=hold_path)
     host = lambda path: filesystem_root / path.lstrip("/")
     stage_manifest = stager.load_manifest()
     release_name = stage_manifest["release"]
@@ -550,12 +582,27 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
     fence_armed = False
     created_group = False
     created_user = False
+
+    def persist_state():
+        _write_hold_state(
+            hold_path,
+            filesystem_root,
+            fence.token,
+            tx,
+            runtime_paths,
+            created_group,
+            created_user,
+        )
+
+    tx = Transaction(check_output, hold_dir=hold_path, on_change=persist_state if hold_path is not None else None)
     try:
         fence.arm(run)
         fence_armed = True
+        persist_state()
         assert_prism_quiescent(run, filesystem_root=filesystem_root)
         assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
         created_group, created_user = ensure_prism_account(run)
+        persist_state()
         gid = prism_gid(check_output)
         for directory, mode, group in (
             (host("/opt/prism"), 0o755, "prism"),
@@ -617,24 +664,13 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
         assert_prism_quiescent(run, filesystem_root=filesystem_root)
         assert_unit_quiescent("cortex-api.service", run=run, filesystem_root=filesystem_root)
         if hold_path is not None:
-            state_file = hold_path / "state.json"
-            tmp_state = hold_path / f".state.{uuid.uuid4().hex}.tmp"
-            payload = {
-                "filesystem_root": str(filesystem_root),
-                "fence_token": fence.token,
-                "tx": tx.export_state(),
-                "runtime_paths": runtime_paths.export_state(),
-                "created_group": created_group,
-                "created_user": created_user,
-            }
-            tmp_state.write_text(json.dumps(payload))
-            os.replace(tmp_state, state_file)
+            persist_state()
         else:
             tx.commit()
             fence.disarm(run)
-    except Exception:
+    except BaseException:
         rollback_errors = []
-        for rollback in (tx.rollback, runtime_paths.restore):
+        for rollback in (lambda: tx.rollback(clean_backups=False), runtime_paths.restore):
             try:
                 rollback()
             except Exception as rollback_error:
@@ -651,9 +687,13 @@ def activate(staged, filesystem_root=Path("/"), run=subprocess.run, check_output
                 quiescent_after_rollback = True
             except Exception as verify_error:
                 rollback_errors.append(str(verify_error))
-        if not rollback_errors and quiescent_after_rollback:
-            if fence_armed:
+        if not rollback_errors and quiescent_after_rollback and fence_armed:
+            try:
                 fence.disarm(run, check_reload=False)
+            except Exception as disarm_error:
+                rollback_errors.append(str(disarm_error))
+        if not rollback_errors and quiescent_after_rollback:
+            tx.discard_backups()
             if hold_path is not None:
                 shutil.rmtree(hold_path, ignore_errors=True)
         if rollback_errors:
@@ -690,7 +730,7 @@ def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_ou
     tx = Transaction.from_state(payload["tx"], check_output=check_output)
     runtime_paths = RuntimePathSnapshot.from_state(payload["runtime_paths"])
     rollback_errors = []
-    for rollback in (tx.rollback, runtime_paths.restore):
+    for rollback in (lambda: tx.rollback(clean_backups=False), runtime_paths.restore):
         try:
             rollback()
         except Exception as rollback_error:
@@ -705,9 +745,14 @@ def rollback_held(hold_dir, run=subprocess.run, check_output=subprocess.check_ou
             assert_prism_quiescent(run, filesystem_root=filesystem_root)
         except Exception as verify_error:
             rollback_errors.append(str(verify_error))
+    if not rollback_errors:
+        try:
+            fence.disarm(run)
+        except Exception as disarm_error:
+            rollback_errors.append(str(disarm_error))
     if rollback_errors:
         raise RuntimeError("held activation rollback was incomplete: " + "; ".join(rollback_errors))
-    fence.disarm(run)
+    tx.discard_backups()
     shutil.rmtree(hold_path, ignore_errors=True)
 
 
@@ -722,6 +767,7 @@ def commit_held(hold_dir, run=subprocess.run):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--assert-quiescent", choices=("prism.service", "cortex-api.service"))
     parser.add_argument("--cortex-user", default=None)
     parser.add_argument("--placement-only", action="store_true")
     parser.add_argument("--release-gpu-hold", action="store_true")
@@ -731,6 +777,9 @@ def main():
     parser.add_argument("staged", type=Path, nargs="?")
     args = parser.parse_args()
     try:
+        if args.assert_quiescent is not None:
+            assert_unit_quiescent(args.assert_quiescent)
+            return 0
         if args.release_gpu_hold:
             release_gpu_hold()
             print("Prism GPU validation hold released.")

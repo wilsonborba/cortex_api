@@ -148,6 +148,7 @@ tx_committed=false
 rollback_ok=false
 rollback_preserved=false
 prism_held=false
+prism_retained_incomplete=false
 binaries_written=false
 units_written=false
 units_enabled=false
@@ -227,12 +228,64 @@ verify_unit_exe() {
 }
 
 verify_unit_stopped() {
-  local unit=$1
-  local attempt pid
+  local unit=$1 attempt raw
+  local cgroup_root="${CORTEX_CGROUP_ROOT:-/sys/fs/cgroup}"
   for attempt in {1..30}; do
-    if ! systemctl is-active --quiet "$unit.service" 2>/dev/null; then
-      pid=$(systemctl show "$unit.service" --property=MainPID --value 2>/dev/null || echo 0)
-      if [ -z "$pid" ] || [ "$pid" = 0 ]; then
+    if raw=$(systemctl --no-ask-password show "$unit.service" --property=LoadState,ActiveState,SubState,MainPID,ControlGroup 2>/dev/null); then
+      if python3 - "$unit.service" "$cgroup_root" "$raw" <<'PY'
+import os, sys
+from pathlib import Path
+
+unit_name, cg_root_raw, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+fields = {}
+for line in raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        fields[k.strip()] = v.strip()
+for req in ("LoadState", "ActiveState", "SubState", "MainPID"):
+    if req not in fields:
+        sys.exit(1)
+try:
+    pid = int(fields["MainPID"])
+except ValueError:
+    sys.exit(1)
+inactive = fields["ActiveState"] in {"inactive", "failed"} or fields["LoadState"] == "not-found"
+if not inactive or pid != 0:
+    sys.exit(1)
+
+def subtree_empty(cg_dir, require_present):
+    if cg_dir.is_symlink():
+        return False
+    if not cg_dir.exists():
+        return not require_present
+    if not cg_dir.is_dir():
+        return False
+    ev = cg_dir / "cgroup.events"
+    if ev.is_symlink() or not ev.is_file():
+        return False
+    if "populated 0" not in ev.read_text().splitlines():
+        return False
+    for r, dirs, files in os.walk(cg_dir, followlinks=False):
+        cur = Path(r)
+        if any((cur / d).is_symlink() for d in dirs) or any((cur / f).is_symlink() for f in files):
+            return False
+        procs = cur / "cgroup.procs"
+        if procs.is_symlink() or not procs.is_file() or procs.read_text().split():
+            return False
+    return True
+
+cg_root = Path(cg_root_raw)
+if not subtree_empty(cg_root / "system.slice" / unit_name, False):
+    sys.exit(1)
+cg = fields.get("ControlGroup", "").strip()
+if cg:
+    if not cg.startswith("/"):
+        sys.exit(1)
+    if not subtree_empty(cg_root / cg.lstrip("/"), cg_root.is_dir()):
+        sys.exit(1)
+sys.exit(0)
+PY
+      then
         return 0
       fi
     fi
@@ -246,7 +299,9 @@ rollback_cortex() {
   systemctl stop "${units[@]/%/.service}" || true
   for unit in "${units[@]}"; do
     if ! verify_unit_stopped "$unit"; then
-      restore_ok=false
+      rollback_preserved=true
+      printf 'Owned unit %s.service stop quiescence is unknown or active; refusing file restoration and retaining recovery artifacts.\n' "$unit" >&2
+      return 1
     fi
   done
   if [ "$units_enabled" = true ]; then
@@ -294,6 +349,8 @@ rollback_cortex() {
     else
       restore_ok=false
     fi
+  elif [ "$prism_retained_incomplete" = true ] || [ -e "$rollback_dir/prism" ]; then
+    restore_ok=false
   fi
   systemctl daemon-reload || restore_ok=false
   for unit in "${units[@]}"; do
@@ -340,11 +397,14 @@ if [ -d var/deploy/prism ]; then
   if [ "$placement_only" = true ]; then
     prism_activate_args+=(--placement-only)
   fi
-  prism_held=true
-  python3 scripts/activate_prism.py "${prism_activate_args[@]}" var/deploy/prism || {
-    prism_held=false
+  if python3 scripts/activate_prism.py "${prism_activate_args[@]}" var/deploy/prism; then
+    prism_held=true
+  else
+    if [ -e "$rollback_dir/prism" ]; then
+      prism_retained_incomplete=true
+    fi
     fail_and_rollback "Prism activation failed."
-  }
+  fi
 fi
 mkdir -p target/release
 binaries_written=true
