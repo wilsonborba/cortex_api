@@ -1818,10 +1818,10 @@ mod tests {
             let output = test_output();
             let (events, _rx) = mpsc::unbounded_channel();
             let (_cancel_tx, cancel) = watch::channel(false);
-            let err = prism
-                .call(&output, input(), events, cancel)
-                .await
-                .unwrap_err();
+            let err = match prism.call(&output, input(), events, cancel).await {
+                Ok(_) => panic!("managed call unexpectedly succeeded"),
+                Err(err) => err,
+            };
             assert_eq!(
                 err,
                 DriverError::Queue(crate::domain::models::usage::QueueError::ServerFault)
@@ -1855,13 +1855,11 @@ mod tests {
         let output = test_output();
         let (events, _rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel) = watch::channel(false);
-        assert_eq!(
-            prism_zero
-                .call(&output, input(), events, cancel)
-                .await
-                .unwrap_err(),
-            DriverError::Ollama
-        );
+        let zero_err = match prism_zero.call(&output, input(), events, cancel).await {
+            Ok(_) => panic!("zero-keep-alive managed call unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert_eq!(zero_err, DriverError::Ollama);
         assert!(prism_zero.last_idle_stop_failed());
         server_zero.await.unwrap();
 
@@ -2007,7 +2005,7 @@ mod tests {
         let (_cancel_tx, cancel) = watch::channel(false);
         let mut fut_ok = Box::pin(prism_ok.call(&output, input(), events, cancel));
         tokio::select! {
-            res = &mut fut_ok => panic!("zero stop returned before unblock: {res:?}"),
+            _ = &mut fut_ok => panic!("zero stop returned before unblock"),
             _ = entered_ok => {}
         }
         assert!(prism_ok.last_idle_stop_failed());
@@ -2048,7 +2046,7 @@ mod tests {
         let (_cancel_tx2, cancel2) = watch::channel(false);
         let mut fut_err = Box::pin(prism_err.call(&output, input(), events2, cancel2));
         tokio::select! {
-            res = &mut fut_err => panic!("error stop returned before unblock: {res:?}"),
+            _ = &mut fut_err => panic!("error stop returned before unblock"),
             _ = entered_err => {}
         }
         drop(fut_err);
