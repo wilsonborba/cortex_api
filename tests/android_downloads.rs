@@ -85,6 +85,15 @@ fn release_key_and_filename_helpers_enforce_bounds() {
     assert!(!valid_fsm_media_key("../bad"));
     assert_eq!(sanitize_apk_filename("../../evil/cortex-v2.apk"), "cortex-v2.apk");
     assert_eq!(sanitize_apk_filename("not-an-apk.txt"), "cortex-android.apk");
+
+    let versioned = "cortex-2.3.2+1-release.apk";
+    assert_eq!(sanitize_apk_filename(versioned), versioned);
+    assert_eq!(sanitize_apk_filename(&format!("\"{versioned}\"\r\n")), versioned);
+    assert_eq!(sanitize_apk_filename(&format!("../../{versioned}")), versioned);
+    assert_eq!(
+        sanitize_apk_filename(&format!("{versioned}\r\nX-Test: bad")),
+        "cortex-android.apk"
+    );
     let secret = RedactedSecret::new("super-secret-value");
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
 }

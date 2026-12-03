@@ -76,7 +76,7 @@ pub fn sanitize_apk_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
         .collect();
     let trimmed = cleaned.trim_matches('.');
     if trimmed.is_empty() || !trimmed.ends_with(".apk") {
