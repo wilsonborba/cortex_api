@@ -63,9 +63,10 @@ impl Control {
     }
 
     /// Break the output-owned sender cycle after the pipeline has emitted its
-    /// terminal event, so the delivery task can observe channel closure.
+    /// terminal event, so the delivery task can drain queued events and then
+    /// observe channel closure. The delivery task fails unresolved waiters at EOF.
     pub fn close_event_delivery(&self) {
-        self.fail_pending_tool_acceptances();
+        self.event_delivery_open.store(false, Ordering::Release);
         self.event_sink
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -105,6 +106,7 @@ impl Control {
         let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
         if *cancelled
             || *self.cancel.borrow()
+            || !self.event_delivery_open.load(Ordering::Acquire)
             || !self
                 .pending_acceptances
                 .lock()
@@ -560,19 +562,82 @@ mod tests {
         let (stop_thinking, _) = watch::channel(false);
         let (live, _) = broadcast::channel(1);
         let (result_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let control = Control::new(Arc::new(cancel), Arc::new(stop_thinking), live, ToolControl::new(result_tx));
-        let (sink, mut events, _task) = crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
         control.set_event_sink(sink);
         control.close_event_delivery();
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            control.queue_tool_result(Uuid::now_v7(), Uuid::now_v7(), ToolResult {
-                call_id: Uuid::now_v7(), name: ToolName::ViewFile, output: String::new(),
-            }),
+            control.queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id: Uuid::now_v7(),
+                    name: ToolName::ViewFile,
+                    output: String::new(),
+                }
+            ),
             Err(ToolQueueError::Unavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn closing_after_acceptance_begins_keeps_queued_result_until_commit_finishes() {
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(1);
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        let call_id = Uuid::now_v7();
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    arguments: serde_json::Value::Null,
+                })
+        );
+        let mut waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap().event.name(),
+            "tool_result_accepted"
+        );
+        assert!(control.begin_tool_acceptance(call_id));
+        control.close_event_delivery();
+        assert!(waiter.try_recv().is_err());
+        control.complete_tool_acceptance(call_id, true);
+        assert!(waiter.await.unwrap());
+        assert_eq!(results.recv().await.unwrap().call_id, call_id);
+        assert!(results.try_recv().is_err());
     }
 }
