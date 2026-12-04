@@ -339,6 +339,57 @@ impl AgentRunStore for PostgresAgentRunStore {
                 .await
                 .map_err(|_| ChildRunError::Unavailable)?;
             Self::owner_in_tx(&mut tx, session_id, owner).await?;
+            let binding_digest =
+                crate::domain::services::agent_runs::subagent_binding_digest(&request);
+            let reserved = sqlx::query("INSERT INTO remote_cli_output_call_bindings (output_id,call_id,session_id,operation_kind,binding_digest,disposition,created_at) VALUES ($1,$2,$3,'invoke_subagent',$4,'reserved',$5) ON CONFLICT (output_id,call_id) DO NOTHING RETURNING output_id")
+                .bind(request.parent_output_id).bind(request.parent_call_id).bind(session_id)
+                .bind(&binding_digest).bind(now).fetch_optional(&mut *tx).await
+                .map_err(|_| ChildRunError::Unavailable)?.is_some();
+            if !reserved {
+                let binding = sqlx::query("SELECT session_id,operation_kind,binding_digest FROM remote_cli_output_call_bindings WHERE output_id=$1 AND call_id=$2 FOR UPDATE")
+                    .bind(request.parent_output_id).bind(request.parent_call_id).fetch_optional(&mut *tx).await
+                    .map_err(|_| ChildRunError::Unavailable)?.ok_or(ChildRunError::Conflict)?;
+                let stored_session: Uuid = binding
+                    .try_get("session_id")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                let stored_kind: String = binding
+                    .try_get("operation_kind")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                let stored_digest: Option<String> = binding
+                    .try_get("binding_digest")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                if stored_session != session_id
+                    || stored_kind != "invoke_subagent"
+                    || stored_digest.as_deref() != Some(binding_digest.as_str())
+                {
+                    return Err(ChildRunError::Conflict);
+                }
+                let row = sqlx::query("SELECT session_id,child_id,parent_run_id,parent_chat_session_id,parent_output_id,parent_call_id,child_chat_session_id,child_output_id,role,task,budget_tokens,depth,status,cancel_requested_at,budget_used_tokens,budget_reserved_tokens,budget_settled,created_at,updated_at FROM remote_cli_children WHERE parent_output_id=$1 AND parent_call_id=$2 FOR UPDATE")
+                    .bind(request.parent_output_id).bind(request.parent_call_id).fetch_optional(&mut *tx).await
+                    .map_err(|_| ChildRunError::Unavailable)?.ok_or(ChildRunError::Conflict)?;
+                let same = row
+                    .try_get::<Uuid, _>("session_id")
+                    .map_err(|_| ChildRunError::Unavailable)?
+                    == session_id
+                    && row
+                        .try_get::<Option<Uuid>, _>("parent_chat_session_id")
+                        .map_err(|_| ChildRunError::Unavailable)?
+                        == Some(request.parent_chat_session_id)
+                    && row
+                        .try_get::<String, _>("role")
+                        .map_err(|_| ChildRunError::Unavailable)?
+                        == request.role
+                    && row
+                        .try_get::<String, _>("task")
+                        .map_err(|_| ChildRunError::Unavailable)?
+                        == request.task;
+                if !same {
+                    return Err(ChildRunError::Conflict);
+                }
+                let child = Self::child_from_row(&row)?;
+                tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
+                return Ok(child);
+            }
             if let Some(row) = sqlx::query("SELECT session_id,child_id,parent_run_id,parent_chat_session_id,parent_output_id,parent_call_id,child_chat_session_id,child_output_id,role,task,budget_tokens,depth,status,cancel_requested_at,budget_used_tokens,budget_reserved_tokens,budget_settled,created_at,updated_at FROM remote_cli_children WHERE parent_output_id=$1 AND parent_call_id=$2 FOR UPDATE")
                 .bind(request.parent_output_id).bind(request.parent_call_id).fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
             {
@@ -789,6 +840,22 @@ impl AgentRunStore for PostgresAgentRunStore {
             .execute(&mut *tx)
             .await
             .map_err(|_| ChildRunError::Unavailable)?;
+            let parent_binding = sqlx::query("SELECT parent_output_id,parent_call_id FROM remote_cli_children WHERE session_id=$1 AND child_id=$2")
+                .bind(session_id).bind(child_id).fetch_one(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?;
+            let parent_output: Option<Uuid> = parent_binding
+                .try_get("parent_output_id")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let parent_call: Option<Uuid> = parent_binding
+                .try_get("parent_call_id")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            if let (Some(parent_output), Some(parent_call)) = (parent_output, parent_call) {
+                let affected = sqlx::query("UPDATE remote_cli_output_call_bindings SET disposition=$4 WHERE output_id=$1 AND call_id=$2 AND session_id=$3 AND operation_kind='invoke_subagent' AND disposition IN ('reserved','running')")
+                    .bind(parent_output).bind(parent_call).bind(session_id).bind(new_status)
+                    .execute(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?.rows_affected();
+                if affected != 1 {
+                    return Err(ChildRunError::Conflict);
+                }
+            }
             tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Ok(ev)
         })
@@ -1004,19 +1071,65 @@ impl AgentRunStore for PostgresAgentRunStore {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
-            self.owner_check(session_id, owner).await?;
             if action.expires_at <= now {
                 return Err(ChildRunError::Conflict);
             }
-            let row = sqlx::query("INSERT INTO remote_cli_output_actions AS existing (session_id, action_id, chat_session_id, output_id, call_id, tool_name, action_kind, action_digest, display_text, expires_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (output_id, call_id) DO UPDATE SET action_id=existing.action_id WHERE existing.session_id=EXCLUDED.session_id AND existing.chat_session_id=EXCLUDED.chat_session_id AND existing.tool_name=EXCLUDED.tool_name AND existing.action_kind=EXCLUDED.action_kind AND existing.action_digest=EXCLUDED.action_digest AND existing.display_text=EXCLUDED.display_text RETURNING *")
-                .bind(session_id).bind(action.action_id).bind(action.chat_session_id)
-                .bind(action.output_id).bind(action.call_id).bind(&action.tool_name)
-                .bind(&action.action_kind).bind(&action.action_digest).bind(&action.display)
-                .bind(action.expires_at).bind(now).fetch_optional(&self.pool).await
-                .map_err(|e| if e.as_database_error().is_some_and(|db| db.is_unique_violation()) {
-                    ChildRunError::Conflict
-                } else { ChildRunError::Unavailable })?;
-            let row = row.ok_or(ChildRunError::Conflict)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| ChildRunError::Unavailable)?;
+            Self::owner_in_tx(&mut tx, session_id, owner).await?;
+            let existing = sqlx::query("SELECT session_id, operation_kind, binding_digest FROM remote_cli_output_call_bindings WHERE output_id=$1 AND call_id=$2 FOR UPDATE")
+                .bind(action.output_id).bind(action.call_id).fetch_optional(&mut *tx).await
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let reserved = if let Some(binding) = existing {
+                let stored_session: Uuid = binding
+                    .try_get("session_id")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                let stored_kind: String = binding
+                    .try_get("operation_kind")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                let stored_digest: Option<String> = binding
+                    .try_get("binding_digest")
+                    .map_err(|_| ChildRunError::Unavailable)?;
+                if stored_session != session_id
+                    || stored_kind != action.tool_name
+                    || stored_digest.as_deref() != Some(action.action_digest.as_str())
+                {
+                    return Err(ChildRunError::Conflict);
+                }
+                false
+            } else {
+                sqlx::query("INSERT INTO remote_cli_output_call_bindings (output_id,call_id,session_id,operation_kind,binding_digest,disposition,created_at) VALUES ($1,$2,$3,$4,$5,'reserved',$6) ON CONFLICT (output_id,call_id) DO NOTHING RETURNING output_id")
+                    .bind(action.output_id).bind(action.call_id).bind(session_id).bind(&action.tool_name)
+                    .bind(&action.action_digest).bind(now).fetch_optional(&mut *tx).await
+                    .map_err(|_| ChildRunError::Unavailable)?.is_some()
+            };
+            if !reserved {
+                // A binding without its old materialized row is a tombstone;
+                // never rebuild the approval object from a retry.
+                let row = sqlx::query("SELECT * FROM remote_cli_output_actions WHERE output_id=$1 AND call_id=$2 AND session_id=$3 FOR UPDATE")
+                    .bind(action.output_id).bind(action.call_id).bind(session_id).fetch_optional(&mut *tx).await
+                    .map_err(|_| ChildRunError::Unavailable)?.ok_or(ChildRunError::Conflict)?;
+                let existing = Self::output_action(&row)?;
+                if existing.chat_session_id != action.chat_session_id
+                    || existing.tool_name != action.tool_name
+                    || existing.action_kind != action.action_kind
+                    || existing.action_digest != action.action_digest
+                    || existing.display != action.display
+                {
+                    return Err(ChildRunError::Conflict);
+                }
+                tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
+                return Ok(existing);
+            }
+            let row = sqlx::query("INSERT INTO remote_cli_output_actions (session_id,action_id,chat_session_id,output_id,call_id,tool_name,action_kind,action_digest,display_text,expires_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *")
+                .bind(session_id).bind(action.action_id).bind(action.chat_session_id).bind(action.output_id)
+                .bind(action.call_id).bind(&action.tool_name).bind(&action.action_kind).bind(&action.action_digest)
+                .bind(&action.display).bind(action.expires_at).bind(now).fetch_one(&mut *tx).await
+                .map_err(|e| if e.as_database_error().is_some_and(|db| db.is_unique_violation()) { ChildRunError::Conflict } else { ChildRunError::Unavailable })?;
+            tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Self::output_action(&row)
         })
     }
@@ -1055,6 +1168,41 @@ impl AgentRunStore for PostgresAgentRunStore {
                 .await
                 .map_err(|_| ChildRunError::Unavailable)?;
             Self::owner_in_tx(&mut tx, session_id, owner).await?;
+            let identity = sqlx::query("SELECT call_id,tool_name,action_digest FROM remote_cli_output_actions WHERE session_id=$1 AND chat_session_id=$2 AND output_id=$3 AND action_id=$4")
+                .bind(session_id).bind(chat_session_id).bind(output_id).bind(action_id)
+                .fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
+                .ok_or(ChildRunError::NotFound)?;
+            let call_id: Uuid = identity
+                .try_get("call_id")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let tool_name: String = identity
+                .try_get("tool_name")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let digest: String = identity
+                .try_get("action_digest")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let binding = sqlx::query("SELECT session_id,operation_kind,binding_digest,disposition FROM remote_cli_output_call_bindings WHERE output_id=$1 AND call_id=$2 FOR UPDATE")
+                .bind(output_id).bind(call_id).fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
+                .ok_or(ChildRunError::Conflict)?;
+            let binding_session: Uuid = binding
+                .try_get("session_id")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let binding_kind: String = binding
+                .try_get("operation_kind")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let binding_digest: Option<String> = binding
+                .try_get("binding_digest")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let disposition: String = binding
+                .try_get("disposition")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            if binding_session != session_id
+                || binding_kind != tool_name
+                || binding_digest.as_deref() != Some(&digest)
+                || disposition != "reserved"
+            {
+                return Err(ChildRunError::Conflict);
+            }
             let row = sqlx::query("SELECT approved, cancelled_at, claimed_at, expires_at FROM remote_cli_output_actions WHERE session_id=$1 AND chat_session_id=$2 AND output_id=$3 AND action_id=$4 FOR UPDATE")
                 .bind(session_id).bind(chat_session_id).bind(output_id).bind(action_id)
                 .fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
@@ -1078,6 +1226,12 @@ impl AgentRunStore for PostgresAgentRunStore {
                 .bind(session_id).bind(chat_session_id).bind(output_id).bind(action_id).bind(approved).bind(now)
                 .fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
                 .ok_or(ChildRunError::Conflict)?;
+            let binding_updated = sqlx::query("UPDATE remote_cli_output_call_bindings SET disposition=$3 WHERE output_id=$1 AND call_id=$2 AND session_id=$4 AND disposition='reserved'")
+                .bind(output_id).bind(call_id).bind(if approved { "approved" } else { "denied" }).bind(session_id)
+                .execute(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?.rows_affected();
+            if binding_updated != 1 {
+                return Err(ChildRunError::Conflict);
+            }
             tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Self::output_action(&row)
         })
@@ -1101,10 +1255,42 @@ impl AgentRunStore for PostgresAgentRunStore {
                 .await
                 .map_err(|_| ChildRunError::Unavailable)?;
             Self::owner_in_tx(&mut tx, session_id, owner).await?;
+            let binding = sqlx::query("SELECT session_id,operation_kind,binding_digest,disposition FROM remote_cli_output_call_bindings WHERE output_id=$1 AND call_id=$2 FOR UPDATE")
+                .bind(output_id).bind(call_id).fetch_optional(&mut *tx).await.map_err(|_| ChildRunError::Unavailable)?
+                .ok_or(ChildRunError::Conflict)?;
+            let binding_session: Uuid = binding
+                .try_get("session_id")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let binding_kind: String = binding
+                .try_get("operation_kind")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let binding_digest: Option<String> = binding
+                .try_get("binding_digest")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            let disposition: String = binding
+                .try_get("disposition")
+                .map_err(|_| ChildRunError::Unavailable)?;
+            if binding_session != session_id
+                || !matches!(
+                    binding_kind.as_str(),
+                    "replace_file_content" | "run_command"
+                )
+                || binding_digest.as_deref() != Some(digest)
+                || disposition != "approved"
+            {
+                return Err(ChildRunError::Conflict);
+            }
             let row = sqlx::query("UPDATE remote_cli_output_actions SET claimed_at=$7 WHERE session_id=$1 AND chat_session_id=$2 AND output_id=$3 AND action_id=$4 AND call_id=$5 AND action_digest=$6 AND approved IS TRUE AND cancelled_at IS NULL AND claimed_at IS NULL AND expires_at>$7 RETURNING *")
                 .bind(session_id).bind(chat_session_id).bind(output_id).bind(action_id)
                 .bind(call_id).bind(digest).bind(now).fetch_optional(&mut *tx).await
                 .map_err(|_| ChildRunError::Unavailable)?.ok_or(ChildRunError::Conflict)?;
+            let affected = sqlx::query("UPDATE remote_cli_output_call_bindings SET disposition='claimed' WHERE output_id=$1 AND call_id=$2 AND session_id=$3 AND disposition='approved'")
+                .bind(output_id).bind(call_id).bind(session_id).execute(&mut *tx).await
+                .map_err(|_| ChildRunError::Unavailable)?
+                .rows_affected();
+            if affected != 1 {
+                return Err(ChildRunError::Conflict);
+            }
             tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Self::output_action(&row)
         })
@@ -1117,9 +1303,18 @@ impl AgentRunStore for PostgresAgentRunStore {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<(), ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
-            sqlx::query("UPDATE remote_cli_output_actions a SET cancelled_at=$4 FROM remote_cli_sessions s WHERE a.session_id=s.session_id AND s.owner_user=$1 AND a.chat_session_id=$2 AND a.output_id=$3 AND a.claimed_at IS NULL AND a.cancelled_at IS NULL")
-                .bind(owner).bind(chat_session_id).bind(output_id).bind(now).execute(&self.pool).await
+            let mut tx = self
+                .pool
+                .begin()
+                .await
                 .map_err(|_| ChildRunError::Unavailable)?;
+            sqlx::query("UPDATE remote_cli_output_call_bindings b SET disposition='cancelled' FROM remote_cli_output_actions a JOIN remote_cli_sessions s ON s.session_id=a.session_id WHERE b.output_id=$3 AND b.call_id=a.call_id AND b.session_id=a.session_id AND a.chat_session_id=$2 AND a.output_id=$3 AND s.owner_user=$1 AND a.claimed_at IS NULL AND a.cancelled_at IS NULL AND b.disposition IN ('reserved','approved')")
+                .bind(owner).bind(chat_session_id).bind(output_id).execute(&mut *tx).await
+                .map_err(|_| ChildRunError::Unavailable)?;
+            sqlx::query("UPDATE remote_cli_output_actions a SET cancelled_at=$4 FROM remote_cli_sessions s WHERE a.session_id=s.session_id AND s.owner_user=$1 AND a.chat_session_id=$2 AND a.output_id=$3 AND a.claimed_at IS NULL AND a.cancelled_at IS NULL")
+                .bind(owner).bind(chat_session_id).bind(output_id).bind(now).execute(&mut *tx).await
+                .map_err(|_| ChildRunError::Unavailable)?;
+            tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Ok(())
         })
     }

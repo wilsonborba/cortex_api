@@ -145,6 +145,40 @@ pub struct OutputAction {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputCallBinding {
+    session_id: Uuid,
+    operation_kind: String,
+    digest: Option<String>,
+    disposition: String,
+}
+
+pub(crate) fn subagent_binding_digest(request: &BoundChildRequest) -> String {
+    crate::domain::models::tools::action_digest(
+        request.parent_call_id,
+        crate::domain::models::tools::ToolName::InvokeSubagent,
+        &serde_json::json!({
+            "parent_chat_session_id": request.parent_chat_session_id,
+            "parent_output_id": request.parent_output_id,
+            "parent_budget_used_tokens": request.parent_budget_used_tokens,
+            "role": &request.role,
+            "task": &request.task,
+            "budget_tokens": request.budget_tokens,
+        }),
+    )
+}
+
+fn binding_matches(
+    binding: &OutputCallBinding,
+    session_id: Uuid,
+    operation_kind: &str,
+    digest: &str,
+) -> bool {
+    binding.session_id == session_id
+        && binding.operation_kind == operation_kind
+        && binding.digest.as_deref() == Some(digest)
+}
+
 impl OutputAction {
     pub fn status(&self, now: DateTime<Utc>) -> &'static str {
         if self.claimed_at.is_some() {
@@ -335,10 +369,24 @@ pub struct InMemoryAgentRunStore {
     owners: RwLock<HashMap<Uuid, String>>,
     children: RwLock<HashMap<(Uuid, Uuid), MemoryChild>>,
     output_actions: RwLock<HashMap<(Uuid, Uuid), OutputAction>>,
+    call_bindings: RwLock<HashMap<(Uuid, Uuid), OutputCallBinding>>,
 }
 impl InMemoryAgentRunStore {
     pub async fn register_session(&self, session_id: Uuid, owner: &str) {
         self.owners.write().await.insert(session_id, owner.into());
+    }
+
+    #[cfg(test)]
+    async fn unregister_session(&self, session_id: Uuid) {
+        self.owners.write().await.remove(&session_id);
+        self.output_actions
+            .write()
+            .await
+            .retain(|(stored_session, _), _| *stored_session != session_id);
+        self.children
+            .write()
+            .await
+            .retain(|(stored_session, _), _| *stored_session != session_id);
     }
 }
 
@@ -470,6 +518,15 @@ impl AgentRunStore for InMemoryAgentRunStore {
             {
                 return Err(ChildRunError::Invalid);
             }
+            let binding_key = (request.parent_output_id, request.parent_call_id);
+            let binding_digest = subagent_binding_digest(&request);
+            let mut bindings = self.call_bindings.write().await;
+            let existing_binding = bindings.get(&binding_key).cloned();
+            if existing_binding.as_ref().is_some_and(|binding| {
+                !binding_matches(binding, session_id, "invoke_subagent", &binding_digest)
+            }) {
+                return Err(ChildRunError::Conflict);
+            }
             let mut children = self.children.write().await;
             if let Some(existing) = children
                 .values()
@@ -484,8 +541,22 @@ impl AgentRunStore for InMemoryAgentRunStore {
                     && existing.role == request.role
                     && existing.task == request.task
                 {
+                    if existing_binding.is_none() {
+                        bindings.insert(
+                            binding_key,
+                            OutputCallBinding {
+                                session_id,
+                                operation_kind: "invoke_subagent".into(),
+                                digest: Some(binding_digest),
+                                disposition: existing.status.as_str().into(),
+                            },
+                        );
+                    }
                     return Ok(existing.clone());
                 }
+                return Err(ChildRunError::Conflict);
+            }
+            if existing_binding.is_some() {
                 return Err(ChildRunError::Conflict);
             }
             let active = children
@@ -584,6 +655,15 @@ impl AgentRunStore for InMemoryAgentRunStore {
                 created_at: now,
             });
             children.insert((session_id, child_id), child);
+            bindings.insert(
+                binding_key,
+                OutputCallBinding {
+                    session_id,
+                    operation_kind: "invoke_subagent".into(),
+                    digest: Some(binding_digest),
+                    disposition: "reserved".into(),
+                },
+            );
             Ok(run)
         })
     }
@@ -848,11 +928,40 @@ impl AgentRunStore for InMemoryAgentRunStore {
     ) -> Pin<Box<dyn Future<Output = Result<ChildRunEvent, ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
             check_owner(&*self.owners.read().await, owner, session_id)?;
+            let mut bindings = self.call_bindings.write().await;
             let mut children = self.children.write().await;
             let child = children
                 .get_mut(&(session_id, child_id))
                 .ok_or(ChildRunError::NotFound)?;
-            Self::append_locked(child, event_id, kind, message, result, error_code, now).await
+            let bound = child
+                .run
+                .as_ref()
+                .and_then(|run| Some((run.parent_output_id?, run.parent_call_id?)));
+            if let Some(key) = bound {
+                let binding = bindings.get(&key).ok_or(ChildRunError::Conflict)?;
+                if binding.session_id != session_id || binding.operation_kind != "invoke_subagent" {
+                    return Err(ChildRunError::Conflict);
+                }
+            }
+            let event =
+                Self::append_locked(child, event_id, kind, message, result, error_code, now)
+                    .await?;
+            if let Some(key) = bound
+                && let Some(run) = child.run.as_ref()
+            {
+                let binding = bindings.get_mut(&key).ok_or(ChildRunError::Conflict)?;
+                if matches!(binding.disposition.as_str(), "reserved" | "running") {
+                    binding.disposition = match run.status {
+                        ChildRunStatus::Queued => "reserved",
+                        ChildRunStatus::Running => "running",
+                        ChildRunStatus::Completed => "completed",
+                        ChildRunStatus::Failed => "failed",
+                        ChildRunStatus::Cancelled => "cancelled",
+                    }
+                    .into();
+                }
+            }
+            Ok(event)
         })
     }
     fn request_cancel<'a>(
@@ -1065,12 +1174,27 @@ impl AgentRunStore for InMemoryAgentRunStore {
             if action.expires_at <= now {
                 return Err(ChildRunError::Conflict);
             }
+            let key = (action.output_id, action.call_id);
+            let mut bindings = self.call_bindings.write().await;
+            let binding = bindings.get(&key).cloned();
             let mut actions = self.output_actions.write().await;
-            if let Some(((stored_session, _), existing)) = actions.iter().find(|(_, existing)| {
-                existing.output_id == action.output_id && existing.call_id == action.call_id
-            }) {
-                if *stored_session == session_id
-                    && existing.chat_session_id == action.chat_session_id
+            if let Some(binding) = binding {
+                if !binding_matches(
+                    &binding,
+                    session_id,
+                    &action.tool_name,
+                    &action.action_digest,
+                ) {
+                    return Err(ChildRunError::Conflict);
+                }
+                let Some((_, existing)) = actions.iter().find(|(_, existing)| {
+                    existing.output_id == action.output_id && existing.call_id == action.call_id
+                }) else {
+                    // A tombstone alone records an old attempt, not permission
+                    // to recreate a materialized approval or execute it again.
+                    return Err(ChildRunError::Conflict);
+                };
+                if existing.chat_session_id == action.chat_session_id
                     && existing.tool_name == action.tool_name
                     && existing.action_kind == action.action_kind
                     && existing.action_digest == action.action_digest
@@ -1080,9 +1204,24 @@ impl AgentRunStore for InMemoryAgentRunStore {
                 }
                 return Err(ChildRunError::Conflict);
             }
+            if let Some(((stored_session, _), existing)) = actions.iter().find(|(_, existing)| {
+                existing.output_id == action.output_id && existing.call_id == action.call_id
+            }) {
+                let _ = (stored_session, existing);
+                return Err(ChildRunError::Conflict);
+            }
             if actions.contains_key(&(session_id, action.action_id)) {
                 return Err(ChildRunError::Conflict);
             }
+            bindings.insert(
+                key,
+                OutputCallBinding {
+                    session_id,
+                    operation_kind: action.tool_name.clone(),
+                    digest: Some(action.action_digest.clone()),
+                    disposition: "reserved".into(),
+                },
+            );
             actions.insert((session_id, action.action_id), action.clone());
             Ok(action)
         })
@@ -1121,12 +1260,28 @@ impl AgentRunStore for InMemoryAgentRunStore {
     ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
             check_owner(&*self.owners.read().await, owner, session_id)?;
+            let mut bindings = self.call_bindings.write().await;
             let mut actions = self.output_actions.write().await;
-            let action = actions
-                .get_mut(&(session_id, action_id))
+            let current = actions
+                .get(&(session_id, action_id))
                 .filter(|action| {
                     action.chat_session_id == chat_session_id && action.output_id == output_id
                 })
+                .cloned()
+                .ok_or(ChildRunError::NotFound)?;
+            let binding = bindings
+                .get_mut(&(output_id, current.call_id))
+                .filter(|binding| {
+                    binding_matches(
+                        binding,
+                        session_id,
+                        &current.tool_name,
+                        &current.action_digest,
+                    )
+                })
+                .ok_or(ChildRunError::Conflict)?;
+            let action = actions
+                .get_mut(&(session_id, action_id))
                 .ok_or(ChildRunError::NotFound)?;
             if action.approved.is_some()
                 || action.cancelled_at.is_some()
@@ -1136,6 +1291,7 @@ impl AgentRunStore for InMemoryAgentRunStore {
                 return Err(ChildRunError::Conflict);
             }
             action.approved = Some(approved);
+            binding.disposition = if approved { "approved" } else { "denied" }.into();
             Ok(action.clone())
         })
     }
@@ -1153,12 +1309,21 @@ impl AgentRunStore for InMemoryAgentRunStore {
     ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
             check_owner(&*self.owners.read().await, owner, session_id)?;
+            let mut bindings = self.call_bindings.write().await;
             let mut actions = self.output_actions.write().await;
-            let action = actions
-                .get_mut(&(session_id, action_id))
+            let current = actions
+                .get(&(session_id, action_id))
                 .filter(|action| {
                     action.chat_session_id == chat_session_id && action.output_id == output_id
                 })
+                .cloned()
+                .ok_or(ChildRunError::NotFound)?;
+            let binding = bindings
+                .get_mut(&(output_id, call_id))
+                .filter(|binding| binding_matches(binding, session_id, &current.tool_name, digest))
+                .ok_or(ChildRunError::Conflict)?;
+            let action = actions
+                .get_mut(&(session_id, action_id))
                 .ok_or(ChildRunError::NotFound)?;
             if action.approved != Some(true)
                 || action.cancelled_at.is_some()
@@ -1170,6 +1335,7 @@ impl AgentRunStore for InMemoryAgentRunStore {
                 return Err(ChildRunError::Conflict);
             }
             action.claimed_at = Some(now);
+            binding.disposition = "claimed".into();
             Ok(action.clone())
         })
     }
@@ -1182,6 +1348,7 @@ impl AgentRunStore for InMemoryAgentRunStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
             let owners = self.owners.read().await;
+            let mut bindings = self.call_bindings.write().await;
             let mut actions = self.output_actions.write().await;
             for ((session_id, _), action) in actions.iter_mut() {
                 if action.chat_session_id == chat_session_id
@@ -1190,6 +1357,11 @@ impl AgentRunStore for InMemoryAgentRunStore {
                     && owners.get(session_id).is_some_and(|stored| stored == owner)
                 {
                     action.cancelled_at = Some(now);
+                    if let Some(binding) = bindings.get_mut(&(output_id, action.call_id))
+                        && matches!(binding.disposition.as_str(), "reserved" | "approved")
+                    {
+                        binding.disposition = "cancelled".into();
+                    }
                 }
             }
             Ok(())
@@ -1344,6 +1516,29 @@ impl AgentRunService {
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    fn output_action(
+        output_id: Uuid,
+        call_id: Uuid,
+        action_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> OutputAction {
+        OutputAction {
+            action_id,
+            chat_session_id: Uuid::now_v7(),
+            output_id,
+            call_id,
+            tool_name: "run_command".into(),
+            action_kind: "command".into(),
+            action_digest: "a".repeat(64),
+            display: "workspace command".into(),
+            expires_at: now + Duration::minutes(1),
+            approved: None,
+            cancelled_at: None,
+            claimed_at: None,
+            created_at: now,
+        }
+    }
 
     fn action(
         action_id: Uuid,
@@ -1985,6 +2180,196 @@ mod tests {
                 .await
                 .unwrap_err(),
             ChildRunError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn output_call_binding_survives_session_removal_and_blocks_reexecution() {
+        let store = InMemoryAgentRunStore::default();
+        let original = Uuid::now_v7();
+        let replacement = Uuid::now_v7();
+        store.register_session(original, "owner").await;
+        let now = Utc::now();
+        let mut request = output_action(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), now);
+        let created = store
+            .create_output_action("owner", original, request.clone(), now)
+            .await
+            .unwrap();
+        request.action_id = Uuid::now_v7();
+        let retry = store
+            .create_output_action("owner", original, request.clone(), now)
+            .await
+            .unwrap();
+        assert_eq!(retry.action_id, created.action_id);
+        store
+            .answer_output_action(
+                "owner",
+                original,
+                created.chat_session_id,
+                created.output_id,
+                created.action_id,
+                true,
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .claim_output_action(
+                "owner",
+                original,
+                created.chat_session_id,
+                created.output_id,
+                created.action_id,
+                created.call_id,
+                &created.action_digest,
+                now,
+            )
+            .await
+            .unwrap(); // Simulate effect claimed, then process loss before tool-result POST.
+        store.unregister_session(original).await;
+        store.register_session(replacement, "owner").await;
+        request.action_id = Uuid::now_v7();
+        assert_eq!(
+            store
+                .create_output_action("owner", replacement, request, now)
+                .await
+                .unwrap_err(),
+            ChildRunError::Conflict
+        );
+        assert_eq!(
+            store.call_bindings.read().await[&(created.output_id, created.call_id)].disposition,
+            "claimed"
+        );
+        assert!(
+            store
+                .output_action(
+                    "owner",
+                    original,
+                    created.chat_session_id,
+                    created.output_id,
+                    created.action_id,
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_sessions_share_one_output_call_binding_across_kinds() {
+        let store = InMemoryAgentRunStore::default();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        store.register_session(first, "owner").await;
+        store.register_session(second, "owner").await;
+        let now = Utc::now();
+        let output_id = Uuid::now_v7();
+        let call_id = Uuid::now_v7();
+        let first_action = output_action(output_id, call_id, Uuid::now_v7(), now);
+        let second_action = output_action(output_id, call_id, Uuid::now_v7(), now);
+        let (a, b) = tokio::join!(
+            store.create_output_action("owner", first, first_action, now),
+            store.create_output_action("owner", second, second_action, now),
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        let child = BoundChildRequest {
+            parent_chat_session_id: Uuid::now_v7(),
+            parent_output_id: output_id,
+            parent_call_id: call_id,
+            parent_budget_used_tokens: 0,
+            role: "worker".into(),
+            task: "same call, different operation kind".into(),
+            budget_tokens: 512,
+        };
+        let winner = if a.is_ok() { first } else { second };
+        assert_eq!(
+            store
+                .create_bound_child("owner", winner, child, 4, 2, 8192, now)
+                .await
+                .unwrap_err(),
+            ChildRunError::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_child_tombstone_survives_session_removal() {
+        let store = InMemoryAgentRunStore::default();
+        let original = Uuid::now_v7();
+        let replacement = Uuid::now_v7();
+        store.register_session(original, "owner").await;
+        let now = Utc::now();
+        let request = BoundChildRequest {
+            parent_chat_session_id: Uuid::now_v7(),
+            parent_output_id: Uuid::now_v7(),
+            parent_call_id: Uuid::now_v7(),
+            parent_budget_used_tokens: 0,
+            role: "worker".into(),
+            task: "bounded task".into(),
+            budget_tokens: 512,
+        };
+        store
+            .create_bound_child("owner", original, request.clone(), 4, 2, 8192, now)
+            .await
+            .unwrap();
+        store.unregister_session(original).await;
+        store.register_session(replacement, "owner").await;
+        assert_eq!(
+            store
+                .create_bound_child("owner", replacement, request, 4, 2, 8192, now)
+                .await
+                .unwrap_err(),
+            ChildRunError::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn backfilled_unknown_bindings_without_materialized_rows_stay_non_dispatchable() {
+        let store = InMemoryAgentRunStore::default();
+        let old_session = Uuid::now_v7();
+        let new_session = Uuid::now_v7();
+        store.register_session(new_session, "owner").await;
+        let now = Utc::now();
+        let action = output_action(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), now);
+        store.call_bindings.write().await.insert(
+            (action.output_id, action.call_id),
+            OutputCallBinding {
+                session_id: old_session,
+                operation_kind: action.tool_name.clone(),
+                digest: Some(action.action_digest.clone()),
+                disposition: "claimed".into(),
+            },
+        );
+        assert_eq!(
+            store
+                .create_output_action("owner", new_session, action, now)
+                .await
+                .unwrap_err(),
+            ChildRunError::Conflict
+        );
+
+        let child = BoundChildRequest {
+            parent_chat_session_id: Uuid::now_v7(),
+            parent_output_id: Uuid::now_v7(),
+            parent_call_id: Uuid::now_v7(),
+            parent_budget_used_tokens: 0,
+            role: "worker".into(),
+            task: "historical child with no verifiable pre-upgrade digest".into(),
+            budget_tokens: 512,
+        };
+        store.call_bindings.write().await.insert(
+            (child.parent_output_id, child.parent_call_id),
+            OutputCallBinding {
+                session_id: old_session,
+                operation_kind: "invoke_subagent".into(),
+                digest: None,
+                disposition: "running".into(),
+            },
+        );
+        assert_eq!(
+            store
+                .create_bound_child("owner", new_session, child, 4, 2, 8192, now)
+                .await
+                .unwrap_err(),
+            ChildRunError::Conflict
         );
     }
 }
