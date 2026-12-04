@@ -1263,6 +1263,7 @@ impl AgentRunStore for InMemoryAgentRunStore {
     ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
         Box::pin(async move {
             let owners = self.owners.read().await;
+            let bindings = self.call_bindings.read().await;
             self.output_actions
                 .read()
                 .await
@@ -1272,6 +1273,17 @@ impl AgentRunStore for InMemoryAgentRunStore {
                         && action.output_id == output_id
                         && action.call_id == call_id
                         && owners.get(session_id).is_some_and(|stored| stored == owner)
+                        && bindings.get(&(output_id, call_id)).is_some_and(|binding| {
+                            binding_matches(
+                                binding,
+                                *session_id,
+                                &action.tool_name,
+                                &action.action_digest,
+                            ) && matches!(
+                                binding.disposition.as_str(),
+                                "reserved" | "approved" | "claimed"
+                            )
+                        })
                 })
                 .map(|(_, action)| action.clone())
                 .ok_or(ChildRunError::NotFound)
@@ -2335,6 +2347,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(claimed.status(now), "claimed");
+        store
+            .call_bindings
+            .write()
+            .await
+            .get_mut(&(created.output_id, created.call_id))
+            .unwrap()
+            .disposition = "denied".into();
+        assert_eq!(
+            store
+                .output_action_for_call(
+                    "owner",
+                    created.chat_session_id,
+                    created.output_id,
+                    created.call_id,
+                )
+                .await
+                .unwrap_err(),
+            ChildRunError::NotFound
+        );
+        store
+            .call_bindings
+            .write()
+            .await
+            .get_mut(&(created.output_id, created.call_id))
+            .unwrap()
+            .disposition = "claimed".into();
         assert_eq!(
             store
                 .output_action_for_call(
