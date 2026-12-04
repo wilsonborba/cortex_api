@@ -153,6 +153,7 @@ async fn transcription_gives_the_same_text_local_and_remote() {
     let remote = RemoteTranscriber {
         worker: FileWorker::new(&config, &url),
         queue,
+        config: config.clone(),
     };
     let bytes = Arc::new(std::fs::read("tests/fixtures/audio.opus").unwrap());
     let (events, _, _) = channel(&config, None);
@@ -205,7 +206,10 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
         images: vec!["aW1hZ2U=".into()],
         temperature: 0.0,
         max_tokens: 64,
+        context_tokens: config.model_context_tokens as u32,
         prefix: None,
+        allow_tools: false,
+        tool_history: vec![],
     };
     let outcome = driver.call(&model, input, tx, cancel).await.unwrap();
     assert_eq!(outcome.text, "a red apple");

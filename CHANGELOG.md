@@ -1,6 +1,187 @@
 # Changelog
 
 
+## Unreleased
+
+
+### Bug Fixes
+
+- Align source selection range grammar (#136)
+
+- Wire remote CLI router and persist state in PostgreSQL and Valkey (#132)
+
+- Wire Valkey limits, robots rules, conditional cache, and politeness into web research (#128)
+
+- Wire catalog router, OpenAlex, and Reddit into runtime
+
+- Pin rustls for non-Reddit clients (#130)
+
+- Reject invalid inclusive read ranges
+
+- Rebudget tool continuations and gate child cancellation
+
+- Wait for owned Prism process group teardown
+
+- Keep Prism transitions serialized through cleanup
+
+- Retain process ownership during cancelled teardown
+
+- Canonicalize output action digest
+
+- Preserve approval action description
+
+- Unify phone and local action decisions
+
+- Wait for Ollama unload before Prism transition
+
+- Authenticate owned Prism requests
+
+- Restore persisted run metadata after reload
+
+- Remove internal API key authentication
+
+- Integrate owner-requested unauthenticated local inference (#138)
+
+- Resolve supervisor lifecycle quiescence, failure cleanup, and path alignment (#138)
+
+- Preserve T0 on absent unit, add kill_on_drop, and refine polkit template (#138)
+
+- Map scoped temporary misses to not found
+
+
+### Chores
+
+- Refresh unreleased changelog
+
+- Merge v2.3.0 back to feature/main
+
+- Record persisted history run metadata
+
+- Record bounded temporary source selections
+
+
+### Documentation
+
+- Record reviewed child runs and shared approvals
+
+- Record internal Prism authentication removal
+
+- Record staged Prism service infrastructure
+
+- Normalize generated ending
+
+
+### Features
+
+- Apply bounded selections to temporary uploads
+
+- Add normalized 200-site source catalog and cached configuration (#126)
+
+- Route research by subject, purpose, language, coverage, budget, and evidence stages (#127)
+
+- Add shared limits, per-host politeness, Retry-After cooldown, and clean stop (#128)
+
+- Add OpenAlex adapter and metadata-vs-read evidence service (#129)
+
+- Add Reddit OAuth adapter and Thai community-source rules (#130)
+
+- Add remote CLI sessions, SSE command/event streams, approvals, and cancel (#132)
+
+- Emit session_id and output_id in first SSE stage event (#134)
+
+- Add child run and action approval lifecycle
+
+- Relay typed local tool requests and results
+
+- Bind approvals to pending chat output actions
+
+- Bind and meter provider child runs
+
+- Add gated Bonsai model profiles and Prism adapter
+
+- Supervise serialized Bonsai runtime transitions
+
+- Route T1 image inputs through T0 vision prepass
+
+- Integrate reviewed child runs and action decisions
+
+- Consume selected temporary sources per turn
+
+- Stage systemd service units launcher and supervisor control
+
+- Stage the managed Prism infrastructure service (#138)
+
+- Serve owner-scoped temporary image bytes
+
+
+### Tests
+
+- Isolate cache integration tests to CORTEX_TEST_REDIS_URL (#133)
+
+- Cover bound child cancellation lifecycle
+
+- Stabilize bound child cancellation fixture
+
+- Use loopback peer in LAN fixture
+
+- Assert rejected child authority has no effect
+
+- Use Cortex context for Bonsai matrix
+
+- Defer quality failures through matrix
+
+- Assert profile persistence rows precisely
+
+- Accept normalized synthetic view file args
+
+- Stage Bonsai cancellation and Whisper transitions
+
+- Require active T1 for queued cancellation case
+
+- Preload T0 before Official queue regression
+
+- Guard whisper transition GPU evaluation
+
+- Observe whisper transition while inflight
+
+- Prepare isolated Prism auth smoke
+
+- Isolate Prism auth smoke from Ollama
+
+- Initialize configs directly in fixtures
+
+- Cover public T1 Prism parity paths
+
+- Verify T1 profile inheritance and input bounds
+
+- Pass config to legacy continuation fixture
+
+- Cover restored run token totals
+
+- Cover selection count boundaries
+
+- Strengthen scheduler blocking and T0 absent-unit provider fixtures (#138)
+
+- Expect success status for streamed chat fixture
+
+
+### merge
+
+- Accept tested Bonsai T1 runtime and managed authentication
+
+- Verify public Bonsai T1 contracts (#138)
+
+- Review history run metadata on accepted backend base
+
+- Restore persisted run metadata in chat history (#119)
+
+- Restrict temporary file context to approved source selections (#136)
+
+
+### style
+
+- Format scoped temporary miss mapping
+
 ## v2.3.0 - 2026-11-16
 
 
@@ -20,6 +201,10 @@
 - Update for #125
 
 - Prepare development for v2.3.0
+
+- Prepare v2.3.0
+
+- Release v2.3.0
 
 
 ### Features
@@ -808,5 +993,3 @@
 - Finalize generic judge command lists in release/main
 
 - Issues #33 #34 #35 full calibration sweep into release/main
-
-
