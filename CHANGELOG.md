@@ -1,7 +1,7 @@
 # Changelog
 
 
-## Unreleased
+## v2.4.0 - 2026-12-04
 
 
 ### Bug Fixes
@@ -48,6 +48,24 @@
 
 - Map scoped temporary misses to not found
 
+- Harden installer staging, parent permissions, and activation rollback
+
+- Align systemctl stop timeout and add idle unload
+
+- Resolve PRISM-R1..R3 activation rollback, zero keep-alive, and accounting error cleanup
+
+- Resolve PRISM-R4..R6 startup fence, identity binding, symlink type check, and docs
+
+- Close R1b/R1c/R3b/R4b/R4c/R6b tracked stop, cgroup subtree, fence tokens, and rollback
+
+- Close R1d/R3c/R4d recovery journal, unused field, and Cortex stop quiescence
+
+- Close R1e pre-journal signal windows and write-ahead account/dir state
+
+- Close R1f pending vs confirmed account ownership
+
+- Preserve plus in APK download filename
+
 
 ### Chores
 
@@ -59,6 +77,10 @@
 
 - Record bounded temporary source selections
 
+- Record reviewed temporary context and image content (#140)
+
+- Fold approved prism fab6dfe recovery preflight fix onto backend13 cohort
+
 
 ### Documentation
 
@@ -69,6 +91,8 @@
 - Record staged Prism service infrastructure
 
 - Normalize generated ending
+
+- Document host resource budget, fallback ladder, and rollback
 
 
 ### Features
@@ -112,6 +136,10 @@
 - Stage the managed Prism infrastructure service (#138)
 
 - Serve owner-scoped temporary image bytes
+
+- Integrate grouped memory pagination cohort onto prism base
+
+- Integrate Prism, APK delivery and temporary sources (#140)
 
 
 ### Tests
@@ -164,6 +192,10 @@
 
 - Expect success status for streamed chat fixture
 
+- Fold approved prism d7f9139 fixture fixes onto backend13 cohort
+
+- Avoid Debug bounds in APK Prism outcomes
+
 
 ### merge
 
@@ -181,6 +213,7 @@
 ### style
 
 - Format scoped temporary miss mapping
+
 
 ## v2.3.0 - 2026-11-16
 
