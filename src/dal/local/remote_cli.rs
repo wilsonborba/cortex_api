@@ -281,10 +281,10 @@ impl PostgresRemoteCliStore {
         let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, session_id, caller, false).await?;
         let now = ts_from_ms(now_ms);
         let row = sqlx::query(
-            "SELECT chat_session_id, output_id, approved, cancelled_at, claimed_at, expires_at
+            "SELECT chat_session_id, output_id, call_id, tool_name, action_digest
              FROM remote_cli_output_actions
              WHERE session_id = $1 AND action_id = $2
-             FOR UPDATE",
+            ",
         )
         .bind(session_id)
         .bind(action_id)
@@ -307,16 +307,68 @@ impl PostgresRemoteCliStore {
         if expected_binding.is_some_and(|binding| binding != (chat_session_id, output_id)) {
             return Err(RemoteCliError::AlreadyAnswered);
         }
-        let existing: Option<bool> = row
+        let call_id: Uuid = row
+            .try_get("call_id")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let tool_name: String = row
+            .try_get("tool_name")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let action_digest: String = row
+            .try_get("action_digest")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let binding = sqlx::query(
+            "SELECT session_id, operation_kind, binding_digest, disposition
+             FROM remote_cli_output_call_bindings
+             WHERE output_id = $1 AND call_id = $2
+             FOR UPDATE",
+        )
+        .bind(output_id)
+        .bind(call_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| RemoteCliError::Unavailable)?
+        .ok_or(RemoteCliError::AlreadyAnswered)?;
+        let binding_session: Uuid = binding
+            .try_get("session_id")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let binding_kind: String = binding
+            .try_get("operation_kind")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let binding_digest: Option<String> = binding
+            .try_get("binding_digest")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        let binding_disposition: String = binding
+            .try_get("disposition")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        if binding_session != session_id
+            || binding_kind != tool_name
+            || binding_digest.as_deref() != Some(action_digest.as_str())
+            || binding_disposition != "reserved"
+        {
+            return Err(RemoteCliError::AlreadyAnswered);
+        }
+        let action_state = sqlx::query(
+            "SELECT approved, cancelled_at, claimed_at, expires_at
+             FROM remote_cli_output_actions
+             WHERE session_id = $1 AND action_id = $2
+             FOR UPDATE",
+        )
+        .bind(session_id)
+        .bind(action_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| RemoteCliError::Unavailable)?
+        .ok_or(RemoteCliError::AlreadyAnswered)?;
+        let existing: Option<bool> = action_state
             .try_get("approved")
             .map_err(|_| RemoteCliError::Unavailable)?;
-        let cancelled: Option<DateTime<Utc>> = row
+        let cancelled: Option<DateTime<Utc>> = action_state
             .try_get("cancelled_at")
             .map_err(|_| RemoteCliError::Unavailable)?;
-        let claimed: Option<DateTime<Utc>> = row
+        let claimed: Option<DateTime<Utc>> = action_state
             .try_get("claimed_at")
             .map_err(|_| RemoteCliError::Unavailable)?;
-        let expires: DateTime<Utc> = row
+        let expires: DateTime<Utc> = action_state
             .try_get("expires_at")
             .map_err(|_| RemoteCliError::Unavailable)?;
         if existing.is_some() || cancelled.is_some() || claimed.is_some() || expires <= now {
@@ -339,6 +391,26 @@ impl PostgresRemoteCliStore {
         .map_err(|_| RemoteCliError::Unavailable)?
         .rows_affected();
         if updated != 1 {
+            return Err(RemoteCliError::AlreadyAnswered);
+        }
+        let binding_updated = sqlx::query(
+            "UPDATE remote_cli_output_call_bindings
+             SET disposition = $4
+             WHERE output_id = $1 AND call_id = $2 AND session_id = $3
+               AND operation_kind = $5 AND binding_digest = $6
+               AND disposition = 'reserved'",
+        )
+        .bind(output_id)
+        .bind(call_id)
+        .bind(session_id)
+        .bind(if approved { "approved" } else { "denied" })
+        .bind(&tool_name)
+        .bind(&action_digest)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| RemoteCliError::Unavailable)?
+        .rows_affected();
+        if binding_updated != 1 {
             return Err(RemoteCliError::AlreadyAnswered);
         }
 

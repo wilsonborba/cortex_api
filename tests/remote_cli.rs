@@ -1041,6 +1041,16 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         )
         .await;
         assert_eq!(answer_status, StatusCode::OK);
+        let binding_disposition: String = sqlx::query_scalar(
+            "SELECT disposition FROM remote_cli_output_call_bindings
+             WHERE output_id = $1 AND call_id = $2",
+        )
+        .bind(output)
+        .bind(call)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(binding_disposition, "approved");
         let phone_path = format!("/remote/sessions/{first_session}/approvals/{action_id}");
         let (phone_loser_status, _) = json_req(
             &app,
