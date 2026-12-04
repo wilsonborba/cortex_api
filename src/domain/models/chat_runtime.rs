@@ -33,6 +33,7 @@ pub struct AcceptedTurn {
     pub history: Vec<Exchange>,
     /// Temporary chat files. Permanent chat files are read in Gather.
     pub temporary_files: Vec<ContextText>,
+    pub workspace_context: Option<ContextText>,
     /// Saved prefix when this answer continues a saved answer (cortex_api#125).
     pub continuation: Option<Arc<crate::domain::models::inspection::Continuation>>,
 }

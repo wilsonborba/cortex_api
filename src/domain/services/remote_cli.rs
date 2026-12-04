@@ -40,7 +40,16 @@ pub struct RemoteCliSessionView {
     pub device_name: String,
     pub platform: String,
     pub last_seen_ms: u64,
+    pub expires_at_ms: u64,
+    pub phone_control: bool,
     pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteCliHeartbeatView {
+    pub session_id: String,
+    pub last_seen_ms: u64,
+    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +58,7 @@ pub struct RemoteCliSessionRecord {
     pub device_name: String,
     pub platform: String,
     pub last_seen_ms: u64,
+    pub phone_control: bool,
     pub cli_connected: bool,
     pub last_disconnect_ms: Option<u64>,
 }
@@ -68,8 +78,16 @@ pub trait RemoteCliStore: Send + Sync {
         owner_user: &'a str,
         device_name: &'a str,
         platform: &'a str,
+        phone_control: bool,
         now_ms: u64,
         session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
+
+    fn heartbeat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
 
     fn unregister<'a>(
@@ -95,6 +113,14 @@ pub trait RemoteCliStore: Send + Sync {
         now_ms: u64,
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), RemoteCliError>> + Send + 'a>>;
+
+    fn require_phone_control<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _caller: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteCliError>> + Send + 'a>> {
+        Box::pin(async { Err(RemoteCliError::NotFound) })
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn send_prompt<'a>(
@@ -194,6 +220,7 @@ struct MemSession {
     owner_user: String,
     device_name: String,
     platform: String,
+    phone_control: bool,
     last_seen_ms: u64,
     cli_connected: bool,
     last_disconnect_ms: Option<u64>,
@@ -204,6 +231,16 @@ struct MemSession {
     ctrl_events: Vec<RemoteCliEvent>,
     pending_commands: Vec<PendingCommand>,
     answered_approvals: BTreeMap<String, bool>,
+}
+
+fn require_mem_phone_control(session: &MemSession, caller: &str) -> Result<(), RemoteCliError> {
+    if !session.phone_control {
+        return Err(RemoteCliError::NotFound);
+    }
+    if session.owner_user != caller {
+        return Err(RemoteCliError::Forbidden);
+    }
+    Ok(())
 }
 
 /// In-memory test double for isolated unit tests.
@@ -218,6 +255,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         owner_user: &'a str,
         device_name: &'a str,
         platform: &'a str,
+        phone_control: bool,
         now_ms: u64,
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
@@ -229,8 +267,9 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 owner_user: owner_user.to_string(),
                 device_name: device_name.to_string(),
                 platform: platform.to_string(),
+                phone_control,
                 last_seen_ms: now_ms,
-                cli_connected: true,
+                cli_connected: phone_control,
                 last_disconnect_ms: None,
                 expires_at_ms: now_ms.saturating_add(session_ttl_ms.max(1)),
                 next_cli_seq: 0,
@@ -245,11 +284,38 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 device_name: rec.device_name.clone(),
                 platform: rec.platform.clone(),
                 last_seen_ms: rec.last_seen_ms,
-                cli_connected: true,
+                phone_control: rec.phone_control,
+                cli_connected: rec.cli_connected,
                 last_disconnect_ms: None,
             };
             self.sessions.write().await.insert(sid, rec);
             Ok(out)
+        })
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut guard = self.sessions.write().await;
+            let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
+            if s.owner_user != caller {
+                return Err(RemoteCliError::Forbidden);
+            }
+            s.last_seen_ms = now_ms.max(s.last_seen_ms);
+            Ok(RemoteCliSessionRecord {
+                session_id: s.session_id.clone(),
+                device_name: s.device_name.clone(),
+                platform: s.platform.clone(),
+                last_seen_ms: s.last_seen_ms,
+                phone_control: s.phone_control,
+                cli_connected: s.cli_connected,
+                last_disconnect_ms: s.last_disconnect_ms,
+            })
         })
     }
 
@@ -282,12 +348,13 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             let cutoff = now_ms.saturating_sub(session_ttl_ms.max(1));
             Ok(guard
                 .values()
-                .filter(|s| s.owner_user == caller && s.last_seen_ms > cutoff)
+                .filter(|s| s.owner_user == caller && s.phone_control && s.last_seen_ms > cutoff)
                 .map(|s| RemoteCliSessionRecord {
                     session_id: s.session_id.clone(),
                     device_name: s.device_name.clone(),
                     platform: s.platform.clone(),
                     last_seen_ms: s.last_seen_ms,
+                    phone_control: s.phone_control,
                     cli_connected: s.cli_connected,
                     last_disconnect_ms: s.last_disconnect_ms,
                 })
@@ -306,9 +373,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             s.cli_connected = connected;
             s.last_seen_ms = now_ms;
             s.expires_at_ms = s
@@ -318,6 +383,18 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 s.last_disconnect_ms = Some(now_ms);
             }
             Ok(())
+        })
+    }
+
+    fn require_phone_control<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteCliError>> + Send + 'a>> {
+        Box::pin(async move {
+            let guard = self.sessions.read().await;
+            let s = guard.get(session_id).ok_or(RemoteCliError::NotFound)?;
+            require_mem_phone_control(s, caller)
         })
     }
 
@@ -334,9 +411,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             s.expires_at_ms = s
                 .expires_at_ms
                 .max(now_ms.saturating_add(session_ttl_ms.max(1)));
@@ -369,9 +444,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             s.expires_at_ms = s
                 .expires_at_ms
                 .max(now_ms.saturating_add(session_ttl_ms.max(1)));
@@ -413,9 +486,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = payload
                     .get("approval_id")
@@ -471,9 +542,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             if s.answered_approvals.contains_key(approval_id) {
                 return Err(RemoteCliError::AlreadyAnswered);
             }
@@ -561,9 +630,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let guard = self.sessions.read().await;
             let s = guard.get(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             Ok(s.cli_commands
                 .iter()
                 .filter(|e| e.id > after_cursor)
@@ -582,15 +649,129 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         Box::pin(async move {
             let guard = self.sessions.read().await;
             let s = guard.get(session_id).ok_or(RemoteCliError::NotFound)?;
-            if s.owner_user != caller {
-                return Err(RemoteCliError::Forbidden);
-            }
+            require_mem_phone_control(s, caller)?;
             Ok(s.ctrl_events
                 .iter()
                 .filter(|e| e.id > after_cursor)
                 .cloned()
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod local_session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_session_is_owner_heartbeat_only_and_hidden_from_phone_routes() {
+        let store = InMemoryRemoteCliStore::default();
+        let session = store
+            .register("alice", "laptop", "linux", false, 100, 500)
+            .await
+            .unwrap();
+        assert!(!session.phone_control);
+        assert!(!session.cli_connected);
+        assert!(
+            store
+                .list_sessions("alice", 101, 500)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .require_phone_control(&session.session_id, "alice")
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+        assert_eq!(
+            store
+                .cli_commands_since(&session.session_id, "alice", 0)
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+        assert_eq!(
+            store
+                .ctrl_events_since(&session.session_id, "alice", 0)
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+        assert_eq!(
+            store
+                .require_phone_control(&session.session_id, "bob")
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+        assert_eq!(
+            store
+                .send_prompt(&session.session_id, "alice", "hello", &[], 200, 50, 500)
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+        assert_eq!(
+            store
+                .set_cli_connected(&session.session_id, "alice", true, 200, 500)
+                .await,
+            Err(RemoteCliError::NotFound)
+        );
+
+        let heartbeat = store
+            .heartbeat(&session.session_id, "alice", 250)
+            .await
+            .unwrap();
+        assert_eq!(heartbeat.last_seen_ms, 250);
+        assert!(!heartbeat.cli_connected);
+        assert_eq!(
+            store.list_sessions("alice", 700, 500).await.unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.heartbeat(&session.session_id, "bob", 300).await,
+            Err(RemoteCliError::Forbidden)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_session_registration_keeps_phone_control_enabled() {
+        let store = InMemoryRemoteCliStore::default();
+        let session = store
+            .register("alice", "phone", "android", true, 100, 500)
+            .await
+            .unwrap();
+        assert!(session.phone_control);
+        assert!(session.cli_connected);
+        assert_eq!(
+            store.list_sessions("alice", 101, 500).await.unwrap().len(),
+            1
+        );
+        store
+            .require_phone_control(&session.session_id, "alice")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_heartbeat_extends_local_cli_expiry_without_phone_presence() {
+        let svc = RemoteCliService::in_memory(15_000, 10_000, 1_000);
+        let registered = svc
+            .register_with_phone_control("alice", "laptop", "linux", false, 100)
+            .await
+            .unwrap();
+        assert!(!registered.online);
+        assert!(!registered.phone_control);
+        assert_eq!(registered.expires_at_ms, 1_100);
+        let heartbeat = svc
+            .heartbeat(&registered.session_id, "alice", 600)
+            .await
+            .unwrap();
+        assert_eq!(heartbeat.last_seen_ms, 600);
+        assert_eq!(heartbeat.expires_at_ms, 1_600);
+        assert!(
+            !svc.set_cli_connected(&registered.session_id, "alice", true, 700)
+                .await
+                .is_ok()
+        );
     }
 }
 
@@ -735,6 +916,18 @@ impl RemoteCliService {
         platform: &str,
         now_ms: u64,
     ) -> Result<RemoteCliSessionView, RemoteCliError> {
+        self.register_with_phone_control(owner_user, device_name, platform, true, now_ms)
+            .await
+    }
+
+    pub async fn register_with_phone_control(
+        &self,
+        owner_user: &str,
+        device_name: &str,
+        platform: &str,
+        phone_control: bool,
+        now_ms: u64,
+    ) -> Result<RemoteCliSessionView, RemoteCliError> {
         if device_name.trim().is_empty() || platform.trim().is_empty() {
             return Err(RemoteCliError::BadRequest(
                 "device_name and platform are required".into(),
@@ -746,18 +939,45 @@ impl RemoteCliService {
                 owner_user,
                 device_name.trim(),
                 platform.trim(),
+                phone_control,
                 now_ms,
                 self.session_ttl_ms,
             )
             .await?;
-        self.set_presence(&rec.session_id, true).await;
+        if phone_control {
+            self.set_presence(&rec.session_id, true).await;
+        }
         Ok(RemoteCliSessionView {
             session_id: rec.session_id,
             device_name: rec.device_name,
             platform: rec.platform,
             last_seen_ms: rec.last_seen_ms,
-            online: true,
+            expires_at_ms: now_ms.saturating_add(self.session_ttl_ms),
+            phone_control,
+            online: phone_control,
         })
+    }
+
+    pub async fn heartbeat(
+        &self,
+        session_id: &str,
+        caller: &str,
+        now_ms: u64,
+    ) -> Result<RemoteCliHeartbeatView, RemoteCliError> {
+        let rec = self.store.heartbeat(session_id, caller, now_ms).await?;
+        Ok(RemoteCliHeartbeatView {
+            session_id: rec.session_id,
+            last_seen_ms: rec.last_seen_ms,
+            expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
+        })
+    }
+
+    pub async fn require_phone_control(
+        &self,
+        session_id: &str,
+        caller: &str,
+    ) -> Result<(), RemoteCliError> {
+        self.store.require_phone_control(session_id, caller).await
     }
 
     pub async fn unregister(&self, session_id: &str, caller: &str) -> Result<(), RemoteCliError> {
@@ -807,6 +1027,8 @@ impl RemoteCliService {
                     device_name: rec.device_name,
                     platform: rec.platform,
                     last_seen_ms: rec.last_seen_ms,
+                    expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
+                    phone_control: rec.phone_control,
                     online,
                 }
             })

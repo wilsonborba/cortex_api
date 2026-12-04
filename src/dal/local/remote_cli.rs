@@ -182,9 +182,10 @@ impl PostgresRemoteCliStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         session_id: Uuid,
         caller: &str,
+        require_phone_control: bool,
     ) -> Result<(String, i64, i64), RemoteCliError> {
         let row = sqlx::query(
-            "SELECT owner_user, next_cli_seq, next_ctrl_seq
+            "SELECT owner_user, phone_control, next_cli_seq, next_ctrl_seq
              FROM remote_cli_sessions
              WHERE session_id = $1
              FOR UPDATE",
@@ -198,6 +199,12 @@ impl PostgresRemoteCliStore {
         let owner: String = row
             .try_get("owner_user")
             .map_err(|_| RemoteCliError::Unavailable)?;
+        let phone_control: bool = row
+            .try_get("phone_control")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        if require_phone_control && !phone_control {
+            return Err(RemoteCliError::NotFound);
+        }
         if owner != caller {
             return Err(RemoteCliError::Forbidden);
         }
@@ -227,6 +234,34 @@ impl PostgresRemoteCliStore {
         Ok(())
     }
 
+    async fn check_phone_control(
+        &self,
+        session_id: Uuid,
+        caller: &str,
+    ) -> Result<(), RemoteCliError> {
+        let row = sqlx::query(
+            "SELECT owner_user, phone_control FROM remote_cli_sessions WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| RemoteCliError::Unavailable)?
+        .ok_or(RemoteCliError::NotFound)?;
+        let phone_control: bool = row
+            .try_get("phone_control")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        if !phone_control {
+            return Err(RemoteCliError::NotFound);
+        }
+        let owner: String = row
+            .try_get("owner_user")
+            .map_err(|_| RemoteCliError::Unavailable)?;
+        if owner != caller {
+            return Err(RemoteCliError::Forbidden);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn answer_bound_output_action_inner(
         &self,
@@ -243,7 +278,7 @@ impl PostgresRemoteCliStore {
             .begin()
             .await
             .map_err(|_| RemoteCliError::Unavailable)?;
-        let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, session_id, caller).await?;
+        let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, session_id, caller, false).await?;
         let now = ts_from_ms(now_ms);
         let row = sqlx::query(
             "SELECT chat_session_id, output_id, approved, cancelled_at, claimed_at, expires_at
@@ -368,6 +403,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         owner_user: &'a str,
         device_name: &'a str,
         platform: &'a str,
+        phone_control: bool,
         now_ms: u64,
         _session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
@@ -377,14 +413,15 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let now = ts_from_ms(now_ms);
             sqlx::query(
                 "INSERT INTO remote_cli_sessions (
-                    session_id, owner_user, device_name, platform, cli_connected,
+                    session_id, owner_user, device_name, platform, phone_control, cli_connected,
                     last_seen_at, last_disconnect_at, next_cli_seq, next_ctrl_seq, created_at
-                ) VALUES ($1, $2, $3, $4, true, $5, NULL, 0, 0, $5)",
+                ) VALUES ($1, $2, $3, $4, $5, $5, $6, NULL, 0, 0, $6)",
             )
             .bind(session_id)
             .bind(owner_user)
             .bind(device_name)
             .bind(platform)
+            .bind(phone_control)
             .bind(now)
             .execute(&self.pool)
             .await
@@ -395,8 +432,73 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 device_name: device_name.to_string(),
                 platform: platform.to_string(),
                 last_seen_ms: now_ms,
-                cli_connected: true,
+                phone_control,
+                cli_connected: phone_control,
                 last_disconnect_ms: None,
+            })
+        })
+    }
+
+    fn heartbeat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            let row = sqlx::query(
+                "SELECT owner_user, device_name, platform, phone_control, cli_connected,
+                        last_seen_at, last_disconnect_at
+                 FROM remote_cli_sessions WHERE session_id = $1 FOR UPDATE",
+            )
+            .bind(sid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?
+            .ok_or(RemoteCliError::NotFound)?;
+            let owner: String = row
+                .try_get("owner_user")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            if owner != caller {
+                return Err(RemoteCliError::Forbidden);
+            }
+            let last_seen: DateTime<Utc> = row
+                .try_get("last_seen_at")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            let now = ts_from_ms(now_ms).max(last_seen);
+            sqlx::query("UPDATE remote_cli_sessions SET last_seen_at = $2 WHERE session_id = $1")
+                .bind(sid)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            tx.commit().await.map_err(|_| RemoteCliError::Unavailable)?;
+            Ok(RemoteCliSessionRecord {
+                session_id: sid.to_string(),
+                device_name: row
+                    .try_get("device_name")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                platform: row
+                    .try_get("platform")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                phone_control: row
+                    .try_get("phone_control")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                cli_connected: row
+                    .try_get("cli_connected")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                last_seen_ms: ms_from_ts(now),
+                last_disconnect_ms: row
+                    .try_get::<Option<DateTime<Utc>>, _>("last_disconnect_at")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                    .map(ms_from_ts),
             })
         })
     }
@@ -436,9 +538,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         Box::pin(async move {
             let cutoff = ts_from_ms(now_ms.saturating_sub(session_ttl_ms.max(1)));
             let rows = sqlx::query(
-                "SELECT session_id, device_name, platform, cli_connected, last_seen_at, last_disconnect_at
+                "SELECT session_id, device_name, platform, phone_control, cli_connected, last_seen_at, last_disconnect_at
                  FROM remote_cli_sessions
-                 WHERE owner_user = $1 AND last_seen_at > $2
+                 WHERE owner_user = $1 AND phone_control = true AND last_seen_at > $2
                  ORDER BY last_seen_at DESC, session_id DESC",
             )
             .bind(caller)
@@ -466,6 +568,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                     platform: row
                         .try_get("platform")
                         .map_err(|_| RemoteCliError::Unavailable)?,
+                    phone_control: row
+                        .try_get("phone_control")
+                        .map_err(|_| RemoteCliError::Unavailable)?,
                     last_seen_ms: ms_from_ts(last_seen),
                     cli_connected: row
                         .try_get("cli_connected")
@@ -487,7 +592,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
     ) -> Pin<Box<dyn Future<Output = Result<(), RemoteCliError>> + Send + 'a>> {
         Box::pin(async move {
             let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
-            self.check_owner(sid, caller).await?;
+            self.check_phone_control(sid, caller).await?;
             let now = ts_from_ms(now_ms);
             let disc_ts = if connected { None } else { Some(now) };
             let affected = sqlx::query(
@@ -513,6 +618,17 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         })
     }
 
+    fn require_phone_control<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteCliError>> + Send + 'a>> {
+        Box::pin(async move {
+            let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
+            self.check_phone_control(sid, caller).await
+        })
+    }
+
     fn send_prompt<'a>(
         &'a self,
         session_id: &'a str,
@@ -530,7 +646,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .begin()
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
-            let (_, cli_seq, _) = Self::lock_session(&mut tx, sid, caller).await?;
+            let (_, cli_seq, _) = Self::lock_session(&mut tx, sid, caller, true).await?;
             let seq = cli_seq + 1;
             let now = ts_from_ms(now_ms);
             let ttl_ms = i64::try_from(command_ttl_ms.max(1)).unwrap_or(i64::MAX);
@@ -609,7 +725,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .begin()
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
-            let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, sid, caller).await?;
+            let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
             let new_cli_seq = cli_seq + 1;
             let new_ctrl_seq = ctrl_seq + 1;
             let now = ts_from_ms(now_ms);
@@ -690,7 +806,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .begin()
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
-            let (_, _, ctrl_seq) = Self::lock_session(&mut tx, sid, caller).await?;
+            let (_, _, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
             let now = ts_from_ms(now_ms);
 
             if let Some(cmd_id) = ack_command_id {
@@ -860,7 +976,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .begin()
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
-            let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, sid, caller).await?;
+            let (_, cli_seq, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
             let now = ts_from_ms(now_ms);
             let ttl_ms = i64::try_from(command_ttl_ms.max(1)).unwrap_or(i64::MAX);
 

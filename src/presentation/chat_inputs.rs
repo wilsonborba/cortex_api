@@ -77,11 +77,19 @@ async fn respond(
     turn: Turn,
     stream: bool,
     message: &'static str,
+    accepted_tools: Option<&'static str>,
 ) -> Response {
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(runtime.start(turn, Some(tx)));
-        return super::events::sse(rx).into_response();
+        let mut response = super::events::sse(rx).into_response();
+        if let Some(protocol) = accepted_tools {
+            response.headers_mut().insert(
+                "x-cortex-tools-accepted",
+                protocol.parse().expect("static header"),
+            );
+        }
+        return response;
     }
     let Ok(Finished { ids, error, output }) = runtime.start(turn, None).await else {
         return response::error(
@@ -108,7 +116,29 @@ async fn respond(
     if let Some(process) = error {
         data["error_number"] = process.number.into();
     }
-    (StatusCode::CREATED, Envelope::new(message, data)).into_response()
+    let mut response = (StatusCode::CREATED, Envelope::new(message, data)).into_response();
+    if let Some(protocol) = accepted_tools {
+        response.headers_mut().insert(
+            "x-cortex-tools-accepted",
+            protocol.parse().expect("static header"),
+        );
+    }
+    response
+}
+
+fn requested_tool_protocol(headers: &HeaderMap) -> Result<Option<&'static str>, Response> {
+    let Some(value) = headers.get("x-cortex-tools") else {
+        return Ok(None);
+    };
+    match value.to_str().ok() {
+        Some("") => Ok(None),
+        Some("mapped-v1") => Ok(Some("mapped-v1")),
+        Some("mapped-v2") => Ok(Some("mapped-v2")),
+        _ => Err(response::error(
+            StatusCode::BAD_REQUEST,
+            process_numbers::INVALID_DATA,
+        )),
+    }
 }
 async fn create(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -121,10 +151,8 @@ async fn create(
         .for_app(&body.app_id, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let tools_requested = headers
-        .get("x-cortex-tools")
-        .and_then(|value| value.to_str().ok())
-        == Some("mapped-v1");
+    let accepted_tools = requested_tool_protocol(&headers)?;
+    let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
             StatusCode::BAD_REQUEST,
@@ -133,7 +161,7 @@ async fn create(
     }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
     turn.tools_enabled = tools_requested;
-    Ok(respond(&runtime, turn, stream, "Chat created").await)
+    Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
 }
 async fn next(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -179,10 +207,8 @@ async fn next(
         .for_app(&app, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let tools_requested = headers
-        .get("x-cortex-tools")
-        .and_then(|value| value.to_str().ok())
-        == Some("mapped-v1");
+    let accepted_tools = requested_tool_protocol(&headers)?;
+    let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
             StatusCode::BAD_REQUEST,
@@ -191,7 +217,7 @@ async fn next(
     }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
     turn.tools_enabled = tools_requested;
-    Ok(respond(&runtime, turn, stream, "Input accepted").await)
+    Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
 }
 
 /// x-uuid must own the chat and the output (10.4.5). Returns true for a
@@ -251,9 +277,11 @@ async fn events(
     UserId(user): UserId,
     context: CallerContext,
     Path((session, output)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<EventsQuery>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
+    let accepted_tools = requested_tool_protocol(&headers)?;
     // Temporary chats have no reconnect (10.4.8).
     if owned_output(&runtime, &context, &user, session, output)
         .await
@@ -265,14 +293,52 @@ async fn events(
     let live = runtime.controls.get(output).map(|c| c.live.subscribe());
     let mut saved = VecDeque::new();
     let mut after = query.after.unwrap_or(0);
+    let high_water = match runtime.journal.high_water(output).await {
+        Ok(Some(cursor)) => cursor,
+        Ok(None) if live.is_some() => 0,
+        Ok(None) => {
+            return Err(response::error(
+                StatusCode::NOT_FOUND,
+                process_numbers::EVENTS_UNAVAILABLE,
+            ));
+        }
+        Err(_) => {
+            return Err(response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::EVENTS_UNAVAILABLE,
+            ));
+        }
+    };
+    let requested_after = after;
+    let replay_after = after.min(high_water);
+    after = replay_after;
     loop {
+        if after >= high_water {
+            break;
+        }
         match runtime.journal.after(output, after).await {
             Ok(Some(page)) if !page.is_empty() => {
-                after = page.last().map(|e| e.id).unwrap_or(after);
-                saved.extend(page);
+                let mut reached_boundary = false;
+                for event in page {
+                    if event.id > high_water {
+                        reached_boundary = true;
+                        break;
+                    }
+                    after = event.id;
+                    saved.push_back(event);
+                }
+                if reached_boundary || after >= high_water {
+                    break;
+                }
             }
-            Ok(Some(_)) => break,
-            Ok(None) if live.is_some() => break,
+            Ok(Some(_)) if after >= high_water => break,
+            Ok(Some(_)) => {
+                return Err(response::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    process_numbers::EVENTS_UNAVAILABLE,
+                ));
+            }
+            Ok(None) if live.is_some() && after >= high_water => break,
             // Expired after one hour: the answer is in the history (10.4.6).
             Ok(None) => {
                 return Err(response::error(
@@ -290,17 +356,28 @@ async fn events(
     }
     let ended = saved.iter().any(last);
     let live = if ended { None } else { live };
+    let boundary = Event::default().event("replay_boundary").json_data(&serde_json::json!({
+        "message": "Replay boundary",
+        "data": { "protocol_version": 1, "session_id": session, "output_id": output, "replay_through": high_water }
+    })).expect("boundary serializes");
+    let live_after = requested_after.max(high_water);
     let body = stream::unfold(
-        (saved, live, after, false),
-        |(mut saved, mut live, after, done)| async move {
+        (Some(boundary), saved, live, live_after, false),
+        |(mut boundary, mut saved, mut live, after, done)| async move {
             if done {
                 return None;
+            }
+            if let Some(event) = boundary.take() {
+                return Some((
+                    Ok::<_, std::convert::Infallible>(event),
+                    (boundary, saved, live, after, done),
+                ));
             }
             if let Some(event) = saved.pop_front() {
                 let done = last(&event);
                 return Some((
                     Ok::<_, std::convert::Infallible>(sse_event(&event)),
-                    (saved, live, after, done),
+                    (boundary, saved, live, after, done),
                 ));
             }
             loop {
@@ -308,7 +385,7 @@ async fn events(
                     Ok(event) if event.id > after => {
                         let done = last(&event);
                         let id = event.id;
-                        return Some((Ok(sse_event(&event)), (saved, live, id, done)));
+                        return Some((Ok(sse_event(&event)), (boundary, saved, live, id, done)));
                     }
                     Ok(_) => continue,
                     // A slow reader lost live events; it can reconnect with `after`.
@@ -317,7 +394,14 @@ async fn events(
             }
         },
     );
-    Ok(Sse::new(body).into_response())
+    let mut response = Sse::new(body).into_response();
+    if let Some(protocol) = accepted_tools {
+        response.headers_mut().insert(
+            "x-cortex-tools-accepted",
+            protocol.parse().expect("static header"),
+        );
+    }
+    Ok(response)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -400,10 +484,19 @@ async fn tool_result(
         name: body.name,
         output: body.result.output,
     };
-    control
+    if !control
         .tools
-        .submit(result)
-        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+        .pending()
+        .is_some_and(|pending| pending.call_id == result.call_id && pending.name == result.name)
+    {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    if !control.accept_tool_result(session, output, result).await {
+        return Err(response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::REMOTE_CLI_UNAVAILABLE,
+        ));
+    }
     Ok((
         StatusCode::ACCEPTED,
         Envelope::new(
@@ -412,4 +505,30 @@ async fn tool_result(
         ),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tool_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_protocol_is_explicit_and_unknown_values_are_rejected() {
+        let headers = HeaderMap::new();
+        assert_eq!(requested_tool_protocol(&headers).unwrap(), None);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-cortex-tools", "".parse().unwrap());
+        assert_eq!(requested_tool_protocol(&headers).unwrap(), None);
+        headers.insert("x-cortex-tools", "mapped-v1".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v1")
+        );
+        headers.insert("x-cortex-tools", "mapped-v2".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v2")
+        );
+        headers.insert("x-cortex-tools", "mapped-v3".parse().unwrap());
+        assert!(requested_tool_protocol(&headers).is_err());
+    }
 }

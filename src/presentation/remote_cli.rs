@@ -30,6 +30,18 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+mod register_compatibility_tests {
+    use super::RegisterReq;
+
+    #[test]
+    fn omitted_phone_control_keeps_legacy_phone_session_behavior() {
+        let request: RegisterReq =
+            serde_json::from_str(r#"{"device_name":"legacy","platform":"linux"}"#).unwrap();
+        assert!(request.phone_control);
+    }
+}
+
 fn map_err(err: RemoteCliError) -> Response {
     match err {
         RemoteCliError::NotFound => response::error(
@@ -58,6 +70,12 @@ fn map_err(err: RemoteCliError) -> Response {
 pub struct RegisterReq {
     pub device_name: String,
     pub platform: String,
+    #[serde(default = "phone_control_default")]
+    pub phone_control: bool,
+}
+
+fn phone_control_default() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -107,6 +125,7 @@ pub fn routes(service: RemoteCliService) -> Router {
             post(register_session).get(list_sessions),
         )
         .route("/remote/sessions/{id}", delete(unregister_session))
+        .route("/remote/sessions/{id}/heartbeat", post(heartbeat_session))
         .route("/remote/sessions/{id}/commands", get(cli_commands_sse))
         .route(
             "/remote/sessions/{id}/events",
@@ -127,7 +146,13 @@ async fn register_session(
     Json(req): Json<RegisterReq>,
 ) -> Response {
     match svc
-        .register(&user, &req.device_name, &req.platform, now_ms())
+        .register_with_phone_control(
+            &user,
+            &req.device_name,
+            &req.platform,
+            req.phone_control,
+            now_ms(),
+        )
         .await
     {
         Ok(view) => (
@@ -135,6 +160,17 @@ async fn register_session(
             Envelope::new("Remote session registered", view),
         )
             .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn heartbeat_session(
+    State(svc): State<RemoteCliService>,
+    UserId(user): UserId,
+    Path(id): Path<String>,
+) -> Response {
+    match svc.heartbeat(&id, &user, now_ms()).await {
+        Ok(view) => Envelope::new("Remote session heartbeat accepted", view).into_response(),
         Err(e) => map_err(e),
     }
 }
