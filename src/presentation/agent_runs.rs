@@ -923,9 +923,11 @@ fn start_bound_child(
                 name: pending.name,
                 output: bounded_child_text(&tool_result),
             };
-            let _ = parent_control
-                .accept_tool_result(parent_chat, parent_output, parent_result)
-                .await;
+            if let Ok(accepted) =
+                parent_control.queue_tool_result(parent_chat, parent_output, parent_result)
+            {
+                let _ = accepted.await;
+            }
         }
         state
             .service

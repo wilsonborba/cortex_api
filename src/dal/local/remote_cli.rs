@@ -1167,7 +1167,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
     {
         Box::pin(async move {
             let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
-            self.check_owner(sid, caller).await?;
+            self.check_phone_control(sid, caller).await?;
             let after = i64::try_from(after_cursor).unwrap_or(i64::MAX);
             let rows = sqlx::query(
                 "SELECT seq, kind, prompt_text, turn_id, approval_id, approved, created_at
@@ -1262,7 +1262,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
     {
         Box::pin(async move {
             let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
-            self.check_owner(sid, caller).await?;
+            self.check_phone_control(sid, caller).await?;
             let after = i64::try_from(after_cursor).unwrap_or(i64::MAX);
             let rows = sqlx::query(
                 "SELECT seq, kind, turn_id, message_text, stage, approval_id, action_text,

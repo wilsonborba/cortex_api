@@ -1203,6 +1203,7 @@ impl RemoteCliService {
         caller: &str,
         after_cursor: u64,
     ) -> Result<(Vec<RemoteCliEvent>, broadcast::Receiver<u64>), RemoteCliError> {
+        self.store.require_phone_control(session_id, caller).await?;
         let rx = Self::local_subscribe(&self.local_cli_tx, session_id).await;
         let replay = self
             .store
@@ -1217,6 +1218,7 @@ impl RemoteCliService {
         caller: &str,
         after_cursor: u64,
     ) -> Result<(Vec<RemoteCliEvent>, broadcast::Receiver<u64>), RemoteCliError> {
+        self.store.require_phone_control(session_id, caller).await?;
         let rx = Self::local_subscribe(&self.local_ctrl_tx, session_id).await;
         let replay = self
             .store

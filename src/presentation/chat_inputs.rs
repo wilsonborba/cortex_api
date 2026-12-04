@@ -491,10 +491,16 @@ async fn tool_result(
     {
         return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
     }
-    if !control.accept_tool_result(session, output, result).await {
+    let Ok(accepted) = control.queue_tool_result(session, output, result) else {
         return Err(response::error(
             StatusCode::SERVICE_UNAVAILABLE,
             process_numbers::REMOTE_CLI_UNAVAILABLE,
+        ));
+    };
+    if !accepted.await.unwrap_or(false) {
+        return Err(response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::EVENT_JOURNAL_UNAVAILABLE,
         ));
     }
     Ok((

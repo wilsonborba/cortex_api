@@ -99,7 +99,8 @@ fn add_trimmed(
 }
 pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext, InputTooLarge> {
     input_guard::check(config, &input.question)?;
-    let has_workspace_context = input.workspace_context.is_some();
+    let workspace_context = input.workspace_context;
+    let has_workspace_context = workspace_context.is_some();
     let notes = if input.thinking {
         config.thinking_notes_token_reserve
     } else {
@@ -114,17 +115,23 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         .saturating_sub(output_reserve)
         .saturating_sub(notes);
     let fits = |personas: &[ContextText], history: &[Exchange], texts: &[ContextText]| {
+        let mut complete_texts =
+            Vec::with_capacity(texts.len() + usize::from(has_workspace_context));
+        if let Some(workspace) = &workspace_context {
+            complete_texts.push(workspace.clone());
+        }
+        complete_texts.extend_from_slice(texts);
         render(
             config,
             &input.question,
             personas,
             history,
-            texts,
+            &complete_texts,
             has_workspace_context,
         )
         .2 <= available
     };
-    // Config and accepted question must fit before any optional source is added.
+    // Required workspace context is reserved with the question before optional sources.
     if !fits(&[], &[], &[]) {
         return Err(InputTooLarge);
     }
@@ -152,10 +159,7 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
     let mut texts = vec![];
     let mut pages = HashMap::<String, usize>::new();
     let mut chunks = 0;
-    if let Some(workspace) = input.workspace_context {
-        if !fits(&system_personas, &history, std::slice::from_ref(&workspace)) {
-            return Err(InputTooLarge);
-        }
+    if let Some(workspace) = &workspace_context {
         pages.insert(
             workspace
                 .source
@@ -163,7 +167,6 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
                 .unwrap_or_else(|| workspace.label.clone()),
             1,
         );
-        texts.push(workspace);
         chunks = 1;
     }
     for file in input.files {
@@ -225,7 +228,15 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         }
     }
     // Reordering does not change JSON/TOON text size for these flat records.
-    let texts = edges(texts);
+    let mut texts = if let Some(workspace) = workspace_context {
+        let mut all = Vec::with_capacity(texts.len() + 1);
+        all.push(workspace);
+        all.extend(texts);
+        all
+    } else {
+        texts
+    };
+    let texts = edges(std::mem::take(&mut texts));
     let (system, prompt, estimated_input_tokens) = render(
         config,
         &input.question,
@@ -307,5 +318,50 @@ mod workspace_context_tests {
             },
         );
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn required_workspace_context_is_reserved_before_optional_history() {
+        let mut config = Config::default();
+        config.answer_token_reserve = 64;
+        let question = "Apply the repository instructions.".to_owned();
+        let workspace = ContextText {
+            label: "instructions".into(),
+            source: Some("workspace-context-file".into()),
+            text: "Use the checked project conventions.".into(),
+        };
+        let required = render(
+            &config,
+            &question,
+            &[],
+            &[],
+            std::slice::from_ref(&workspace),
+            true,
+        )
+        .2;
+        let context_tokens = required.saturating_add(64 + config.answer_token_reserve);
+        let context = assemble(
+            &config,
+            ContextInput {
+                question,
+                context_tokens: Some(context_tokens),
+                output_tokens: Some(64),
+                workspace_context: Some(workspace),
+                history: vec![Exchange {
+                    input: "old question ".repeat(100),
+                    output: "old answer ".repeat(100),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(context.history.is_empty());
+        assert_eq!(
+            context
+                .texts
+                .first()
+                .and_then(|item| item.source.as_deref()),
+            Some("workspace-context-file")
+        );
     }
 }

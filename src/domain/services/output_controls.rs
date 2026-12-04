@@ -20,8 +20,13 @@ pub struct Control {
     model_profile: Arc<Mutex<Option<crate::domain::models::model_profile::ModelProfile>>>,
     event_sink: Arc<Mutex<Option<crate::domain::services::events::EventSink>>>,
     accepted_calls: Arc<Mutex<HashSet<Uuid>>>,
-    acceptance_acks: Arc<Mutex<HashMap<Uuid, oneshot::Sender<bool>>>>,
+    pending_acceptances: Arc<Mutex<HashMap<Uuid, PendingAcceptance>>>,
     event_delivery_open: Arc<AtomicBool>,
+    termination_reason: Arc<Mutex<Option<crate::core::process_numbers::ProcessNumber>>>,
+}
+struct PendingAcceptance {
+    result: crate::domain::models::tools::ToolResult,
+    response: oneshot::Sender<bool>,
 }
 impl Control {
     pub fn new(
@@ -39,8 +44,9 @@ impl Control {
             model_profile: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
             accepted_calls: Arc::new(Mutex::new(HashSet::new())),
-            acceptance_acks: Arc::new(Mutex::new(HashMap::new())),
+            pending_acceptances: Arc::new(Mutex::new(HashMap::new())),
             event_delivery_open: Arc::new(AtomicBool::new(false)),
+            termination_reason: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -49,28 +55,54 @@ impl Control {
         self.event_delivery_open.store(true, Ordering::Release);
     }
 
-    pub fn acknowledge_tool_result(&self, call_id: Uuid, persisted: bool) {
+    /// Called by the output-owned event-delivery task after the durable
+    /// receipt has been appended. The receipt means accepted by this running
+    /// output, not consumed by inference.
+    pub fn complete_tool_acceptance(&self, call_id: Uuid, persisted: bool) {
+        let Some(pending) = self
+            .pending_acceptances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&call_id)
+        else {
+            return;
+        };
         if !persisted {
             self.accepted_calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&call_id);
+            let _ = pending.response.send(false);
+            return;
         }
-        if let Some(tx) = self
-            .acceptance_acks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&call_id)
+        // A cancellation that wins after the durable receipt prevents model
+        // release, while the receipt remains a truthful accepted-to-output fact.
+        let _ = self.submit_tool_if_active(pending.result);
+        let _ = pending.response.send(true);
+    }
+
+    /// Linearizes the acceptance attempt against cancellation before the
+    /// output task writes the receipt. A false result means cancellation won,
+    /// so no receipt may enter the journal or live stream.
+    pub fn begin_tool_acceptance(&self, call_id: Uuid) -> bool {
+        let _gate = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.cancel.borrow()
+            || !self
+                .pending_acceptances
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&call_id)
         {
-            let _ = tx.send(persisted);
+            return false;
         }
+        true
     }
 
     pub fn fail_pending_tool_acceptances(&self) {
         self.event_delivery_open.store(false, Ordering::Release);
         let pending = std::mem::take(
             &mut *self
-                .acceptance_acks
+                .pending_acceptances
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
@@ -79,26 +111,36 @@ impl Control {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id| !calls.contains(id));
-        for (_, tx) in pending {
-            let _ = tx.send(false);
+        let had_pending = !pending.is_empty();
+        for (_, pending) in pending {
+            let _ = pending.response.send(false);
+        }
+        if had_pending {
+            self.request_cancel_with_reason(Some(
+                crate::core::process_numbers::EVENT_JOURNAL_UNAVAILABLE,
+            ));
         }
     }
 
-    pub async fn accept_tool_result(
+    pub fn queue_tool_result(
         &self,
         session_id: Uuid,
         output_id: Uuid,
         result: crate::domain::models::tools::ToolResult,
-    ) -> bool {
+    ) -> Result<oneshot::Receiver<bool>, ()> {
         if !self.event_delivery_open.load(Ordering::Acquire) {
-            return false;
+            return Err(());
         }
         if !self
             .tools
             .pending()
             .is_some_and(|p| p.call_id == result.call_id && p.name == result.name)
         {
-            return false;
+            return Err(());
+        }
+        let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled || *self.cancel.borrow() {
+            return Err(());
         }
         if !self
             .accepted_calls
@@ -106,7 +148,7 @@ impl Control {
             .unwrap_or_else(|e| e.into_inner())
             .insert(result.call_id)
         {
-            return false;
+            return Err(());
         }
         let sink = self
             .event_sink
@@ -118,16 +160,22 @@ impl Control {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&result.call_id);
-            return false;
+            return Err(());
         };
         let (tx, rx) = oneshot::channel();
-        self.acceptance_acks
+        self.pending_acceptances
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(result.call_id, tx);
+            .insert(
+                result.call_id,
+                PendingAcceptance {
+                    result: result.clone(),
+                    response: tx,
+                },
+            );
         if !self.event_delivery_open.load(Ordering::Acquire) {
-            self.acknowledge_tool_result(result.call_id, false);
-            return false;
+            self.complete_tool_acceptance(result.call_id, false);
+            return Err(());
         }
         let event = crate::domain::models::events::NativeEvent::ToolResultAccepted {
             session_id,
@@ -136,12 +184,10 @@ impl Control {
             name: result.name,
         };
         if !sink.send_marker(event) {
-            self.acknowledge_tool_result(result.call_id, false);
+            self.complete_tool_acceptance(result.call_id, false);
+            return Err(());
         }
-        if !rx.await.unwrap_or(false) {
-            return false;
-        }
-        self.submit_tool_if_active(result)
+        Ok(rx)
     }
 
     pub fn set_model_profile(&self, profile: crate::domain::models::model_profile::ModelProfile) {
@@ -155,11 +201,31 @@ impl Control {
     /// Cancellation and a child tool result share one gate so no result can be
     /// accepted after cancellation has won the race.
     pub fn request_cancel(&self) {
+        self.request_cancel_with_reason(None);
+    }
+
+    pub fn request_cancel_with_reason(
+        &self,
+        reason: Option<crate::core::process_numbers::ProcessNumber>,
+    ) {
         let mut cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
         if !*cancelled {
+            if reason.is_some() {
+                *self
+                    .termination_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = reason;
+            }
             *cancelled = true;
             let _ = self.cancel.send(true);
         }
+    }
+
+    pub fn termination_reason(&self) -> Option<crate::core::process_numbers::ProcessNumber> {
+        *self
+            .termination_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn submit_tool_if_active(&self, result: crate::domain::models::tools::ToolResult) -> bool {
@@ -249,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_result_is_not_released_until_versioned_acceptance_marker_is_acknowledged() {
+    async fn dropped_http_waiter_does_not_drop_output_owned_tool_result() {
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
         let (live, _) = broadcast::channel(8);
@@ -275,41 +341,29 @@ mod tests {
                     arguments: serde_json::Value::Null
                 })
         );
-        let task_control = control.clone();
-        let accepted = tokio::spawn(async move {
-            task_control
-                .accept_tool_result(
-                    session_id,
-                    output_id,
-                    ToolResult {
-                        call_id,
-                        name: ToolName::ViewFile,
-                        output: "page".into(),
-                    },
-                )
-                .await
-        });
-        let marker = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-            .await
-            .unwrap()
+        let waiter = control
+            .queue_tool_result(
+                session_id,
+                output_id,
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
             .unwrap();
+        drop(waiter); // HTTP request disappears while output still owns the payload.
+        let marker = events.recv().await.unwrap();
         assert_eq!(marker.event.name(), "tool_result_accepted");
         assert!(marker.id > 0);
         assert!(crate::domain::models::replay::StoredEvent::from(&marker).valid());
-        let data = marker.event.data();
-        assert_eq!(data["protocol_version"], 1);
-        assert_eq!(data["session_id"], session_id.to_string());
-        assert_eq!(data["output_id"], output_id.to_string());
-        assert_eq!(data["call_id"], call_id.to_string());
-        assert_eq!(data["name"], "view_file");
-        assert!(results.try_recv().is_err());
-        control.acknowledge_tool_result(call_id, true);
-        assert!(accepted.await.unwrap());
+        control.complete_tool_acceptance(call_id, true);
         assert_eq!(results.recv().await.unwrap().call_id, call_id);
+        assert!(results.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn failed_marker_ack_and_mismatched_call_never_release_result() {
+    async fn failed_marker_commit_retires_reservation_and_cancel_blocks_release() {
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
         let (live, _) = broadcast::channel(8);
@@ -334,61 +388,55 @@ mod tests {
                 })
         );
         assert!(
-            !control
-                .accept_tool_result(
+            control
+                .queue_tool_result(
                     Uuid::now_v7(),
                     Uuid::now_v7(),
                     ToolResult {
                         call_id: Uuid::now_v7(),
                         name: ToolName::ViewFile,
-                        output: "wrong".into()
+                        output: "wrong".into(),
                     }
                 )
-                .await
+                .is_err()
         );
-        let task_control = control.clone();
-        let accepted = tokio::spawn(async move {
-            task_control
-                .accept_tool_result(
-                    Uuid::now_v7(),
-                    Uuid::now_v7(),
-                    ToolResult {
-                        call_id,
-                        name: ToolName::ViewFile,
-                        output: "page".into(),
-                    },
-                )
-                .await
-        });
-        let marker = events.recv().await.unwrap();
-        control.acknowledge_tool_result(call_id, false);
-        assert!(!accepted.await.unwrap());
-        assert_eq!(marker.event.name(), "tool_result_accepted");
+        let failed_waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
+            .unwrap();
+        events.recv().await.unwrap();
+        control.complete_tool_acceptance(call_id, false);
+        assert!(!failed_waiter.await.unwrap());
         assert!(results.try_recv().is_err());
-        let retry_control = control.clone();
-        let retry = tokio::spawn(async move {
-            retry_control
-                .accept_tool_result(
-                    Uuid::now_v7(),
-                    Uuid::now_v7(),
-                    ToolResult {
-                        call_id,
-                        name: ToolName::ViewFile,
-                        output: "page".into(),
-                    },
-                )
-                .await
-        });
-        let retry_marker = events.recv().await.unwrap();
-        control.acknowledge_tool_result(call_id, true);
-        assert!(retry.await.unwrap());
-        assert_eq!(retry_marker.event.name(), "tool_result_accepted");
-        assert_eq!(results.recv().await.unwrap().call_id, call_id);
+        let waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
+            .unwrap();
+        events.recv().await.unwrap();
+        assert!(control.begin_tool_acceptance(call_id));
+        control.request_cancel();
+        control.complete_tool_acceptance(call_id, true);
+        assert!(waiter.await.unwrap()); // durable receipt, but cancellation won model release.
+        assert!(results.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn closed_event_delivery_fails_waiter_without_releasing_result() {
-        let (cancel, _) = watch::channel(false);
+    async fn cancellation_before_acceptance_commit_suppresses_receipt() {
+        let (cancel, cancelled) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
         let (live, _) = broadcast::channel(8);
         let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
@@ -411,38 +459,79 @@ mod tests {
                     arguments: serde_json::Value::Null
                 })
         );
-        let task_control = control.clone();
-        let accepted = tokio::spawn(async move {
-            task_control
-                .accept_tool_result(
+        let waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
+            .unwrap();
+        events.recv().await.unwrap();
+        control.request_cancel();
+        assert!(!control.begin_tool_acceptance(call_id));
+        control.complete_tool_acceptance(call_id, false);
+        assert!(!waiter.await.unwrap());
+        assert!(*cancelled.borrow());
+        assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_event_delivery_fails_waiter_without_releasing_result() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(8);
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        let call_id = Uuid::now_v7();
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    arguments: serde_json::Value::Null
+                })
+        );
+        let waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    output: "page".into(),
+                },
+            )
+            .unwrap();
+        events.recv().await.unwrap();
+        control.fail_pending_tool_acceptances();
+        assert!(!waiter.await.unwrap());
+        assert!(*cancelled.borrow());
+        assert_eq!(control.termination_reason().map(|p| p.number), Some(1060));
+        assert!(
+            control
+                .queue_tool_result(
                     Uuid::now_v7(),
                     Uuid::now_v7(),
                     ToolResult {
                         call_id,
                         name: ToolName::ViewFile,
                         output: "page".into(),
-                    },
-                )
-                .await
-        });
-        assert_eq!(
-            events.recv().await.unwrap().event.name(),
-            "tool_result_accepted"
-        );
-        control.fail_pending_tool_acceptances();
-        assert!(!accepted.await.unwrap());
-        assert!(
-            !control
-                .accept_tool_result(
-                    Uuid::now_v7(),
-                    Uuid::now_v7(),
-                    ToolResult {
-                        call_id,
-                        name: ToolName::ViewFile,
-                        output: "page".into()
                     }
                 )
-                .await
+                .is_err()
         );
         assert!(results.try_recv().is_err());
     }

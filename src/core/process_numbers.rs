@@ -248,6 +248,10 @@ pub const MODEL_UNAVAILABLE: ProcessNumber = ProcessNumber {
     number: 1059,
     message: "The selected model profile is unavailable",
 };
+pub const EVENT_JOURNAL_UNAVAILABLE: ProcessNumber = ProcessNumber {
+    number: 1060,
+    message: "The output event journal is unavailable",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -309,6 +313,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     AGENT_RUN_NOT_FOUND,
     AGENT_RUN_CONFLICT,
     MODEL_UNAVAILABLE,
+    EVENT_JOURNAL_UNAVAILABLE,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {

@@ -811,14 +811,20 @@ impl StageServices<Turn> for Run {
                     }
                     let mut value = StageValue::ok(turn);
                     if let Some(error) = outcome.error {
-                        value.status = driver_status(error);
+                        value.status = match (error, self.control.termination_reason()) {
+                            (DriverError::Cancelled, Some(process)) => StageStatus::Failed(process),
+                            (error, _) => driver_status(error),
+                        };
                     }
                     value.output.calls = vec![outcome.usage];
                     value
                 }
                 Err(error) => {
                     let mut value = StageValue::ok(turn);
-                    value.status = driver_status(error);
+                    value.status = match (error, self.control.termination_reason()) {
+                        (DriverError::Cancelled, Some(process)) => StageStatus::Failed(process),
+                        (error, _) => driver_status(error),
+                    };
                     value
                 }
             }
@@ -963,6 +969,7 @@ impl ChatRuntime {
                 let mut ids_open = true;
                 let mut accepted: Option<(InputIds, bool)> = None;
                 let mut first_ids_attached = false;
+                let mut journal_failed = false;
                 let mut pending = vec![];
                 loop {
                     tokio::select! {
@@ -990,21 +997,44 @@ impl ChatRuntime {
                             }
                             let is_marker =
                                 matches!(&event.event, NativeEvent::ToolResultAccepted { .. });
-                            let stored = StoredEvent::from(&event);
-                            let persisted = if temporary {
-                                true
-                            } else {
-                                journal.append(ids.output_id, &stored).await.is_ok()
-                            };
                             if is_marker {
                                 let call_id = match &event.event {
                                     NativeEvent::ToolResultAccepted { call_id, .. } => *call_id,
                                     _ => unreachable!(),
                                 };
-                                acceptance_control.acknowledge_tool_result(call_id, persisted);
-                                if !persisted {
+                                if !acceptance_control.begin_tool_acceptance(call_id) {
+                                    acceptance_control.complete_tool_acceptance(call_id, false);
                                     continue;
                                 }
+                            }
+                            let stored = StoredEvent::from(&event);
+                            let persisted = if temporary {
+                                true
+                            } else if journal_failed {
+                                false
+                            } else {
+                                journal.append(ids.output_id, &stored).await.is_ok()
+                            };
+                            if !persisted {
+                                journal_failed = true;
+                                if is_marker {
+                                    let call_id = match &event.event {
+                                        NativeEvent::ToolResultAccepted { call_id, .. } => *call_id,
+                                        _ => unreachable!(),
+                                    };
+                                    acceptance_control.complete_tool_acceptance(call_id, false);
+                                }
+                                acceptance_control.request_cancel_with_reason(Some(
+                                    process_numbers::EVENT_JOURNAL_UNAVAILABLE,
+                                ));
+                                continue;
+                            }
+                            if is_marker {
+                                let call_id = match &event.event {
+                                    NativeEvent::ToolResultAccepted { call_id, .. } => *call_id,
+                                    _ => unreachable!(),
+                                };
+                                acceptance_control.complete_tool_acceptance(call_id, true);
                             }
                             if let Some(stream) = &stream {
                                 let _ = stream.send(event.clone());
