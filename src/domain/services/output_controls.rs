@@ -766,6 +766,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_context_receipt_journal_keeps_inherited_workspace_snapshot() {
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(8);
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let prior = crate::domain::models::context::WorkspaceContextSnapshot {
+            sources: vec![],
+            context: crate::domain::models::context::ContextText {
+                label: "inherited instructions".into(),
+                source: Some("workspace-context:prior".into()),
+                text: "Parent rules".into(),
+            },
+            digest: "1".repeat(64),
+        };
+        control.set_workspace_context(Some(prior.clone()));
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        let call_id = Uuid::now_v7();
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    arguments: serde_json::json!({"path":"src/lib.rs"}),
+                })
+        );
+        let waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult::context_required(
+                    call_id,
+                    ToolName::ViewFile,
+                    crate::domain::models::context::WorkspaceContextSnapshot {
+                        sources: vec![],
+                        context: crate::domain::models::context::ContextText {
+                            label: "new instructions".into(),
+                            source: Some("workspace-context:new".into()),
+                            text: "Nested rules".into(),
+                        },
+                        digest: "2".repeat(64),
+                    },
+                    "a".repeat(64),
+                    "b".repeat(64),
+                ),
+            )
+            .unwrap();
+        events.recv().await.unwrap();
+        control.complete_tool_acceptance(call_id, false);
+        assert!(!waiter.await.unwrap());
+        assert!(results.try_recv().is_err());
+        assert_eq!(control.workspace_context(), Some(prior));
+    }
+
+    #[tokio::test]
     async fn progress_is_fenced_after_result_acceptance_and_output_cancellation() {
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);

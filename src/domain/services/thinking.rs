@@ -808,6 +808,11 @@ impl Thinking {
             tokio::pin!(provider_call);
             let outcome = tokio::select! {
                 biased;
+                _ = cancelled(cancel.clone()) => {
+                    let _ = provider_cancel.send(true);
+                    let _ = provider_call.await;
+                    return Err(DriverError::Cancelled);
+                }
                 _ = tokio::time::sleep_until(turn_deadline) => {
                     let _ = provider_cancel.send(true);
                     let _ = provider_call.await;
@@ -2391,6 +2396,102 @@ mod child_budget_tests {
         assert!(excerpt.contains("line breaks"));
         assert!(excerpt.contains('α'));
         assert!(excerpt.contains('ζ'));
+    }
+
+    #[tokio::test]
+    async fn answer_with_tools_forwards_outer_cancel_to_active_provider() {
+        struct StartedPausedDriver {
+            started: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl ModelDriver for StartedPausedDriver {
+            fn call<'a>(
+                &'a self,
+                _output: &'a OutputModel,
+                _input: CallInput,
+                _events: mpsc::UnboundedSender<DriverEvent>,
+                mut cancel: watch::Receiver<bool>,
+            ) -> crate::domain::models::usage::Pending<'a, Result<CallOutcome, DriverError>>
+            {
+                Box::pin(async move {
+                    self.started.store(true, Ordering::Release);
+                    if !*cancel.borrow() {
+                        let _ = cancel.changed().await;
+                    }
+                    self.stopped.store(true, Ordering::Release);
+                    Err(DriverError::Cancelled)
+                })
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (events, _receiver, forwarder) =
+            crate::domain::services::events::channel(&Config::default(), None);
+        let call_events = events.clone();
+        let (cancel_tx, cancel) = watch::channel(false);
+        let call_started = started.clone();
+        let call_stopped = stopped.clone();
+        let task = tokio::spawn(async move {
+            let config = Config::default();
+            let caller = Caller {
+                app_id: "cortex".into(),
+                user_id: Some("owner".into()),
+                is_admin: false,
+            };
+            let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+            let context = AssembledContext {
+                question: "wait".into(),
+                system: String::new(),
+                prompt: "Question: wait".into(),
+                system_personas: vec![],
+                texts: vec![],
+                workspace_context: None,
+                history: vec![],
+                estimated_input_tokens: 0,
+                reserved_output_tokens: 0,
+                reserved_notes_tokens: 0,
+            };
+            let input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(256)));
+            let thinking = Thinking::new(
+                &config,
+                Arc::new(StartedPausedDriver {
+                    started: call_started,
+                    stopped: call_stopped,
+                }),
+            );
+            let (result_tx, mut results) = mpsc::unbounded_channel();
+            let control = ToolControl::new(result_tx);
+            thinking
+                .answer_with_tools(
+                    &input,
+                    &ThinkingResult::default(),
+                    &call_events,
+                    cancel,
+                    &control,
+                    &mut results,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !started.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel_tx.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .err(),
+            Some(DriverError::Cancelled)
+        );
+        assert!(stopped.load(Ordering::Acquire));
+        drop(events);
+        forwarder.await.unwrap();
     }
 
     #[tokio::test]
