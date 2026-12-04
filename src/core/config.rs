@@ -148,6 +148,7 @@ pub struct Config {
     pub database_connections: u32,
     pub cache_operation_timeout: std::time::Duration,
     pub listen: SocketAddr,
+    pub android_apk: crate::dal::remote::fsm::AndroidReleaseState,
 }
 
 impl Config {
@@ -189,6 +190,7 @@ impl Config {
         if let Ok(candidate) = std::env::var("CORTEX_PRISM_PROFILE_PATH") {
             config.prism_profile_path = std::path::PathBuf::from(candidate);
         }
+        config.android_apk = crate::dal::remote::fsm::AndroidApkReleaseConfig::state_from_env();
         config
     }
 }
@@ -341,6 +343,7 @@ impl Default for Config {
             database_connections: 5,
             cache_operation_timeout: std::time::Duration::from_millis(250),
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18003),
+            android_apk: crate::dal::remote::fsm::AndroidReleaseState::Unconfigured,
         }
     }
 }

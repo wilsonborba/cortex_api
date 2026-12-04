@@ -416,6 +416,8 @@ fn paging_filters_and_groups() {
         "first_at":now() - Duration::minutes(12),"last_at":now()})
     );
     assert_eq!(groups["groups"].as_array().unwrap().len(), 3);
+    assert!(groups["next_cursor"].is_null());
+    assert_eq!(groups["total"], 15);
     let chat_a = index
         .items(&query(json!({"source":"chat","group_id":CHAT_A})), now())
         .unwrap();
@@ -439,6 +441,170 @@ fn paging_filters_and_groups() {
     assert!(notes["groups"].as_array().unwrap().is_empty());
     let q: ItemsQuery = query(json!({}));
     assert_eq!((q.source, q.period), (SourceFilter::All, Period::All));
+}
+
+#[test]
+fn grouped_pages_are_opt_in_stable_and_filter_bound() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let mut data = graph("alice");
+    data["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"tag:t5","node_type":"tag","label":"tie topic","metadata":{}}));
+    data["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source_id":"m-ola-00","target_id":"tag:t5","edge_type":"tagged_with"}));
+    let index = Index::build(&data, &records());
+
+    // The old query omits group_page, so it still receives every group and
+    // keeps total as the number of filtered memories.
+    let legacy = index
+        .items(&query(json!({"source":"topic"})), now())
+        .unwrap();
+    assert_eq!(legacy["groups"].as_array().unwrap().len(), 5);
+    assert!(legacy["next_cursor"].is_null());
+    assert_eq!(legacy["total"], 17);
+    assert!(legacy.get("total_groups").is_none());
+
+    let first = index
+        .items(
+            &query(json!({"source":"topic","group_page":true,"limit":2})),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(first["total"], legacy["total"]);
+    assert_eq!(first["groups"].as_array().unwrap().len(), 2);
+    // t4 and t5 share the same newest timestamp; the id tie break is ASC.
+    assert_eq!(first["groups"][0]["id"], "tag:t4");
+    assert_eq!(first["groups"][1]["id"], "tag:t5");
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    assert!(!cursor.contains("tag:t5"));
+    let max_limit_page = index
+        .items(
+            &query(json!({"source":"topic","group_page":true,"limit":100})),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(max_limit_page["groups"].as_array().unwrap().len(), 5);
+    assert!(max_limit_page["next_cursor"].is_null());
+    assert!(
+        index
+            .items(
+                &query(json!({"source":"topic","group_page":true,"limit":101})),
+                now(),
+            )
+            .is_err()
+    );
+
+    let mut all_ids = first["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let second = index
+        .items(
+            &query(json!({"source":"topic","group_page":true,"limit":2,"cursor":cursor})),
+            now(),
+        )
+        .unwrap();
+    all_ids.extend(
+        second["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["id"].as_str().unwrap().to_owned()),
+    );
+    let second_cursor = second["next_cursor"].as_str().unwrap().to_owned();
+    let third = index
+        .items(
+            &query(json!({"source":"topic","group_page":true,"limit":2,"cursor":second_cursor})),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(third["groups"].as_array().unwrap().len(), 1);
+    assert!(third["next_cursor"].is_null());
+    all_ids.push(third["groups"][0]["id"].as_str().unwrap().to_owned());
+    assert_eq!(all_ids.len(), 5);
+    assert_eq!(
+        all_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        5
+    );
+
+    for changed_filter in [
+        json!({"source":"chat","group_page":true,"limit":2,"cursor":first["next_cursor"]}),
+        json!({"source":"topic","group_page":true,"limit":2,"cursor":first["next_cursor"],"period":"7d"}),
+        json!({"source":"topic","group_page":true,"limit":2,"cursor":first["next_cursor"],"q":"different"}),
+    ] {
+        assert!(index.items(&query(changed_filter), now()).is_err());
+    }
+    for bad_cursor in ["bad", ""] {
+        assert!(
+            index
+                .items(
+                    &query(json!({"source":"topic","group_page":true,"cursor":bad_cursor})),
+                    now(),
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        index
+            .items(&query(json!({"source":"all","group_page":true})), now())
+            .is_err()
+    );
+    assert!(
+        index
+            .items(
+                &query(json!({"source":"topic","group_id":"tag:t4","group_page":true})),
+                now(),
+            )
+            .is_err()
+    );
+    // The existing selected-group item cursor contract remains active without
+    // the new opt-in flag.
+    let selected = index
+        .items(
+            &query(json!({"source":"chat","group_id":CHAT_A,"limit":2})),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+    let decoded: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(first["next_cursor"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded["kind"], "memory_group");
+    assert_eq!(decoded["version"], 1);
+    let mut wrong_version = decoded.clone();
+    wrong_version["version"] = json!("1");
+    let wrong_version = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&wrong_version).unwrap());
+    assert!(
+        index
+            .items(
+                &query(json!({"source":"topic","group_page":true,"cursor":wrong_version})),
+                now(),
+            )
+            .is_err()
+    );
+    let mut unknown_field = decoded;
+    unknown_field["unexpected"] = json!(true);
+    let unknown_field = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&unknown_field).unwrap());
+    assert!(
+        index
+            .items(
+                &query(json!({"source":"topic","group_page":true,"cursor":unknown_field})),
+                now(),
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -572,6 +738,14 @@ async fn routes_scope_and_errors_without_chat_rows() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["data"]["error_number"], 1039);
     let (status, body) = call(&state, "/memory-graph/items?app_id=cortex&limit=0", "alice").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["data"]["error_number"], 1003);
+    let (status, body) = call(
+        &state,
+        "/memory-graph/items?app_id=cortex&source=chat&group_page=true&cursor=invalid",
+        "alice",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["data"]["error_number"], 1003);
     let (status, _) = call(

@@ -60,6 +60,7 @@ pub mod telemetry;
 pub mod events;
 
 pub mod agent_runs;
+pub mod android_downloads;
 pub mod chat_delete;
 pub mod chat_inputs;
 pub mod chats;
@@ -93,6 +94,7 @@ pub fn app_router(services: AppServices) -> Router {
     let output_action_remote_cli = services.remote_cli.clone();
     let runs = services.runtime.runs.clone();
     let routes = models::router(services.config.clone())
+        .merge(android_downloads::router(services.config.clone()))
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
         .merge(chat_delete::router(services.chat_delete))
