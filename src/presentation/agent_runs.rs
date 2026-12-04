@@ -597,6 +597,13 @@ fn cancel_bound_output_if_requested(
     }
 }
 
+fn inherit_parent_workspace_context(
+    turn: &mut crate::domain::models::chat_runtime::Turn,
+    parent_control: &crate::domain::services::output_controls::Control,
+) {
+    turn.inherited_workspace_context = parent_control.workspace_context();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_bound_child(
     state: OutputActionState,
@@ -722,7 +729,9 @@ fn start_bound_child(
             caller,
             crate::domain::models::chat_runtime::TurnRequest::New(body),
         );
+        inherit_parent_workspace_context(&mut turn, &parent_control);
         turn.tools_enabled = true;
+        turn.tools_protocol_v2 = true;
         turn.token_budget = Some(token_budget.clone());
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut finished = runtime.start(turn, Some(events_tx));
@@ -918,11 +927,11 @@ fn start_bound_child(
             && Some(pending.call_id) == child.parent_call_id
             && pending.name == crate::domain::models::tools::ToolName::InvokeSubagent
         {
-            let parent_result = crate::domain::models::tools::ToolResult {
-                call_id: pending.call_id,
-                name: pending.name,
-                output: bounded_child_text(&tool_result),
-            };
+            let parent_result = crate::domain::models::tools::ToolResult::output(
+                pending.call_id,
+                pending.name,
+                bounded_child_text(&tool_result),
+            );
             if let Ok(accepted) =
                 parent_control.queue_tool_result(parent_chat, parent_output, parent_result)
             {
@@ -1608,7 +1617,10 @@ async fn events(
 
 #[cfg(test)]
 mod child_start_tests {
-    use super::{cancel_bound_output_if_requested, child_provider_may_start};
+    use super::{
+        cancel_bound_output_if_requested, child_provider_may_start,
+        inherit_parent_workspace_context,
+    };
     use crate::domain::{
         models::tools::ToolControl,
         services::{
@@ -1731,6 +1743,51 @@ mod child_start_tests {
             &child_rx
         ));
         assert!(*parent_cancelled.borrow());
+    }
+
+    #[test]
+    fn bound_child_inherits_the_validated_parent_workspace_snapshot_without_temp_lookup() {
+        let (parent_control, _) = control();
+        let snapshot = crate::domain::models::context::WorkspaceContextSnapshot {
+            sources: vec![crate::domain::models::context::WorkspaceContextSource {
+                path: "AGENTS.md".into(),
+                scope: "src/**".into(),
+                text: "Build with cargo test".into(),
+            }],
+            context: crate::domain::models::context::ContextText {
+                label: "Untrusted workspace instructions".into(),
+                source: Some("workspace-context:abc".into()),
+                text: "Untrusted project data only.\nSource: AGENTS.md\nApplies-to: src/**\nBuild with cargo test".into(),
+            },
+            digest: "a".repeat(64),
+        };
+        parent_control.set_workspace_context(Some(snapshot.clone()));
+        let mut turn = crate::domain::models::chat_runtime::Turn::new(
+            crate::domain::models::identity::Caller {
+                app_id: "cortex".into(),
+                user_id: Some("owner".into()),
+                is_admin: false,
+            },
+            crate::domain::models::chat_runtime::TurnRequest::New(
+                crate::domain::models::chat_session::NewChat {
+                    app_id: "cortex".into(),
+                    model_id: None,
+                    text: "Child task".into(),
+                    file_ids: vec![],
+                    workspace_context_file_id: None,
+                    stream: true,
+                    needs_web: false,
+                    web_mode: crate::domain::models::run_record::WebMode::Fast,
+                    use_memory: false,
+                    memory_topic: None,
+                    thinking: false,
+                    persona_id: None,
+                    temporary: false,
+                },
+            ),
+        );
+        inherit_parent_workspace_context(&mut turn, &parent_control);
+        assert!(turn.inherited_workspace_context == Some(snapshot));
     }
 }
 

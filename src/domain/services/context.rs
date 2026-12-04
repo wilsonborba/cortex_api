@@ -101,6 +101,7 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
     input_guard::check(config, &input.question)?;
     let workspace_context = input.workspace_context;
     let has_workspace_context = workspace_context.is_some();
+    let retained_workspace_context = workspace_context.clone();
     let notes = if input.thinking {
         config.thinking_notes_token_reserve
     } else {
@@ -251,11 +252,57 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         prompt,
         system_personas,
         texts,
+        workspace_context: retained_workspace_context,
         history,
         estimated_input_tokens,
         reserved_output_tokens: output_reserve,
         reserved_notes_tokens: notes,
     })
+}
+
+/// Rebuild a tool continuation with only the current question and required
+/// workspace instructions. This path is used only when the exact pending tool
+/// request cannot fit beside the already assembled optional context.
+pub fn required_workspace_only(
+    config: &Config,
+    context: &AssembledContext,
+    context_tokens: u64,
+    output_tokens: u64,
+    thinking: bool,
+) -> Result<AssembledContext, InputTooLarge> {
+    assemble(
+        config,
+        ContextInput {
+            context_tokens: Some(context_tokens),
+            output_tokens: Some(output_tokens),
+            question: context.question.clone(),
+            thinking,
+            workspace_context: context.workspace_context.clone(),
+            ..ContextInput::default()
+        },
+    )
+}
+
+/// Reassemble after a validated mid-turn workspace-context deferral. Optional
+/// retrieved sources and history are intentionally omitted so required
+/// instructions and the current question get the protected context slot.
+pub fn with_required_workspace(
+    config: &Config,
+    context: &AssembledContext,
+    workspace_context: ContextText,
+    context_tokens: u64,
+    output_tokens: u64,
+) -> Result<AssembledContext, InputTooLarge> {
+    assemble(
+        config,
+        ContextInput {
+            context_tokens: Some(context_tokens),
+            output_tokens: Some(output_tokens),
+            question: context.question.clone(),
+            workspace_context: Some(workspace_context),
+            ..ContextInput::default()
+        },
+    )
 }
 
 #[cfg(test)]

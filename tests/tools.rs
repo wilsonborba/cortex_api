@@ -1,5 +1,5 @@
 use cortex_api::domain::models::tools::{
-    PendingTool, ToolControl, ToolName, ToolRequest, ToolResult,
+    PendingTool, ToolControl, ToolName, ToolRequest, ToolResult, ToolResultPayload,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -109,29 +109,29 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
     }));
     assert!(
         control
-            .submit(ToolResult {
+            .submit(ToolResult::output(
                 call_id,
-                name: ToolName::ViewFile,
-                output: "wrong tool".into(),
-            })
+                ToolName::ViewFile,
+                "wrong tool".into()
+            ))
             .is_err()
     );
     control
-        .submit(ToolResult {
+        .submit(ToolResult::output(
             call_id,
-            name: ToolName::RunCommand,
-            output: "finished".into(),
-        })
+            ToolName::RunCommand,
+            "finished".into(),
+        ))
         .unwrap();
     assert!(
         control
-            .submit(ToolResult {
+            .submit(ToolResult::output(
                 call_id,
-                name: ToolName::RunCommand,
-                output: "replay".into(),
-            })
+                ToolName::RunCommand,
+                "replay".into()
+            ))
             .is_err()
     );
     let received = rx.recv().await.unwrap();
-    assert_eq!(received.output, "finished");
+    assert!(matches!(received.payload, ToolResultPayload::Output(output) if output == "finished"));
 }

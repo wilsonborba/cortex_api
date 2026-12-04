@@ -30,6 +30,7 @@ impl StoredEvent {
                     | "thinking"
                     | "tool_call"
                     | "tool_result_accepted"
+                    | "tool_context_accepted"
                     | "token"
                     | "notice"
                     | "error"
@@ -39,11 +40,18 @@ impl StoredEvent {
                 body.len() == 2
                     && body.get("message").is_some_and(|v| v.is_string())
                     && body.get("data").is_some_and(|v| {
-                        if self.name != "tool_result_accepted" {
+                        if self.name != "tool_result_accepted"
+                            && self.name != "tool_context_accepted"
+                        {
                             return v.is_object();
                         }
                         v.as_object().is_some_and(|data| {
-                            data.len() == 5
+                            data.len()
+                                == if self.name == "tool_result_accepted" {
+                                    5
+                                } else {
+                                    7
+                                }
                                 && data.get("protocol_version").and_then(|v| v.as_u64()) == Some(1)
                                 && data
                                     .get("session_id")
@@ -67,6 +75,18 @@ impl StoredEvent {
                                             | "invoke_subagent"
                                     )
                                 })
+                                && (self.name == "tool_result_accepted"
+                                    || ["action_digest", "context_digest"].iter().all(|field| {
+                                        data.get(*field).and_then(|v| v.as_str()).is_some_and(
+                                            |digest| {
+                                                digest.len() == 64
+                                                    && digest.bytes().all(|b| {
+                                                        b.is_ascii_hexdigit()
+                                                            && !b.is_ascii_uppercase()
+                                                    })
+                                            },
+                                        )
+                                    }))
                         })
                     })
             })
@@ -93,6 +113,26 @@ mod tests {
         assert!(!malformed.valid());
         let mut extra = event;
         extra.body["data"]["ignored"] = serde_json::json!(true);
+        assert!(!extra.valid());
+    }
+
+    #[test]
+    fn context_acceptance_marker_requires_exact_versioned_digests() {
+        let event = StoredEvent {
+            id: 5,
+            name: "tool_context_accepted".into(),
+            body: serde_json::json!({"message":"Workspace context accepted; tool deferred","data":{
+                "protocol_version":1,"session_id":Uuid::now_v7(),"output_id":Uuid::now_v7(),
+                "call_id":Uuid::now_v7(),"name":"run_command","action_digest":"a".repeat(64),
+                "context_digest":"b".repeat(64)
+            }}),
+        };
+        assert!(event.valid());
+        let mut malformed = event.clone();
+        malformed.body["data"]["context_digest"] = serde_json::json!("ABC");
+        assert!(!malformed.valid());
+        let mut extra = event;
+        extra.body["data"]["unexpected"] = serde_json::json!(false);
         assert!(!extra.valid());
     }
 }

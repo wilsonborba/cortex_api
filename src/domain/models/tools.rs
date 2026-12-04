@@ -210,10 +210,50 @@ impl ToolRequest {
 }
 
 #[derive(Debug, Clone)]
+pub enum ToolResultPayload {
+    Output(String),
+    /// A typed request to add caller-owned workspace instructions and defer the
+    /// pending action. This carries no file/command result text.
+    ContextRequired {
+        context: crate::domain::models::context::WorkspaceContextSnapshot,
+        action_digest: String,
+        context_digest: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolResult {
     pub call_id: Uuid,
     pub name: ToolName,
-    pub output: String,
+    pub payload: ToolResultPayload,
+}
+
+impl ToolResult {
+    pub fn output(call_id: Uuid, name: ToolName, output: String) -> Self {
+        Self {
+            call_id,
+            name,
+            payload: ToolResultPayload::Output(output),
+        }
+    }
+
+    pub fn context_required(
+        call_id: Uuid,
+        name: ToolName,
+        context: crate::domain::models::context::WorkspaceContextSnapshot,
+        action_digest: String,
+        context_digest: String,
+    ) -> Self {
+        Self {
+            call_id,
+            name,
+            payload: ToolResultPayload::ContextRequired {
+                context,
+                action_digest,
+                context_digest,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -270,7 +310,8 @@ impl ToolControl {
     }
 
     pub fn submit(&self, result: ToolResult) -> Result<(), ToolError> {
-        if result.output.len() > MAX_RESULT_BYTES {
+        if matches!(&result.payload, ToolResultPayload::Output(output) if output.len() > MAX_RESULT_BYTES)
+        {
             return Err(ToolError::InvalidResult);
         }
         let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());

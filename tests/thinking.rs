@@ -388,7 +388,7 @@ async fn answer_emits_a_typed_call_waits_for_one_result_and_resumes_the_same_out
                     if let NativeEvent::ToolCall(request) = event.event {
                         tool_events += 1;
                         assert_eq!(request.name, ToolName::ViewFile);
-                        control.submit(ToolResult { call_id: request.call_id, name: request.name, output: "file contents".into() }).unwrap();
+                        control.submit(ToolResult::output(request.call_id, request.name, "file contents".into())).unwrap();
                     }
                 }
                 result = &mut answer => break result.unwrap(),
@@ -452,11 +452,11 @@ async fn pending_tool_expires_and_rejects_a_late_result() {
     assert!(matches!(outcome.1, Err(DriverError::InvalidInput)));
     assert!(
         control
-            .submit(ToolResult {
-                call_id: outcome.0.call_id,
-                name: outcome.0.name,
-                output: "late".into(),
-            })
+            .submit(ToolResult::output(
+                outcome.0.call_id,
+                outcome.0.name,
+                "late".into(),
+            ))
             .is_err()
     );
     drop(sink);
@@ -507,11 +507,11 @@ async fn cancelling_a_pending_tool_rejects_its_result() {
     assert!(matches!(outcome.1, Err(DriverError::Cancelled)));
     assert!(
         control
-            .submit(ToolResult {
-                call_id: outcome.0.call_id,
-                name: outcome.0.name,
-                output: "cancelled".into(),
-            })
+            .submit(ToolResult::output(
+                outcome.0.call_id,
+                outcome.0.name,
+                "cancelled".into(),
+            ))
             .is_err()
     );
     drop(sink);

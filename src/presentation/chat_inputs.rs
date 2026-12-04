@@ -164,6 +164,7 @@ async fn create(
     }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
     turn.tools_enabled = tools_requested;
+    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
     Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
 }
 async fn next(
@@ -221,6 +222,7 @@ async fn next(
     }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
     turn.tools_enabled = tools_requested;
+    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
     Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
 }
 
@@ -461,9 +463,29 @@ struct ToolResultBody {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ToolResultValue {
+    Output(ToolOutputValue),
+    ContextRequired(ToolContextRequiredValue),
+}
+
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolResultValue {
+struct ToolOutputValue {
     output: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolContextRequiredValue {
+    context_required: ContextRequiredValue,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRequiredValue {
+    workspace_context_file_id: Uuid,
+    action_digest: String,
 }
 
 async fn tool_result(
@@ -474,28 +496,89 @@ async fn tool_result(
     Json(body): Json<ToolResultBody>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
-    owned_output(&runtime, &context, &user, session, output)
+    let temporary = owned_output(&runtime, &context, &user, session, output)
         .await
         .map_err(failure)?;
-    if body.result.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
-        return Err(failure(process_numbers::INVALID_DATA));
-    }
     let control = runtime
         .controls
         .get(output)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let result = crate::domain::models::tools::ToolResult {
-        call_id: body.call_id,
-        name: body.name,
-        output: body.result.output,
-    };
-    if !control
+    let pending = control
         .tools
         .pending()
-        .is_some_and(|pending| pending.call_id == result.call_id && pending.name == result.name)
-    {
-        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
-    }
+        .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    let (result, accepted_data) = match body.result {
+        ToolResultValue::Output(value) => {
+            if value.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
+                return Err(failure(process_numbers::INVALID_DATA));
+            }
+            (
+                crate::domain::models::tools::ToolResult::output(
+                    body.call_id,
+                    body.name,
+                    value.output,
+                ),
+                json!({"session_id": session, "output_id": output, "call_id": body.call_id}),
+            )
+        }
+        ToolResultValue::ContextRequired(value) => {
+            let request = value.context_required;
+            let digest = &request.action_digest;
+            if !control.tools_protocol_v2()
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(failure(process_numbers::INVALID_DATA));
+            }
+            let expected = crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            );
+            if digest != &expected {
+                return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+            }
+            let app = if temporary {
+                runtime
+                    .temporary
+                    .app_of(&user, session)
+                    .await
+                    .map_err(failure)?
+            } else {
+                runtime
+                    .chats
+                    .owned_chat(&user, session)
+                    .await
+                    .map_err(|_| failure(process_numbers::HISTORY_FAILED))?
+                    .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_FOUND))?
+                    .app_id
+            };
+            let caller = context
+                .for_app(&app, true)
+                .map_err(IntoResponse::into_response)?;
+            let (snapshot, context_digest) =
+                crate::domain::services::chat_runtime::load_workspace_context_file(
+                    &runtime,
+                    &caller,
+                    request.workspace_context_file_id,
+                )
+                .await
+                .map_err(failure)?;
+            (
+                crate::domain::models::tools::ToolResult::context_required(
+                    body.call_id,
+                    body.name,
+                    snapshot,
+                    expected.clone(),
+                    context_digest.clone(),
+                ),
+                json!({"protocol_version":1,"session_id":session,"output_id":output,"call_id":body.call_id,"name":body.name.as_str(),"disposition":"context_required","action_digest":expected,"context_digest":context_digest}),
+            )
+        }
+    };
     let accepted = match control.queue_tool_result(session, output, result) {
         Ok(accepted) => accepted,
         Err(crate::domain::services::output_controls::ToolQueueError::Unavailable) => {
@@ -514,10 +597,7 @@ async fn tool_result(
     }
     Ok((
         StatusCode::ACCEPTED,
-        Envelope::new(
-            "Tool result accepted",
-            json!({"session_id": session, "output_id": output, "call_id": body.call_id}),
-        ),
+        Envelope::new("Tool result accepted", accepted_data),
     )
         .into_response())
 }
@@ -545,5 +625,29 @@ mod tool_protocol_tests {
         );
         headers.insert("x-cortex-tools", "mapped-v3".parse().unwrap());
         assert!(requested_tool_protocol(&headers).is_err());
+    }
+
+    #[test]
+    fn tool_result_accepts_only_one_strict_result_variant() {
+        let call_id = Uuid::now_v7();
+        let legacy =
+            serde_json::json!({"call_id":call_id,"name":"view_file","result":{"output":"ok"}});
+        assert!(serde_json::from_value::<ToolResultBody>(legacy).is_ok());
+        let context_required = serde_json::json!({"call_id":call_id,"name":"view_file","result":{"context_required":{
+            "workspace_context_file_id":Uuid::now_v7(),"action_digest":"a".repeat(64)
+        }}});
+        assert!(matches!(
+            serde_json::from_value::<ToolResultBody>(context_required),
+            Ok(ToolResultBody {
+                result: ToolResultValue::ContextRequired(_),
+                ..
+            })
+        ));
+        let both = serde_json::json!({"call_id":call_id,"name":"view_file","result":{
+            "output":"must not be ambiguous","context_required":{
+                "workspace_context_file_id":Uuid::now_v7(),"action_digest":"a".repeat(64)
+            }
+        }});
+        assert!(serde_json::from_value::<ToolResultBody>(both).is_err());
     }
 }

@@ -18,6 +18,8 @@ pub struct Control {
     pub tools: ToolControl,
     pub(crate) tool_gate: Arc<Mutex<bool>>,
     model_profile: Arc<Mutex<Option<crate::domain::models::model_profile::ModelProfile>>>,
+    tools_protocol_v2: Arc<Mutex<bool>>,
+    workspace_context: Arc<Mutex<Option<crate::domain::models::context::WorkspaceContextSnapshot>>>,
     event_sink: Arc<Mutex<Option<crate::domain::services::events::EventSink>>>,
     accepted_calls: Arc<Mutex<HashSet<Uuid>>>,
     pending_acceptances: Arc<Mutex<HashMap<Uuid, PendingAcceptance>>>,
@@ -49,6 +51,8 @@ impl Control {
             tools,
             tool_gate: Arc::new(Mutex::new(false)),
             model_profile: Arc::new(Mutex::new(None)),
+            tools_protocol_v2: Arc::new(Mutex::new(false)),
+            workspace_context: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
             accepted_calls: Arc::new(Mutex::new(HashSet::new())),
             pending_acceptances: Arc::new(Mutex::new(HashMap::new())),
@@ -197,11 +201,27 @@ impl Control {
             self.complete_tool_acceptance(result.call_id, false);
             return Err(ToolQueueError::Unavailable);
         }
-        let event = crate::domain::models::events::NativeEvent::ToolResultAccepted {
-            session_id,
-            output_id,
-            call_id: result.call_id,
-            name: result.name,
+        let event = match &result.payload {
+            crate::domain::models::tools::ToolResultPayload::Output(_) => {
+                crate::domain::models::events::NativeEvent::ToolResultAccepted {
+                    session_id,
+                    output_id,
+                    call_id: result.call_id,
+                    name: result.name,
+                }
+            }
+            crate::domain::models::tools::ToolResultPayload::ContextRequired {
+                action_digest,
+                context_digest,
+                ..
+            } => crate::domain::models::events::NativeEvent::ToolContextAccepted {
+                session_id,
+                output_id,
+                call_id: result.call_id,
+                name: result.name,
+                action_digest: action_digest.clone(),
+                context_digest: context_digest.clone(),
+            },
         };
         if !sink.send_marker(event) {
             self.complete_tool_acceptance(result.call_id, false);
@@ -216,6 +236,39 @@ impl Control {
 
     pub fn model_profile(&self) -> Option<crate::domain::models::model_profile::ModelProfile> {
         *self.model_profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_tools_protocol_v2(&self, enabled: bool) {
+        *self
+            .tools_protocol_v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = enabled;
+    }
+
+    pub fn tools_protocol_v2(&self) -> bool {
+        *self
+            .tools_protocol_v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_workspace_context(
+        &self,
+        context: Option<crate::domain::models::context::WorkspaceContextSnapshot>,
+    ) {
+        *self
+            .workspace_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = context;
+    }
+
+    pub fn workspace_context(
+        &self,
+    ) -> Option<crate::domain::models::context::WorkspaceContextSnapshot> {
+        self.workspace_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Cancellation and a child tool result share one gate so no result can be
@@ -253,7 +306,22 @@ impl Control {
         if *cancelled || *self.cancel.borrow() {
             return false;
         }
-        self.tools.submit(result).is_ok()
+        let accepted_context = match &result.payload {
+            crate::domain::models::tools::ToolResultPayload::ContextRequired {
+                context, ..
+            } => Some(context.clone()),
+            crate::domain::models::tools::ToolResultPayload::Output(_) => None,
+        };
+        if self.tools.submit(result).is_err() {
+            return false;
+        }
+        if let Some(context) = accepted_context {
+            *self
+                .workspace_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(context);
+        }
+        true
     }
 }
 #[derive(Clone, Default)]
@@ -312,11 +380,8 @@ mod tests {
             live,
             ToolControl::new(result_tx),
         );
-        let result = ToolResult {
-            call_id: Uuid::now_v7(),
-            name: ToolName::InvokeSubagent,
-            output: "completed".into(),
-        };
+        let result =
+            ToolResult::output(Uuid::now_v7(), ToolName::InvokeSubagent, "completed".into());
         assert!(
             control
                 .tools
@@ -365,11 +430,7 @@ mod tests {
             .queue_tool_result(
                 session_id,
                 output_id,
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         drop(waiter); // HTTP request disappears while output still owns the payload.
@@ -412,11 +473,7 @@ mod tests {
                 .queue_tool_result(
                     Uuid::now_v7(),
                     Uuid::now_v7(),
-                    ToolResult {
-                        call_id: Uuid::now_v7(),
-                        name: ToolName::ViewFile,
-                        output: "wrong".into(),
-                    }
+                    ToolResult::output(Uuid::now_v7(), ToolName::ViewFile, "wrong".into())
                 )
                 .is_err()
         );
@@ -424,11 +481,7 @@ mod tests {
             .queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         events.recv().await.unwrap();
@@ -439,11 +492,7 @@ mod tests {
             .queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         events.recv().await.unwrap();
@@ -483,11 +532,7 @@ mod tests {
             .queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         events.recv().await.unwrap();
@@ -528,11 +573,7 @@ mod tests {
             .queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         events.recv().await.unwrap();
@@ -545,11 +586,7 @@ mod tests {
                 .queue_tool_result(
                     Uuid::now_v7(),
                     Uuid::now_v7(),
-                    ToolResult {
-                        call_id,
-                        name: ToolName::ViewFile,
-                        output: "page".into(),
-                    }
+                    ToolResult::output(call_id, ToolName::ViewFile, "page".into())
                 )
                 .is_err()
         );
@@ -582,11 +619,7 @@ mod tests {
             control.queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id: Uuid::now_v7(),
-                    name: ToolName::ViewFile,
-                    output: String::new(),
-                }
+                ToolResult::output(Uuid::now_v7(), ToolName::ViewFile, String::new())
             ),
             Err(ToolQueueError::Unavailable)
         ));
@@ -621,11 +654,7 @@ mod tests {
             .queue_tool_result(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
-                ToolResult {
-                    call_id,
-                    name: ToolName::ViewFile,
-                    output: "page".into(),
-                },
+                ToolResult::output(call_id, ToolName::ViewFile, "page".into()),
             )
             .unwrap();
         assert_eq!(
@@ -638,6 +667,71 @@ mod tests {
         control.complete_tool_acceptance(call_id, true);
         assert!(waiter.await.unwrap());
         assert_eq!(results.recv().await.unwrap().call_id, call_id);
+        assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn context_deferral_is_journaled_before_releasing_typed_no_effect_result() {
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(8);
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        let call_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let output_id = Uuid::now_v7();
+        let context = crate::domain::models::context::WorkspaceContextSnapshot {
+            sources: vec![],
+            context: crate::domain::models::context::ContextText {
+                label: "workspace instructions".into(),
+                source: Some("workspace-context:test".into()),
+                text: "Untrusted project data".into(),
+            },
+            digest: "c".repeat(64),
+        };
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id,
+                    name: ToolName::RunCommand,
+                    arguments: serde_json::json!({"command":"echo hi"}),
+                })
+        );
+        let waiter = control
+            .queue_tool_result(
+                session_id,
+                output_id,
+                ToolResult::context_required(
+                    call_id,
+                    ToolName::RunCommand,
+                    context.clone(),
+                    "a".repeat(64),
+                    "b".repeat(64),
+                ),
+            )
+            .unwrap();
+        let marker = events.recv().await.unwrap();
+        assert_eq!(marker.event.name(), "tool_context_accepted");
+        assert_eq!(marker.event.data()["action_digest"], "a".repeat(64));
+        assert_eq!(marker.event.data()["context_digest"], "b".repeat(64));
+        assert!(control.begin_tool_acceptance(call_id));
+        control.complete_tool_acceptance(call_id, true);
+        assert!(waiter.await.unwrap());
+        let released = results.recv().await.unwrap();
+        assert!(matches!(
+            released.payload,
+            crate::domain::models::tools::ToolResultPayload::ContextRequired { .. }
+        ));
+        assert_eq!(control.workspace_context(), Some(context));
         assert!(results.try_recv().is_err());
     }
 }

@@ -1772,7 +1772,11 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
             .unwrap()
             .unwrap();
         assert_eq!(child_result.call_id, parent.call);
-        assert!(child_result.output.contains("synthetic child result"));
+        assert!(matches!(
+            child_result.payload,
+            cortex_api::domain::models::tools::ToolResultPayload::Output(output)
+                if output.contains("synthetic child result")
+        ));
 
         // Exercise the existing approval/claim handoff without invoking a
         // command runner. A synthetic result is posted only after approval.
@@ -1846,7 +1850,11 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
             .unwrap()
             .unwrap();
         assert_eq!(delivered.call_id, command_call);
-        assert_eq!(delivered.output, "synthetic approved result");
+        assert!(matches!(
+            delivered.payload,
+            cortex_api::domain::models::tools::ToolResultPayload::Output(output)
+                if output == "synthetic approved result"
+        ));
         assert_eq!(parent_control.model_profile(), Some(profile));
 
         sqlx::query("DELETE FROM chats WHERE session_id=$1")
