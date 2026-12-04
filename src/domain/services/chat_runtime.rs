@@ -1149,6 +1149,7 @@ impl ChatRuntime {
             if let Some((ids, ..)) = &accepted {
                 runtime.controls.close(ids.output_id);
             }
+            run.control.close_event_delivery();
             drop(run);
             drop(reporter);
             let _ = forward.await;

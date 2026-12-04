@@ -62,6 +62,16 @@ impl Control {
         self.event_delivery_open.store(true, Ordering::Release);
     }
 
+    /// Break the output-owned sender cycle after the pipeline has emitted its
+    /// terminal event, so the delivery task can observe channel closure.
+    pub fn close_event_delivery(&self) {
+        self.fail_pending_tool_acceptances();
+        self.event_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
     /// Called by the output-owned event-delivery task after the durable
     /// receipt has been appended. The receipt means accepted by this running
     /// output, not consumed by inference.
@@ -542,5 +552,27 @@ mod tests {
                 .is_err()
         );
         assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_event_delivery_drops_control_owned_sender() {
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(1);
+        let (result_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(Arc::new(cancel), Arc::new(stop_thinking), live, ToolControl::new(result_tx));
+        let (sink, mut events, _task) = crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        control.close_event_delivery();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            control.queue_tool_result(Uuid::now_v7(), Uuid::now_v7(), ToolResult {
+                call_id: Uuid::now_v7(), name: ToolName::ViewFile, output: String::new(),
+            }),
+            Err(ToolQueueError::Unavailable)
+        ));
     }
 }
