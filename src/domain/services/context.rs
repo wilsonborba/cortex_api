@@ -322,8 +322,10 @@ mod workspace_context_tests {
 
     #[test]
     fn required_workspace_context_is_reserved_before_optional_history() {
-        let mut config = Config::default();
-        config.answer_token_reserve = 64;
+        let config = Config {
+            answer_token_reserve: 64,
+            ..Config::default()
+        };
         let question = "Apply the repository instructions.".to_owned();
         let workspace = ContextText {
             label: "instructions".into(),

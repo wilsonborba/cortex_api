@@ -768,9 +768,9 @@ mod local_session_tests {
         assert_eq!(heartbeat.last_seen_ms, 600);
         assert_eq!(heartbeat.expires_at_ms, 1_600);
         assert!(
-            !svc.set_cli_connected(&registered.session_id, "alice", true, 700)
+            svc.set_cli_connected(&registered.session_id, "alice", true, 700)
                 .await
-                .is_ok()
+                .is_err()
         );
     }
 }

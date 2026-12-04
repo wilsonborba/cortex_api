@@ -126,7 +126,12 @@ async fn respond(
     response
 }
 
-fn requested_tool_protocol(headers: &HeaderMap) -> Result<Option<&'static str>, Response> {
+#[derive(Debug, Clone, Copy)]
+struct InvalidToolProtocol;
+
+fn requested_tool_protocol(
+    headers: &HeaderMap,
+) -> Result<Option<&'static str>, InvalidToolProtocol> {
     let Some(value) = headers.get("x-cortex-tools") else {
         return Ok(None);
     };
@@ -134,10 +139,7 @@ fn requested_tool_protocol(headers: &HeaderMap) -> Result<Option<&'static str>, 
         Some("") => Ok(None),
         Some("mapped-v1") => Ok(Some("mapped-v1")),
         Some("mapped-v2") => Ok(Some("mapped-v2")),
-        _ => Err(response::error(
-            StatusCode::BAD_REQUEST,
-            process_numbers::INVALID_DATA,
-        )),
+        _ => Err(InvalidToolProtocol),
     }
 }
 async fn create(
@@ -151,7 +153,8 @@ async fn create(
         .for_app(&body.app_id, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let accepted_tools = requested_tool_protocol(&headers)?;
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
     let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
@@ -207,7 +210,8 @@ async fn next(
         .for_app(&app, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let accepted_tools = requested_tool_protocol(&headers)?;
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
     let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
@@ -281,7 +285,8 @@ async fn events(
     axum::extract::Query(query): axum::extract::Query<EventsQuery>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
-    let accepted_tools = requested_tool_protocol(&headers)?;
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
     // Temporary chats have no reconnect (10.4.8).
     if owned_output(&runtime, &context, &user, session, output)
         .await
@@ -356,7 +361,7 @@ async fn events(
     }
     let ended = saved.iter().any(last);
     let live = if ended { None } else { live };
-    let boundary = Event::default().event("replay_boundary").json_data(&serde_json::json!({
+    let boundary = Event::default().event("replay_boundary").json_data(serde_json::json!({
         "message": "Replay boundary",
         "data": { "protocol_version": 1, "session_id": session, "output_id": output, "replay_through": high_water }
     })).expect("boundary serializes");
@@ -491,11 +496,15 @@ async fn tool_result(
     {
         return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
     }
-    let Ok(accepted) = control.queue_tool_result(session, output, result) else {
-        return Err(response::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            process_numbers::REMOTE_CLI_UNAVAILABLE,
-        ));
+    let accepted = match control.queue_tool_result(session, output, result) {
+        Ok(accepted) => accepted,
+        Err(crate::domain::services::output_controls::ToolQueueError::Unavailable) => {
+            return Err(response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::REMOTE_CLI_UNAVAILABLE,
+            ));
+        }
+        Err(_) => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
     };
     if !accepted.await.unwrap_or(false) {
         return Err(response::error(

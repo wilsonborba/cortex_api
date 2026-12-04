@@ -326,6 +326,9 @@ async fn cli_commands_sse(
     headers: HeaderMap,
 ) -> Response {
     let cursor = parse_cursor(q, &headers);
+    if let Err(error) = svc.require_phone_control(&id, &user).await {
+        return map_err(error);
+    }
     if let Err(e) = svc.set_cli_connected(&id, &user, true, now_ms()).await {
         return map_err(e);
     }
@@ -345,6 +348,9 @@ async fn ctrl_events_sse(
     headers: HeaderMap,
 ) -> Response {
     let cursor = parse_cursor(q, &headers);
+    if let Err(error) = svc.require_phone_control(&id, &user).await {
+        return map_err(error);
+    }
     let pubsub = svc.subscribe_ctrl_pubsub(&id).await;
     let (replay, rx) = match svc.ctrl_events_since(&id, &user, cursor).await {
         Ok(pair) => pair,

@@ -28,6 +28,13 @@ struct PendingAcceptance {
     result: crate::domain::models::tools::ToolResult,
     response: oneshot::Sender<bool>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolQueueError {
+    NotPending,
+    Duplicate,
+    Cancelled,
+    Unavailable,
+}
 impl Control {
     pub fn new(
         cancel: Arc<watch::Sender<bool>>,
@@ -85,8 +92,9 @@ impl Control {
     /// output task writes the receipt. A false result means cancellation won,
     /// so no receipt may enter the journal or live stream.
     pub fn begin_tool_acceptance(&self, call_id: Uuid) -> bool {
-        let _gate = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if *self.cancel.borrow()
+        let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled
+            || *self.cancel.borrow()
             || !self
                 .pending_acceptances
                 .lock()
@@ -127,20 +135,20 @@ impl Control {
         session_id: Uuid,
         output_id: Uuid,
         result: crate::domain::models::tools::ToolResult,
-    ) -> Result<oneshot::Receiver<bool>, ()> {
+    ) -> Result<oneshot::Receiver<bool>, ToolQueueError> {
         if !self.event_delivery_open.load(Ordering::Acquire) {
-            return Err(());
+            return Err(ToolQueueError::Unavailable);
         }
         if !self
             .tools
             .pending()
             .is_some_and(|p| p.call_id == result.call_id && p.name == result.name)
         {
-            return Err(());
+            return Err(ToolQueueError::NotPending);
         }
         let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
         if *cancelled || *self.cancel.borrow() {
-            return Err(());
+            return Err(ToolQueueError::Cancelled);
         }
         if !self
             .accepted_calls
@@ -148,7 +156,7 @@ impl Control {
             .unwrap_or_else(|e| e.into_inner())
             .insert(result.call_id)
         {
-            return Err(());
+            return Err(ToolQueueError::Duplicate);
         }
         let sink = self
             .event_sink
@@ -160,7 +168,7 @@ impl Control {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&result.call_id);
-            return Err(());
+            return Err(ToolQueueError::Unavailable);
         };
         let (tx, rx) = oneshot::channel();
         self.pending_acceptances
@@ -175,7 +183,7 @@ impl Control {
             );
         if !self.event_delivery_open.load(Ordering::Acquire) {
             self.complete_tool_acceptance(result.call_id, false);
-            return Err(());
+            return Err(ToolQueueError::Unavailable);
         }
         let event = crate::domain::models::events::NativeEvent::ToolResultAccepted {
             session_id,
@@ -185,7 +193,7 @@ impl Control {
         };
         if !sink.send_marker(event) {
             self.complete_tool_acceptance(result.call_id, false);
-            return Err(());
+            return Err(ToolQueueError::Unavailable);
         }
         Ok(rx)
     }
