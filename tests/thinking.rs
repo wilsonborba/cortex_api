@@ -449,7 +449,7 @@ async fn pending_tool_expires_and_rejects_a_late_result() {
         let outcome = answer.await;
         (request, outcome)
     };
-    assert!(matches!(outcome.1, Err(DriverError::InvalidInput)));
+    assert!(matches!(outcome.1, Err(DriverError::ToolIdleTimeout)));
     assert!(
         control
             .submit(ToolResult::output(

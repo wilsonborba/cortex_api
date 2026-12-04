@@ -252,6 +252,14 @@ pub const EVENT_JOURNAL_UNAVAILABLE: ProcessNumber = ProcessNumber {
     number: 1060,
     message: "The output event journal is unavailable",
 };
+pub const TOOL_TURN_TIMEOUT: ProcessNumber = ProcessNumber {
+    number: 1061,
+    message: "The tool turn reached its execution deadline",
+};
+pub const TOOL_IDLE_TIMEOUT: ProcessNumber = ProcessNumber {
+    number: 1062,
+    message: "The active tool call stopped reporting progress",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -314,6 +322,8 @@ pub const REGISTRY: &[ProcessNumber] = &[
     AGENT_RUN_CONFLICT,
     MODEL_UNAVAILABLE,
     EVENT_JOURNAL_UNAVAILABLE,
+    TOOL_TURN_TIMEOUT,
+    TOOL_IDLE_TIMEOUT,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {

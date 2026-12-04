@@ -44,6 +44,10 @@ pub fn router(runtime: Arc<ChatRuntime>) -> Router {
             "/chats/{session_id}/outputs/{output_id}/tool-results",
             post(tool_result),
         )
+        .route(
+            "/chats/{session_id}/outputs/{output_id}/tool-progress",
+            post(tool_progress),
+        )
         .with_state(runtime)
 }
 fn status(process: ProcessNumber) -> StatusCode {
@@ -598,6 +602,98 @@ async fn tool_result(
     Ok((
         StatusCode::ACCEPTED,
         Envelope::new("Tool result accepted", accepted_data),
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolProgressBody {
+    call_id: Uuid,
+    name: crate::domain::models::tools::ToolName,
+}
+
+async fn tool_progress(
+    State(runtime): State<Arc<ChatRuntime>>,
+    UserId(user): UserId,
+    context: CallerContext,
+    Path((session, output)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ToolProgressBody>,
+) -> Result<Response, Response> {
+    let failure = |process: ProcessNumber| response::error(status(process), process);
+    owned_output(&runtime, &context, &user, session, output)
+        .await
+        .map_err(failure)?;
+    let control = runtime
+        .controls
+        .get(output)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    if !control.tools_protocol_v2() {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    let pending = control
+        .tools
+        .pending()
+        .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    let action = runtime
+        .agent_runs
+        .store
+        .output_action_for_call(&user, session, output, body.call_id)
+        .await
+        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    if action.tool_name != body.name.as_str()
+        || action.chat_session_id != session
+        || action.output_id != output
+        || action.call_id != body.call_id
+        || action.action_digest
+            != crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            )
+    {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    let now = chrono::Utc::now();
+    let action_state = action.status(now);
+    let state = match action_state {
+        "pending" => "awaiting_approval",
+        "approved" | "claimed" => "running",
+        _ => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
+    };
+    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+    if remaining_ms == 0 {
+        return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
+    }
+    if state == "awaiting_approval" {
+        let approval_ms = (action.expires_at - now)
+            .to_std()
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        remaining_ms = remaining_ms.min(approval_ms);
+        if remaining_ms == 0 {
+            return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+        }
+    }
+    if !control.mark_tool_progress(body.call_id) {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    Ok((
+        StatusCode::OK,
+        Envelope::new(
+            "Tool progress accepted",
+            json!({
+                "protocol_version": 1,
+                "session_id": session,
+                "output_id": output,
+                "call_id": body.call_id,
+                "name": body.name.as_str(),
+                "state": state,
+                "remaining_ms": remaining_ms,
+            }),
+        ),
     )
         .into_response())
 }

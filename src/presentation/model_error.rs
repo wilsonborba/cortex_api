@@ -10,5 +10,7 @@ pub fn number(error: DriverError) -> Option<ProcessNumber> {
         DriverError::InvalidInput => Some(process_numbers::INVALID_DATA),
         DriverError::Ollama => Some(process_numbers::OLLAMA_FAILED),
         DriverError::Cancelled => None,
+        DriverError::ToolTurnTimeout => Some(process_numbers::TOOL_TURN_TIMEOUT),
+        DriverError::ToolIdleTimeout => Some(process_numbers::TOOL_IDLE_TIMEOUT),
     }
 }

@@ -1035,11 +1035,13 @@ impl ChatRuntime {
             let (cancel_tx, cancel) = watch::channel(false);
             let (stop_tx, stop) = watch::channel(false);
             let (tool_result_tx, tool_results) = mpsc::unbounded_channel();
+            let tools = crate::domain::models::tools::ToolControl::new(tool_result_tx);
+            tools.set_turn_deadline_after(runtime.config.worker_timeout);
             let control = crate::domain::services::output_controls::Control::new(
                 Arc::new(cancel_tx),
                 Arc::new(stop_tx),
                 tokio::sync::broadcast::channel(runtime.config.event_read_batch.max(1)).0,
-                crate::domain::models::tools::ToolControl::new(tool_result_tx),
+                tools,
             );
             control.set_event_sink(events.clone());
             let live = control.live.clone();

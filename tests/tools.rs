@@ -107,6 +107,11 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
         name: ToolName::RunCommand,
         arguments: json!({"cwd":".","argv":["echo","ok"]}),
     }));
+    let mut progress = control.progress_receiver();
+    assert!(!control.mark_progress(Uuid::now_v7()));
+    assert!(control.mark_progress(call_id));
+    assert!(progress.has_changed().unwrap());
+    assert_eq!(progress.borrow_and_update().unwrap().0, call_id);
     assert!(
         control
             .submit(ToolResult::output(
@@ -134,4 +139,5 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
     );
     let received = rx.recv().await.unwrap();
     assert!(matches!(received.payload, ToolResultPayload::Output(output) if output == "finished"));
+    assert!(!control.mark_progress(call_id));
 }

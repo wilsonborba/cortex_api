@@ -1150,6 +1150,32 @@ impl AgentRunStore for PostgresAgentRunStore {
             Self::output_action(&row)
         })
     }
+    fn output_action_for_call<'a>(
+        &'a self,
+        owner: &'a str,
+        chat_session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "SELECT a.* FROM remote_cli_output_actions a
+                 JOIN remote_cli_sessions s ON s.session_id=a.session_id
+                 JOIN remote_cli_output_call_bindings b ON b.output_id=a.output_id AND b.call_id=a.call_id AND b.session_id=a.session_id
+                 WHERE s.owner_user=$1 AND a.chat_session_id=$2 AND a.output_id=$3 AND a.call_id=$4
+                   AND b.disposition IN ('reserved','approved','claimed')",
+            )
+            .bind(owner)
+            .bind(chat_session_id)
+            .bind(output_id)
+            .bind(call_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| ChildRunError::Unavailable)?
+            .ok_or(ChildRunError::NotFound)?;
+            Self::output_action(&row)
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     fn answer_output_action<'a>(
         &'a self,

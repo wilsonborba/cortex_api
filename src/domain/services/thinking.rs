@@ -778,7 +778,8 @@ impl Thinking {
         let mut accumulated_text = String::new();
         let mut accumulated_usage: Option<crate::domain::models::run_record::ModelCall> = None;
         let mut had_tool = false;
-        for _ in 0..8 {
+        let turn_deadline = tool_control.turn_deadline();
+        loop {
             let mut call = self.call_input_using_context(
                 input,
                 &active_context,
@@ -793,15 +794,32 @@ impl Thinking {
             if *cancel.borrow() {
                 return Err(DriverError::Cancelled);
             }
-            let outcome = self
-                .call(
-                    input,
-                    call.clone(),
-                    CallStreamRole::Answer,
-                    events,
-                    cancel.clone(),
-                )
-                .await?;
+            if Instant::now() >= turn_deadline {
+                return Err(DriverError::ToolTurnTimeout);
+            }
+            let (provider_cancel, provider_cancel_rx) = watch::channel(false);
+            let provider_call = self.call(
+                input,
+                call.clone(),
+                CallStreamRole::Answer,
+                events,
+                provider_cancel_rx,
+            );
+            tokio::pin!(provider_call);
+            let outcome = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(turn_deadline) => {
+                    let _ = provider_cancel.send(true);
+                    let _ = provider_call.await;
+                    return Err(DriverError::ToolTurnTimeout);
+                }
+                outcome = &mut provider_call => {
+                    if Instant::now() >= turn_deadline {
+                        return Err(DriverError::ToolTurnTimeout);
+                    }
+                    outcome?
+                }
+            };
             if let Some(request) = outcome.tool_request {
                 accumulated_text.push_str(&outcome.text);
                 if !input.tools_enabled {
@@ -829,19 +847,46 @@ impl Thinking {
                 }) {
                     return Err(DriverError::InvalidInput);
                 }
+                let mut progress = tool_control.progress_receiver();
+                let _ = progress.borrow_and_update();
                 events.send(NativeEvent::ToolCall(request.clone()));
-                let received = tokio::select! {
-                    _ = cancelled(cancel.clone()) => None,
-                    result = tokio::time::timeout(Duration::from_secs(120), tool_results.recv()) => result.ok().flatten(),
+                let mut idle_deadline =
+                    (Instant::now() + Duration::from_secs(120)).min(turn_deadline);
+                let received = loop {
+                    let now = Instant::now();
+                    if now >= turn_deadline {
+                        break Err(DriverError::ToolTurnTimeout);
+                    }
+                    if now >= idle_deadline {
+                        break Err(DriverError::ToolIdleTimeout);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancelled(cancel.clone()) => break Err(DriverError::Cancelled),
+                        _ = tokio::time::sleep_until(idle_deadline) => {
+                            break Err(if idle_deadline >= turn_deadline {
+                                DriverError::ToolTurnTimeout
+                            } else {
+                                DriverError::ToolIdleTimeout
+                            });
+                        }
+                        changed = progress.changed() => {
+                            if changed.is_err() {
+                                break Err(DriverError::ToolIdleTimeout);
+                            }
+                            if progress.borrow_and_update().as_ref().is_some_and(|(call_id, at)| {
+                                *call_id == request.call_id && *at < turn_deadline
+                            }) {
+                                idle_deadline = (Instant::now() + Duration::from_secs(120)).min(turn_deadline);
+                            }
+                        }
+                        result = tool_results.recv() => {
+                            break result.ok_or(DriverError::InvalidInput);
+                        }
+                    }
                 };
                 tool_control.clear_pending(request.call_id);
-                let Some(result) = received else {
-                    return Err(if *cancel.borrow() {
-                        DriverError::Cancelled
-                    } else {
-                        DriverError::InvalidInput
-                    });
-                };
+                let result = received?;
                 if result.call_id != request.call_id || result.name != request.name {
                     return Err(DriverError::InvalidInput);
                 }
@@ -892,7 +937,6 @@ impl Thinking {
             }
             return Ok(outcome);
         }
-        Err(DriverError::InvalidInput)
     }
 }
 
@@ -1603,6 +1647,280 @@ mod child_budget_tests {
             calls[2].tool_history[0].request.call_id,
             retry_request.call_id
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validated_progress_resets_idle_wait_over_two_minutes_but_turn_can_exceed_eight_calls()
+    {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+
+        let config = Config {
+            model_context_tokens: 4096,
+            thinking_final_instruction: "Answer.".into(),
+            chat_template_token_reserve: 0,
+            thinking_notes_token_reserve: 0,
+            answer_token_reserve: 256,
+            token_estimate_bytes_per_token: 4,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+        let context = AssembledContext {
+            question: "Inspect the requested files.".into(),
+            system: "System authority.".into(),
+            prompt: "Question: Inspect the requested files.".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let requests = (0..10)
+            .map(|_| ToolRequest {
+                call_id: uuid::Uuid::now_v7(),
+                name: ToolName::ViewFile,
+                arguments: serde_json::json!({"path":"src/lib.rs","start_line":1,"end_line":4}),
+            })
+            .collect::<Vec<_>>();
+        let mut outcomes = VecDeque::new();
+        for request in &requests {
+            let mut outcome = outcome(true, 16, 8);
+            outcome.tool_request = Some(request.clone());
+            outcomes.push_back(outcome);
+        }
+        outcomes.push_back(outcome(true, 24, 8));
+        let fake = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(outcomes),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, fake.clone());
+        let (events, mut event_rx, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        let answer_events = events.clone();
+        let answer_control = control.clone();
+        let thinking_result = ThinkingResult::default();
+        {
+            let answer = tokio::spawn(async move {
+                let mut input =
+                    make_thinking_input(&model, &context, Arc::new(TokenBudget::new(8192)));
+                input.tools_enabled = true;
+                thinking
+                    .answer_with_tools(
+                        &input,
+                        &thinking_result,
+                        &answer_events,
+                        cancel,
+                        &answer_control,
+                        &mut results,
+                    )
+                    .await
+            });
+
+            for (index, request) in requests.iter().enumerate() {
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                        .await
+                        .expect("answer did not emit a tool call")
+                        .unwrap();
+                    if matches!(event.event, NativeEvent::ToolCall(_)) {
+                        break;
+                    }
+                }
+                if index == 0 {
+                    tokio::time::advance(Duration::from_secs(119)).await;
+                    assert!(control.mark_progress(request.call_id));
+                    tokio::time::advance(Duration::from_secs(119)).await;
+                    assert!(control.mark_progress(request.call_id));
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                }
+                control
+                    .submit(ToolResult::output(
+                        request.call_id,
+                        request.name,
+                        "file contents".into(),
+                    ))
+                    .unwrap();
+            }
+            assert!(answer.await.unwrap().is_ok());
+        }
+        drop(events);
+        forwarder.await.unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), 11);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_wait_uses_absolute_turn_deadline_and_reports_stable_timeout() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+
+        let config = Config {
+            model_context_tokens: 4096,
+            thinking_final_instruction: "Answer.".into(),
+            chat_template_token_reserve: 0,
+            thinking_notes_token_reserve: 0,
+            answer_token_reserve: 256,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+        let context = AssembledContext {
+            question: "Run the requested task.".into(),
+            system: "System.".into(),
+            prompt: "Question: Run the requested task.".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let request = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"command":"sleep 1"}),
+        };
+        let mut first = outcome(true, 16, 8);
+        first.tool_request = Some(request);
+        let fake = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([first])),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, fake);
+        let (events, mut event_rx, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        control.set_turn_deadline_after(Duration::from_secs(30));
+        let answer_events = events.clone();
+        let thinking_result = ThinkingResult::default();
+        let answer = tokio::spawn(async move {
+            let mut input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(8192)));
+            input.tools_enabled = true;
+            thinking
+                .answer_with_tools(
+                    &input,
+                    &thinking_result,
+                    &answer_events,
+                    cancel,
+                    &control,
+                    &mut results,
+                )
+                .await
+        });
+        {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                    .await
+                    .expect("answer did not emit a tool call")
+                    .unwrap();
+                if matches!(event.event, NativeEvent::ToolCall(_)) {
+                    break;
+                }
+            }
+            tokio::time::advance(Duration::from_secs(30)).await;
+            assert!(matches!(
+                answer.await.unwrap(),
+                Err(DriverError::ToolTurnTimeout)
+            ));
+        }
+        drop(events);
+        forwarder.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_wait_without_validated_progress_reports_idle_timeout() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+
+        let config = Config {
+            model_context_tokens: 4096,
+            thinking_final_instruction: "Answer.".into(),
+            chat_template_token_reserve: 0,
+            thinking_notes_token_reserve: 0,
+            answer_token_reserve: 256,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+        let context = AssembledContext {
+            question: "Run the requested task.".into(),
+            system: "System.".into(),
+            prompt: "Question: Run the requested task.".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let mut first = outcome(true, 16, 8);
+        first.tool_request = Some(ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"command":"sleep 1"}),
+        });
+        let fake = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([first])),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, fake);
+        let (events, mut event_rx, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        let answer_events = events.clone();
+        let thinking_result = ThinkingResult::default();
+        let answer = tokio::spawn(async move {
+            let mut input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(8192)));
+            input.tools_enabled = true;
+            thinking
+                .answer_with_tools(
+                    &input,
+                    &thinking_result,
+                    &answer_events,
+                    cancel,
+                    &control,
+                    &mut results,
+                )
+                .await
+        });
+        {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                    .await
+                    .expect("answer did not emit a tool call")
+                    .unwrap();
+                if matches!(event.event, NativeEvent::ToolCall(_)) {
+                    break;
+                }
+            }
+            tokio::time::advance(Duration::from_secs(120)).await;
+            assert!(matches!(
+                answer.await.unwrap(),
+                Err(DriverError::ToolIdleTimeout)
+            ));
+        }
+        drop(events);
+        forwarder.await.unwrap();
     }
 
     #[tokio::test]

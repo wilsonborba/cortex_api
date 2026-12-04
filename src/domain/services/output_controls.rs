@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 use tokio::sync::{broadcast, watch};
@@ -16,6 +17,7 @@ pub struct Control {
     pub stop_thinking: Arc<watch::Sender<bool>>,
     pub live: broadcast::Sender<StoredEvent>,
     pub tools: ToolControl,
+    started_at: Instant,
     pub(crate) tool_gate: Arc<Mutex<bool>>,
     model_profile: Arc<Mutex<Option<crate::domain::models::model_profile::ModelProfile>>>,
     tools_protocol_v2: Arc<Mutex<bool>>,
@@ -49,6 +51,7 @@ impl Control {
             stop_thinking,
             live,
             tools,
+            started_at: Instant::now(),
             tool_gate: Arc::new(Mutex::new(false)),
             model_profile: Arc::new(Mutex::new(None)),
             tools_protocol_v2: Arc::new(Mutex::new(false)),
@@ -59,6 +62,15 @@ impl Control {
             event_delivery_open: Arc::new(AtomicBool::new(false)),
             termination_reason: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn remaining_ms(&self, turn_limit: Duration) -> u64 {
+        self.tools.remaining_ms().min(
+            turn_limit
+                .saturating_sub(self.started_at.elapsed())
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        )
     }
 
     pub fn set_event_sink(&self, sink: crate::domain::services::events::EventSink) {
@@ -269,6 +281,24 @@ impl Control {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Refresh progress only while this output is open, uncancelled, and the
+    /// exact call has not already entered the accepted-result path.
+    pub fn mark_tool_progress(&self, call_id: Uuid) -> bool {
+        let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled
+            || *self.cancel.borrow()
+            || !self.event_delivery_open.load(Ordering::Acquire)
+            || self
+                .accepted_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&call_id)
+        {
+            return false;
+        }
+        self.tools.mark_progress(call_id)
     }
 
     /// Cancellation and a child tool result share one gate so no result can be
@@ -733,5 +763,60 @@ mod tests {
         ));
         assert_eq!(control.workspace_context(), Some(context));
         assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn progress_is_fenced_after_result_acceptance_and_output_cancellation() {
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = broadcast::channel(4);
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            ToolControl::new(result_tx),
+        );
+        let (sink, mut events, _task) =
+            crate::domain::services::events::channel(&crate::core::config::Config::default(), None);
+        control.set_event_sink(sink);
+        let call_id = Uuid::now_v7();
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id,
+                    name: ToolName::ViewFile,
+                    arguments: serde_json::json!({"path":"README.md","start_line":1,"end_line":2}),
+                })
+        );
+        assert!(control.mark_tool_progress(call_id));
+        let waiter = control
+            .queue_tool_result(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                ToolResult::output(call_id, ToolName::ViewFile, "read".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap().event.name(),
+            "tool_result_accepted"
+        );
+        assert!(!control.mark_tool_progress(call_id));
+        control.complete_tool_acceptance(call_id, true);
+        assert!(waiter.await.unwrap());
+        results.recv().await.unwrap();
+        let next_call = Uuid::now_v7();
+        assert!(
+            control
+                .tools
+                .set_pending(crate::domain::models::tools::PendingTool {
+                    call_id: next_call,
+                    name: ToolName::ViewFile,
+                    arguments: serde_json::json!({"path":"README.md","start_line":3,"end_line":4}),
+                })
+        );
+        control.request_cancel();
+        assert!(!control.mark_tool_progress(next_call));
     }
 }

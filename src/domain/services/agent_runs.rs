@@ -316,6 +316,13 @@ pub trait AgentRunStore: Send + Sync {
         output_id: Uuid,
         action_id: Uuid,
     ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>>;
+    fn output_action_for_call<'a>(
+        &'a self,
+        owner: &'a str,
+        chat_session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>>;
     #[allow(clippy::too_many_arguments)]
     fn answer_output_action<'a>(
         &'a self,
@@ -1244,6 +1251,29 @@ impl AgentRunStore for InMemoryAgentRunStore {
                     action.chat_session_id == chat_session_id && action.output_id == output_id
                 })
                 .cloned()
+                .ok_or(ChildRunError::NotFound)
+        })
+    }
+    fn output_action_for_call<'a>(
+        &'a self,
+        owner: &'a str,
+        chat_session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = Result<OutputAction, ChildRunError>> + Send + 'a>> {
+        Box::pin(async move {
+            let owners = self.owners.read().await;
+            self.output_actions
+                .read()
+                .await
+                .iter()
+                .find(|((session_id, _), action)| {
+                    action.chat_session_id == chat_session_id
+                        && action.output_id == output_id
+                        && action.call_id == call_id
+                        && owners.get(session_id).is_some_and(|stored| stored == owner)
+                })
+                .map(|(_, action)| action.clone())
                 .ok_or(ChildRunError::NotFound)
         })
     }
@@ -2248,6 +2278,93 @@ mod tests {
                     created.chat_session_id,
                     created.output_id,
                     created.action_id,
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_lookup_is_owner_chat_output_and_call_bound() {
+        let store = InMemoryAgentRunStore::default();
+        let session = Uuid::now_v7();
+        store.register_session(session, "owner").await;
+        let now = Utc::now();
+        let action = output_action(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), now);
+        let created = store
+            .create_output_action("owner", session, action, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .output_action_for_call(
+                    "owner",
+                    created.chat_session_id,
+                    created.output_id,
+                    created.call_id,
+                )
+                .await
+                .unwrap(),
+            created
+        );
+        assert_eq!(created.status(now), "pending");
+        let approved = store
+            .answer_output_action(
+                "owner",
+                session,
+                created.chat_session_id,
+                created.output_id,
+                created.action_id,
+                true,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved.status(now), "approved");
+        let claimed = store
+            .claim_output_action(
+                "owner",
+                session,
+                created.chat_session_id,
+                created.output_id,
+                created.action_id,
+                created.call_id,
+                &created.action_digest,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.status(now), "claimed");
+        assert_eq!(
+            store
+                .output_action_for_call(
+                    "foreign",
+                    created.chat_session_id,
+                    created.output_id,
+                    created.call_id,
+                )
+                .await
+                .unwrap_err(),
+            ChildRunError::NotFound
+        );
+        assert!(
+            store
+                .output_action_for_call(
+                    "owner",
+                    created.chat_session_id,
+                    created.output_id,
+                    Uuid::now_v7(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .output_action_for_call(
+                    "owner",
+                    created.chat_session_id,
+                    Uuid::now_v7(),
+                    created.call_id,
                 )
                 .await
                 .is_err()
