@@ -215,8 +215,26 @@ pub fn transcribe(
     samples: &[f32],
     progress: mpsc::Sender<i32>,
 ) -> Result<String, ProcessNumber> {
+    transcribe_with_device(config, samples, progress, true)
+}
+
+#[cfg(test)]
+fn transcribe_cpu_for_test(
+    config: &Config,
+    samples: &[f32],
+    progress: mpsc::Sender<i32>,
+) -> Result<String, ProcessNumber> {
+    transcribe_with_device(config, samples, progress, false)
+}
+
+fn transcribe_with_device(
+    config: &Config,
+    samples: &[f32],
+    progress: mpsc::Sender<i32>,
+    use_gpu: bool,
+) -> Result<String, ProcessNumber> {
     let parameters = WhisperContextParameters {
-        use_gpu: true,
+        use_gpu,
         ..Default::default()
     };
     let path = config
@@ -249,4 +267,48 @@ pub fn transcribe(
         }
     }
     Ok(text.trim().to_owned())
+}
+
+#[cfg(test)]
+mod cpu_smoke_tests {
+    use super::{decode, transcribe_cpu_for_test};
+    use crate::core::config::Config;
+    use std::{path::PathBuf, sync::mpsc};
+
+    #[test]
+    #[ignore = "bounded real CPU Whisper smoke; requires pinned read-only model and licensed sample paths"]
+    fn transcribes_pinned_jfk_sample_on_cpu_without_service_dependencies() {
+        let model = PathBuf::from(
+            std::env::var_os("CORTEX_TEST_WHISPER_MODEL")
+                .expect("runner supplies pinned read-only Whisper model"),
+        );
+        let audio = PathBuf::from(
+            std::env::var_os("CORTEX_TEST_WHISPER_AUDIO")
+                .expect("runner supplies pinned licensed JFK WAV sample"),
+        );
+        assert!(model.is_file(), "pinned model must already exist");
+        assert!(audio.is_file(), "pinned audio sample must exist");
+
+        let config = Config {
+            whisper_model_path: model,
+            whisper_threads: 2,
+            ..Config::default()
+        };
+        let bytes = std::fs::read(audio).expect("read the cache-only audio fixture");
+        let samples = decode(&config, &bytes).expect("decode with local ffmpeg");
+        assert!(
+            super::seconds(&samples) <= 15.0,
+            "pinned sample remains within the smoke duration bound"
+        );
+        let (progress, _receiver) = mpsc::channel();
+        let text =
+            transcribe_cpu_for_test(&config, &samples, progress).expect("CPU Whisper inference");
+        let normalized = text.to_ascii_lowercase();
+        assert!(!normalized.trim().is_empty(), "real transcript is nonempty");
+        assert!(
+            normalized.contains("country"),
+            "recognizes JFK sample speech: {text}"
+        );
+        println!("CPU_WHISPER_TEXT={text}");
+    }
 }

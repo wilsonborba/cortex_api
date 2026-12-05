@@ -260,6 +260,10 @@ pub const TOOL_IDLE_TIMEOUT: ProcessNumber = ProcessNumber {
     number: 1062,
     message: "The active tool call stopped reporting progress",
 };
+pub const AUDIO_NO_SPEECH: ProcessNumber = ProcessNumber {
+    number: 1063,
+    message: "No speech could be detected in the audio",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -324,6 +328,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     EVENT_JOURNAL_UNAVAILABLE,
     TOOL_TURN_TIMEOUT,
     TOOL_IDLE_TIMEOUT,
+    AUDIO_NO_SPEECH,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {
