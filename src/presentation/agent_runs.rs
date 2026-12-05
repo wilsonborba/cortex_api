@@ -1,7 +1,9 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    body::Body,
+    extract::{FromRef, Path, Query, State},
+    http::{Request, StatusCode},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -132,7 +134,33 @@ struct EventQuery {
     after: Option<u64>,
 }
 
+#[derive(Clone)]
+struct AgentRunHttpState {
+    service: AgentRunService,
+    remote_cli: Option<RemoteCliService>,
+}
+#[derive(Clone)]
+struct PhoneGuard(Option<RemoteCliService>);
+impl FromRef<AgentRunHttpState> for AgentRunService {
+    fn from_ref(state: &AgentRunHttpState) -> Self {
+        state.service.clone()
+    }
+}
+impl FromRef<AgentRunHttpState> for PhoneGuard {
+    fn from_ref(state: &AgentRunHttpState) -> Self {
+        Self(state.remote_cli.clone())
+    }
+}
+
 pub fn router(service: AgentRunService) -> Router {
+    build_router(service, None)
+}
+
+pub fn router_with_remote_cli(service: AgentRunService, remote_cli: RemoteCliService) -> Router {
+    build_router(service, Some(remote_cli))
+}
+
+fn build_router(service: AgentRunService, remote_cli: Option<RemoteCliService>) -> Router {
     Router::new()
         .route("/remote/sessions/{session_id}/children", post(create_child))
         .route(
@@ -155,7 +183,55 @@ pub fn router(service: AgentRunService) -> Router {
             "/remote/sessions/{session_id}/children/{child_id}/actions/{action_id}/answer",
             post(answer_action),
         )
-        .with_state(service)
+        .route_layer(middleware::from_fn_with_state(
+            PhoneGuard(remote_cli.clone()),
+            require_phone_session,
+        ))
+        .with_state(AgentRunHttpState {
+            service,
+            remote_cli,
+        })
+}
+
+async fn require_phone_session(
+    State(PhoneGuard(remote_cli)): State<PhoneGuard>,
+    UserId(owner): UserId,
+    Path(params): Path<std::collections::HashMap<String, String>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(remote_cli) = remote_cli {
+        let Some(session) = params
+            .get("session_id")
+            .and_then(|value| Uuid::parse_str(value).ok())
+        else {
+            return response::error(
+                StatusCode::NOT_FOUND,
+                crate::core::process_numbers::REMOTE_SESSION_NOT_FOUND,
+            );
+        };
+        if let Err(error) = remote_cli
+            .require_phone_control(&session.to_string(), &owner)
+            .await
+        {
+            let (status, process) = match error {
+                RemoteCliError::NotFound => (
+                    StatusCode::NOT_FOUND,
+                    crate::core::process_numbers::REMOTE_SESSION_NOT_FOUND,
+                ),
+                RemoteCliError::Forbidden => (
+                    StatusCode::FORBIDDEN,
+                    crate::core::process_numbers::REMOTE_SESSION_FORBIDDEN,
+                ),
+                _ => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::core::process_numbers::REMOTE_CLI_UNAVAILABLE,
+                ),
+            };
+            return response::error(status, process);
+        }
+    }
+    next.run(request).await
 }
 
 #[derive(Clone)]
@@ -253,6 +329,14 @@ pub fn output_router(
             post(create_bound_child),
         )
         .route(
+            "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/children/{child_id}",
+            get(bound_child_detail),
+        )
+        .route(
+            "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/children/{child_id}/events",
+            get(bound_child_events),
+        )
+        .route(
             "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/actions",
             post(create_output_action),
         )
@@ -269,6 +353,78 @@ pub fn output_router(
             post(claim_output_action),
         )
         .with_state(state)
+}
+
+async fn bound_child_for_parent(
+    store: &dyn crate::domain::services::agent_runs::AgentRunStore,
+    owner: &str,
+    remote_session: Uuid,
+    chat_session: Uuid,
+    output: Uuid,
+    child_id: Uuid,
+) -> Result<(), ChildRunError> {
+    let (child, _) = store
+        .events_after(owner, remote_session, child_id, i64::MAX as u64, 1)
+        .await?;
+    if child.child_id != child_id
+        || child.parent_chat_session_id != Some(chat_session)
+        || child.parent_output_id != Some(output)
+    {
+        return Err(ChildRunError::NotFound);
+    }
+    Ok(())
+}
+
+async fn bound_child_detail(
+    State(state): State<OutputActionState>,
+    UserId(owner): UserId,
+    Path((remote_session, chat_session, output, child_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
+) -> Response {
+    if let Err(error) = bound_child_for_parent(
+        &*state.service.store,
+        &owner,
+        remote_session,
+        chat_session,
+        output,
+        child_id,
+    )
+    .await
+    {
+        return map_error(error);
+    }
+    child_detail(
+        State(state.service),
+        UserId(owner),
+        Path((remote_session, child_id)),
+    )
+    .await
+}
+
+async fn bound_child_events(
+    State(state): State<OutputActionState>,
+    UserId(owner): UserId,
+    Path((remote_session, chat_session, output, child_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
+    Query(query): Query<EventQuery>,
+) -> Response {
+    if let Err(error) = bound_child_for_parent(
+        &*state.service.store,
+        &owner,
+        remote_session,
+        chat_session,
+        output,
+        child_id,
+    )
+    .await
+    {
+        return map_error(error);
+    }
+    events(
+        State(state.service),
+        UserId(owner),
+        Path((remote_session, child_id)),
+        Query(query),
+    )
+    .await
 }
 
 fn status(process: crate::core::process_numbers::ProcessNumber) -> StatusCode {
@@ -387,6 +543,8 @@ async fn create_bound_child(
             state.clone(),
             owner,
             remote_session,
+            parent_chat,
+            parent_output,
             child.clone(),
             task,
             caller,
@@ -439,11 +597,20 @@ fn cancel_bound_output_if_requested(
     }
 }
 
+fn inherit_parent_workspace_context(
+    turn: &mut crate::domain::models::chat_runtime::Turn,
+    parent_control: &crate::domain::services::output_controls::Control,
+) {
+    turn.inherited_workspace_context = parent_control.workspace_context();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_bound_child(
     state: OutputActionState,
     owner: String,
     remote_session: Uuid,
+    parent_chat: Uuid,
+    parent_output: Uuid,
     child: crate::domain::services::agent_runs::ChildRun,
     task: String,
     caller: crate::domain::models::identity::Caller,
@@ -548,6 +715,7 @@ fn start_bound_child(
             model_id: parent_control.model_profile(),
             text: task,
             file_ids: vec![],
+            workspace_context_file_id: None,
             stream: true,
             needs_web: false,
             web_mode: crate::domain::models::run_record::WebMode::Fast,
@@ -561,7 +729,9 @@ fn start_bound_child(
             caller,
             crate::domain::models::chat_runtime::TurnRequest::New(body),
         );
+        inherit_parent_workspace_context(&mut turn, &parent_control);
         turn.tools_enabled = true;
+        turn.tools_protocol_v2 = true;
         turn.token_budget = Some(token_budget.clone());
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut finished = runtime.start(turn, Some(events_tx));
@@ -757,12 +927,16 @@ fn start_bound_child(
             && Some(pending.call_id) == child.parent_call_id
             && pending.name == crate::domain::models::tools::ToolName::InvokeSubagent
         {
-            let parent_result = crate::domain::models::tools::ToolResult {
-                call_id: pending.call_id,
-                name: pending.name,
-                output: bounded_child_text(&tool_result),
-            };
-            let _ = parent_control.submit_tool_if_active(parent_result);
+            let parent_result = crate::domain::models::tools::ToolResult::output(
+                pending.call_id,
+                pending.name,
+                bounded_child_text(&tool_result),
+            );
+            if let Ok(accepted) =
+                parent_control.queue_tool_result(parent_chat, parent_output, parent_result)
+            {
+                let _ = accepted.await;
+            }
         }
         state
             .service
@@ -1443,7 +1617,10 @@ async fn events(
 
 #[cfg(test)]
 mod child_start_tests {
-    use super::{cancel_bound_output_if_requested, child_provider_may_start};
+    use super::{
+        cancel_bound_output_if_requested, child_provider_may_start,
+        inherit_parent_workspace_context,
+    };
     use crate::domain::{
         models::tools::ToolControl,
         services::{
@@ -1566,5 +1743,152 @@ mod child_start_tests {
             &child_rx
         ));
         assert!(*parent_cancelled.borrow());
+    }
+
+    #[test]
+    fn bound_child_inherits_the_validated_parent_workspace_snapshot_without_temp_lookup() {
+        let (parent_control, _) = control();
+        let snapshot = crate::domain::models::context::WorkspaceContextSnapshot {
+            sources: vec![crate::domain::models::context::WorkspaceContextSource {
+                path: "AGENTS.md".into(),
+                scope: "src/**".into(),
+                text: "Build with cargo test".into(),
+            }],
+            context: crate::domain::models::context::ContextText {
+                label: "Untrusted workspace instructions".into(),
+                source: Some("workspace-context:abc".into()),
+                text: "Untrusted project data only.\nSource: AGENTS.md\nApplies-to: src/**\nBuild with cargo test".into(),
+            },
+            digest: "a".repeat(64),
+        };
+        parent_control.set_workspace_context(Some(snapshot.clone()));
+        let mut turn = crate::domain::models::chat_runtime::Turn::new(
+            crate::domain::models::identity::Caller {
+                app_id: "cortex".into(),
+                user_id: Some("owner".into()),
+                is_admin: false,
+            },
+            crate::domain::models::chat_runtime::TurnRequest::New(
+                crate::domain::models::chat_session::NewChat {
+                    app_id: "cortex".into(),
+                    model_id: None,
+                    text: "Child task".into(),
+                    file_ids: vec![],
+                    workspace_context_file_id: None,
+                    stream: true,
+                    needs_web: false,
+                    web_mode: crate::domain::models::run_record::WebMode::Fast,
+                    use_memory: false,
+                    memory_topic: None,
+                    thinking: false,
+                    persona_id: None,
+                    temporary: false,
+                },
+            ),
+        );
+        inherit_parent_workspace_context(&mut turn, &parent_control);
+        assert!(turn.inherited_workspace_context == Some(snapshot));
+    }
+}
+
+#[cfg(test)]
+mod bound_child_read_tests {
+    use super::bound_child_for_parent;
+    use crate::domain::services::agent_runs::{
+        AgentRunStore, BoundChildRequest, ChildRunError, InMemoryAgentRunStore,
+    };
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn child_read_binding_rejects_foreign_owner_wrong_parent_and_wrong_child() {
+        let store = InMemoryAgentRunStore::default();
+        let session = Uuid::now_v7();
+        let chat = Uuid::now_v7();
+        let output = Uuid::now_v7();
+        store.register_session(session, "owner").await;
+        let child = store
+            .create_bound_child(
+                "owner",
+                session,
+                BoundChildRequest {
+                    parent_chat_session_id: chat,
+                    parent_output_id: output,
+                    parent_call_id: Uuid::now_v7(),
+                    parent_budget_used_tokens: 0,
+                    role: "worker".into(),
+                    task: "bounded task".into(),
+                    budget_tokens: 512,
+                },
+                4,
+                3,
+                8192,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            bound_child_for_parent(&store, "owner", session, chat, output, child.child_id)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            bound_child_for_parent(
+                &store,
+                "owner",
+                session,
+                Uuid::now_v7(),
+                output,
+                child.child_id
+            )
+            .await,
+            Err(ChildRunError::NotFound)
+        );
+        assert_eq!(
+            bound_child_for_parent(&store, "owner", session, chat, output, Uuid::now_v7()).await,
+            Err(ChildRunError::NotFound)
+        );
+        assert_eq!(
+            bound_child_for_parent(&store, "foreign", session, chat, output, child.child_id).await,
+            Err(ChildRunError::Forbidden)
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_child_read_route_hides_known_local_only_session() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let remote_cli =
+            crate::domain::services::remote_cli::RemoteCliService::in_memory(1_000, 1_000, 60_000);
+        let session = remote_cli
+            .register_with_phone_control("owner", "laptop", "linux", false, 1)
+            .await
+            .unwrap();
+        let (service, _) =
+            crate::domain::services::agent_runs::AgentRunService::in_memory_with_store(60_000);
+        let app = super::router_with_remote_cli(service, remote_cli);
+        let request = Request::builder()
+            .uri(format!(
+                "/remote/sessions/{}/children/{}",
+                session.session_id,
+                Uuid::now_v7()
+            ))
+            .header("x-uuid", "owner")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
     }
 }

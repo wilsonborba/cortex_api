@@ -44,6 +44,10 @@ pub fn router(runtime: Arc<ChatRuntime>) -> Router {
             "/chats/{session_id}/outputs/{output_id}/tool-results",
             post(tool_result),
         )
+        .route(
+            "/chats/{session_id}/outputs/{output_id}/tool-progress",
+            post(tool_progress),
+        )
         .with_state(runtime)
 }
 fn status(process: ProcessNumber) -> StatusCode {
@@ -77,11 +81,19 @@ async fn respond(
     turn: Turn,
     stream: bool,
     message: &'static str,
+    accepted_tools: Option<&'static str>,
 ) -> Response {
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(runtime.start(turn, Some(tx)));
-        return super::events::sse(rx).into_response();
+        let mut response = super::events::sse(rx).into_response();
+        if let Some(protocol) = accepted_tools {
+            response.headers_mut().insert(
+                "x-cortex-tools-accepted",
+                protocol.parse().expect("static header"),
+            );
+        }
+        return response;
     }
     let Ok(Finished { ids, error, output }) = runtime.start(turn, None).await else {
         return response::error(
@@ -108,7 +120,31 @@ async fn respond(
     if let Some(process) = error {
         data["error_number"] = process.number.into();
     }
-    (StatusCode::CREATED, Envelope::new(message, data)).into_response()
+    let mut response = (StatusCode::CREATED, Envelope::new(message, data)).into_response();
+    if let Some(protocol) = accepted_tools {
+        response.headers_mut().insert(
+            "x-cortex-tools-accepted",
+            protocol.parse().expect("static header"),
+        );
+    }
+    response
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InvalidToolProtocol;
+
+fn requested_tool_protocol(
+    headers: &HeaderMap,
+) -> Result<Option<&'static str>, InvalidToolProtocol> {
+    let Some(value) = headers.get("x-cortex-tools") else {
+        return Ok(None);
+    };
+    match value.to_str().ok() {
+        Some("") => Ok(None),
+        Some("mapped-v1") => Ok(Some("mapped-v1")),
+        Some("mapped-v2") => Ok(Some("mapped-v2")),
+        _ => Err(InvalidToolProtocol),
+    }
 }
 async fn create(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -121,10 +157,9 @@ async fn create(
         .for_app(&body.app_id, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let tools_requested = headers
-        .get("x-cortex-tools")
-        .and_then(|value| value.to_str().ok())
-        == Some("mapped-v1");
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
+    let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
             StatusCode::BAD_REQUEST,
@@ -133,7 +168,8 @@ async fn create(
     }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
     turn.tools_enabled = tools_requested;
-    Ok(respond(&runtime, turn, stream, "Chat created").await)
+    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
+    Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
 }
 async fn next(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -179,10 +215,9 @@ async fn next(
         .for_app(&app, false)
         .map_err(IntoResponse::into_response)?;
     let stream = body.stream;
-    let tools_requested = headers
-        .get("x-cortex-tools")
-        .and_then(|value| value.to_str().ok())
-        == Some("mapped-v1");
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
+    let tools_requested = accepted_tools.is_some();
     if tools_requested && (!stream || caller.user_id.is_none()) {
         return Err(response::error(
             StatusCode::BAD_REQUEST,
@@ -191,7 +226,8 @@ async fn next(
     }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
     turn.tools_enabled = tools_requested;
-    Ok(respond(&runtime, turn, stream, "Input accepted").await)
+    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
+    Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
 }
 
 /// x-uuid must own the chat and the output (10.4.5). Returns true for a
@@ -251,9 +287,12 @@ async fn events(
     UserId(user): UserId,
     context: CallerContext,
     Path((session, output)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<EventsQuery>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
+    let accepted_tools = requested_tool_protocol(&headers)
+        .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
     // Temporary chats have no reconnect (10.4.8).
     if owned_output(&runtime, &context, &user, session, output)
         .await
@@ -265,14 +304,52 @@ async fn events(
     let live = runtime.controls.get(output).map(|c| c.live.subscribe());
     let mut saved = VecDeque::new();
     let mut after = query.after.unwrap_or(0);
+    let high_water = match runtime.journal.high_water(output).await {
+        Ok(Some(cursor)) => cursor,
+        Ok(None) if live.is_some() => 0,
+        Ok(None) => {
+            return Err(response::error(
+                StatusCode::NOT_FOUND,
+                process_numbers::EVENTS_UNAVAILABLE,
+            ));
+        }
+        Err(_) => {
+            return Err(response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::EVENTS_UNAVAILABLE,
+            ));
+        }
+    };
+    let requested_after = after;
+    let replay_after = after.min(high_water);
+    after = replay_after;
     loop {
+        if after >= high_water {
+            break;
+        }
         match runtime.journal.after(output, after).await {
             Ok(Some(page)) if !page.is_empty() => {
-                after = page.last().map(|e| e.id).unwrap_or(after);
-                saved.extend(page);
+                let mut reached_boundary = false;
+                for event in page {
+                    if event.id > high_water {
+                        reached_boundary = true;
+                        break;
+                    }
+                    after = event.id;
+                    saved.push_back(event);
+                }
+                if reached_boundary || after >= high_water {
+                    break;
+                }
             }
-            Ok(Some(_)) => break,
-            Ok(None) if live.is_some() => break,
+            Ok(Some(_)) if after >= high_water => break,
+            Ok(Some(_)) => {
+                return Err(response::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    process_numbers::EVENTS_UNAVAILABLE,
+                ));
+            }
+            Ok(None) if live.is_some() && after >= high_water => break,
             // Expired after one hour: the answer is in the history (10.4.6).
             Ok(None) => {
                 return Err(response::error(
@@ -290,17 +367,28 @@ async fn events(
     }
     let ended = saved.iter().any(last);
     let live = if ended { None } else { live };
+    let boundary = Event::default().event("replay_boundary").json_data(serde_json::json!({
+        "message": "Replay boundary",
+        "data": { "protocol_version": 1, "session_id": session, "output_id": output, "replay_through": high_water }
+    })).expect("boundary serializes");
+    let live_after = requested_after.max(high_water);
     let body = stream::unfold(
-        (saved, live, after, false),
-        |(mut saved, mut live, after, done)| async move {
+        (Some(boundary), saved, live, live_after, false),
+        |(mut boundary, mut saved, mut live, after, done)| async move {
             if done {
                 return None;
+            }
+            if let Some(event) = boundary.take() {
+                return Some((
+                    Ok::<_, std::convert::Infallible>(event),
+                    (boundary, saved, live, after, done),
+                ));
             }
             if let Some(event) = saved.pop_front() {
                 let done = last(&event);
                 return Some((
                     Ok::<_, std::convert::Infallible>(sse_event(&event)),
-                    (saved, live, after, done),
+                    (boundary, saved, live, after, done),
                 ));
             }
             loop {
@@ -308,7 +396,7 @@ async fn events(
                     Ok(event) if event.id > after => {
                         let done = last(&event);
                         let id = event.id;
-                        return Some((Ok(sse_event(&event)), (saved, live, id, done)));
+                        return Some((Ok(sse_event(&event)), (boundary, saved, live, id, done)));
                     }
                     Ok(_) => continue,
                     // A slow reader lost live events; it can reconnect with `after`.
@@ -317,7 +405,14 @@ async fn events(
             }
         },
     );
-    Ok(Sse::new(body).into_response())
+    let mut response = Sse::new(body).into_response();
+    if let Some(protocol) = accepted_tools {
+        response.headers_mut().insert(
+            "x-cortex-tools-accepted",
+            protocol.parse().expect("static header"),
+        );
+    }
+    Ok(response)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,9 +467,29 @@ struct ToolResultBody {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ToolResultValue {
+    Output(ToolOutputValue),
+    ContextRequired(ToolContextRequiredValue),
+}
+
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolResultValue {
+struct ToolOutputValue {
     output: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolContextRequiredValue {
+    context_required: ContextRequiredValue,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRequiredValue {
+    workspace_context_file_id: Uuid,
+    action_digest: String,
 }
 
 async fn tool_result(
@@ -385,31 +500,250 @@ async fn tool_result(
     Json(body): Json<ToolResultBody>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
-    owned_output(&runtime, &context, &user, session, output)
+    let temporary = owned_output(&runtime, &context, &user, session, output)
         .await
         .map_err(failure)?;
-    if body.result.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
-        return Err(failure(process_numbers::INVALID_DATA));
-    }
     let control = runtime
         .controls
         .get(output)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let result = crate::domain::models::tools::ToolResult {
-        call_id: body.call_id,
-        name: body.name,
-        output: body.result.output,
-    };
-    control
+    let pending = control
         .tools
-        .submit(result)
-        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+        .pending()
+        .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    let (result, accepted_data) = match body.result {
+        ToolResultValue::Output(value) => {
+            if value.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
+                return Err(failure(process_numbers::INVALID_DATA));
+            }
+            (
+                crate::domain::models::tools::ToolResult::output(
+                    body.call_id,
+                    body.name,
+                    value.output,
+                ),
+                json!({"session_id": session, "output_id": output, "call_id": body.call_id}),
+            )
+        }
+        ToolResultValue::ContextRequired(value) => {
+            let request = value.context_required;
+            let digest = &request.action_digest;
+            if !control.tools_protocol_v2()
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(failure(process_numbers::INVALID_DATA));
+            }
+            let expected = crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            );
+            if digest != &expected {
+                return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+            }
+            let app = if temporary {
+                runtime
+                    .temporary
+                    .app_of(&user, session)
+                    .await
+                    .map_err(failure)?
+            } else {
+                runtime
+                    .chats
+                    .owned_chat(&user, session)
+                    .await
+                    .map_err(|_| failure(process_numbers::HISTORY_FAILED))?
+                    .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_FOUND))?
+                    .app_id
+            };
+            let caller = context
+                .for_app(&app, true)
+                .map_err(IntoResponse::into_response)?;
+            let (snapshot, context_digest) =
+                crate::domain::services::chat_runtime::load_workspace_context_file(
+                    &runtime,
+                    &caller,
+                    request.workspace_context_file_id,
+                )
+                .await
+                .map_err(failure)?;
+            (
+                crate::domain::models::tools::ToolResult::context_required(
+                    body.call_id,
+                    body.name,
+                    snapshot,
+                    expected.clone(),
+                    context_digest.clone(),
+                ),
+                json!({"protocol_version":1,"session_id":session,"output_id":output,"call_id":body.call_id,"name":body.name.as_str(),"disposition":"context_required","action_digest":expected,"context_digest":context_digest}),
+            )
+        }
+    };
+    let accepted = match control.queue_tool_result(session, output, result) {
+        Ok(accepted) => accepted,
+        Err(crate::domain::services::output_controls::ToolQueueError::Unavailable) => {
+            return Err(response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::REMOTE_CLI_UNAVAILABLE,
+            ));
+        }
+        Err(_) => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
+    };
+    if !accepted.await.unwrap_or(false) {
+        return Err(response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::EVENT_JOURNAL_UNAVAILABLE,
+        ));
+    }
     Ok((
         StatusCode::ACCEPTED,
+        Envelope::new("Tool result accepted", accepted_data),
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolProgressBody {
+    call_id: Uuid,
+    name: crate::domain::models::tools::ToolName,
+}
+
+async fn tool_progress(
+    State(runtime): State<Arc<ChatRuntime>>,
+    UserId(user): UserId,
+    context: CallerContext,
+    Path((session, output)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ToolProgressBody>,
+) -> Result<Response, Response> {
+    let failure = |process: ProcessNumber| response::error(status(process), process);
+    owned_output(&runtime, &context, &user, session, output)
+        .await
+        .map_err(failure)?;
+    let control = runtime
+        .controls
+        .get(output)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    if !control.tools_protocol_v2() {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    let pending = control
+        .tools
+        .pending()
+        .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
+        .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    let action = runtime
+        .agent_runs
+        .store
+        .output_action_for_call(&user, session, output, body.call_id)
+        .await
+        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
+    if action.tool_name != body.name.as_str()
+        || action.chat_session_id != session
+        || action.output_id != output
+        || action.call_id != body.call_id
+        || action.action_digest
+            != crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            )
+    {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    let now = chrono::Utc::now();
+    let action_state = action.status(now);
+    let state = match action_state {
+        "pending" => "awaiting_approval",
+        "approved" | "claimed" => "running",
+        _ => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
+    };
+    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+    if remaining_ms == 0 {
+        return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
+    }
+    if state == "awaiting_approval" {
+        let approval_ms = (action.expires_at - now)
+            .to_std()
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        remaining_ms = remaining_ms.min(approval_ms);
+        if remaining_ms == 0 {
+            return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+        }
+    }
+    if !control.mark_tool_progress(body.call_id) {
+        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
+    }
+    Ok((
+        StatusCode::OK,
         Envelope::new(
-            "Tool result accepted",
-            json!({"session_id": session, "output_id": output, "call_id": body.call_id}),
+            "Tool progress accepted",
+            json!({
+                "protocol_version": 1,
+                "session_id": session,
+                "output_id": output,
+                "call_id": body.call_id,
+                "name": body.name.as_str(),
+                "state": state,
+                "remaining_ms": remaining_ms,
+            }),
         ),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tool_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_protocol_is_explicit_and_unknown_values_are_rejected() {
+        let headers = HeaderMap::new();
+        assert_eq!(requested_tool_protocol(&headers).unwrap(), None);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-cortex-tools", "".parse().unwrap());
+        assert_eq!(requested_tool_protocol(&headers).unwrap(), None);
+        headers.insert("x-cortex-tools", "mapped-v1".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v1")
+        );
+        headers.insert("x-cortex-tools", "mapped-v2".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v2")
+        );
+        headers.insert("x-cortex-tools", "mapped-v3".parse().unwrap());
+        assert!(requested_tool_protocol(&headers).is_err());
+    }
+
+    #[test]
+    fn tool_result_accepts_only_one_strict_result_variant() {
+        let call_id = Uuid::now_v7();
+        let legacy =
+            serde_json::json!({"call_id":call_id,"name":"view_file","result":{"output":"ok"}});
+        assert!(serde_json::from_value::<ToolResultBody>(legacy).is_ok());
+        let context_required = serde_json::json!({"call_id":call_id,"name":"view_file","result":{"context_required":{
+            "workspace_context_file_id":Uuid::now_v7(),"action_digest":"a".repeat(64)
+        }}});
+        assert!(matches!(
+            serde_json::from_value::<ToolResultBody>(context_required),
+            Ok(ToolResultBody {
+                result: ToolResultValue::ContextRequired(_),
+                ..
+            })
+        ));
+        let both = serde_json::json!({"call_id":call_id,"name":"view_file","result":{
+            "output":"must not be ambiguous","context_required":{
+                "workspace_context_file_id":Uuid::now_v7(),"action_digest":"a".repeat(64)
+            }
+        }});
+        assert!(serde_json::from_value::<ToolResultBody>(both).is_err());
+    }
 }

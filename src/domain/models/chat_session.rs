@@ -20,6 +20,8 @@ pub struct NewChat {
     #[serde(default)]
     pub file_ids: Vec<String>,
     #[serde(default)]
+    pub workspace_context_file_id: Option<String>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub needs_web: bool,
@@ -46,6 +48,8 @@ pub struct NextInput {
     #[serde(default)]
     pub file_ids: Vec<String>,
     #[serde(default)]
+    pub workspace_context_file_id: Option<String>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub needs_web: bool,
@@ -70,6 +74,7 @@ impl NewChat {
             text: self.text.clone(),
             model_id: self.model_id,
             file_ids: self.file_ids.clone(),
+            workspace_context_file_id: self.workspace_context_file_id.clone(),
             stream: self.stream,
             needs_web: self.needs_web,
             web_mode: self.web_mode,

@@ -19,6 +19,7 @@ pub struct AcceptedTurn {
     pub ids: InputIds,
     pub temporary: bool,
     pub tools_enabled: bool,
+    pub tools_protocol_v2: bool,
     pub question: String,
     pub needs_web: bool,
     pub web_mode: WebMode,
@@ -33,6 +34,9 @@ pub struct AcceptedTurn {
     pub history: Vec<Exchange>,
     /// Temporary chat files. Permanent chat files are read in Gather.
     pub temporary_files: Vec<ContextText>,
+    pub workspace_context: Option<ContextText>,
+    pub workspace_context_snapshot:
+        Option<crate::domain::models::context::WorkspaceContextSnapshot>,
     /// Saved prefix when this answer continues a saved answer (cortex_api#125).
     pub continuation: Option<Arc<crate::domain::models::inspection::Continuation>>,
 }
@@ -53,8 +57,14 @@ impl AcceptedTurn {
 pub struct Turn {
     pub caller: Caller,
     pub tools_enabled: bool,
+    /// Set only from the negotiated mapped-v2 header or an internal bound child.
+    pub tools_protocol_v2: bool,
     pub request: Arc<TurnRequest>,
     pub accepted: Option<Arc<AcceptedTurn>>,
+    /// Server-populated snapshot inherited from the bound active parent output.
+    /// Public chat request bodies cannot set this field.
+    pub inherited_workspace_context:
+        Option<crate::domain::models::context::WorkspaceContextSnapshot>,
     pub files: Vec<ContextText>,
     pub memories: Vec<ContextText>,
     pub references: Vec<Memory>,
@@ -74,8 +84,10 @@ impl Turn {
         Self {
             caller,
             tools_enabled: false,
+            tools_protocol_v2: false,
             request: Arc::new(request),
             accepted: None,
+            inherited_workspace_context: None,
             files: vec![],
             memories: vec![],
             references: vec![],
