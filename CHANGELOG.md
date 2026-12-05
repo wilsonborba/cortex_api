@@ -1,5 +1,13 @@
 # Changelog
 
+
+## v2.6.1 - 2026-12-05
+
+
+### Features
+
+- Isolate CLI conversations by origin
+
 ## v2.6.0 - 2026-12-05
 
 

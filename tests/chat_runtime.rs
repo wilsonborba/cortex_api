@@ -936,6 +936,161 @@ fn no_database() -> sqlx::PgPool {
 }
 
 #[tokio::test]
+#[ignore = "requires cortex_api_test; uses an isolated schema and no Valkey"]
+async fn chat_origin_routes_separate_create_list_page_and_resume() {
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_chat_origin_routes_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+
+    let (_log, address) = remote().await;
+    let model = Arc::new(Model::default());
+    let rt = runtime(
+        pool.clone(),
+        RedisCache::new(None, Duration::from_millis(20)),
+        &address,
+        model.clone(),
+    );
+
+    let web_response = send(
+        &rt,
+        "POST",
+        "/chats",
+        "alice",
+        Some(json!({"app_id":"cortex","text":"web history"})),
+    )
+    .await;
+    assert_eq!(web_response.status(), StatusCode::CREATED);
+    let web = json_body(web_response).await;
+    let web_id = web["data"]["session_id"].as_str().unwrap().to_owned();
+
+    let cli_response = send(
+        &rt,
+        "POST",
+        "/chats",
+        "alice",
+        Some(json!({
+            "app_id":"cortex",
+            "text":"CLI history",
+            "chat_origin":"cli"
+        })),
+    )
+    .await;
+    assert_eq!(cli_response.status(), StatusCode::CREATED);
+    let cli = json_body(cli_response).await;
+    let cli_id = cli["data"]["session_id"].as_str().unwrap().to_owned();
+
+    let default_list = json_body(send(&rt, "GET", "/chats", "alice", None).await).await;
+    let default_ids: Vec<_> = default_list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|chat| chat["session_id"].as_str())
+        .collect();
+    assert!(default_ids.contains(&web_id.as_str()));
+    assert!(!default_ids.contains(&cli_id.as_str()));
+
+    let cli_list = json_body(send(&rt, "GET", "/chats?chat_origin=cli", "alice", None).await).await;
+    let cli_ids: Vec<_> = cli_list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|chat| chat["session_id"].as_str())
+        .collect();
+    assert!(cli_ids.contains(&cli_id.as_str()));
+    assert!(!cli_ids.contains(&web_id.as_str()));
+
+    let web_page = send(&rt, "GET", &format!("/chats/{web_id}"), "alice", None).await;
+    assert_eq!(web_page.status(), StatusCode::OK);
+    let hidden_cli_page = send(&rt, "GET", &format!("/chats/{cli_id}"), "alice", None).await;
+    assert_eq!(hidden_cli_page.status(), StatusCode::NOT_FOUND);
+    let cli_page = send(
+        &rt,
+        "GET",
+        &format!("/chats/{cli_id}?chat_origin=cli"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(cli_page.status(), StatusCode::OK);
+
+    let inputs_before_mismatch: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_inputs WHERE session_id=$1")
+            .bind(cli_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let hidden_cli_resume = send(
+        &rt,
+        "POST",
+        &format!("/chats/{cli_id}/inputs?chat_origin=web"),
+        "alice",
+        Some(json!({"text":"must not resume"})),
+    )
+    .await;
+    assert_eq!(hidden_cli_resume.status(), StatusCode::NOT_FOUND);
+    let inputs_after_mismatch: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_inputs WHERE session_id=$1")
+            .bind(cli_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inputs_after_mismatch, inputs_before_mismatch);
+
+    let cli_resume = send(
+        &rt,
+        "POST",
+        &format!("/chats/{cli_id}/inputs?chat_origin=cli"),
+        "alice",
+        Some(json!({"text":"resume CLI history"})),
+    )
+    .await;
+    assert_eq!(cli_resume.status(), StatusCode::CREATED);
+    let resumed = json_body(cli_resume).await;
+    assert_eq!(resumed["message"], "Input accepted");
+    assert_eq!(resumed["data"]["session_id"], cli_id);
+    assert_ne!(resumed["data"]["input_id"], cli["data"]["input_id"]);
+    let inputs_after_resume: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_inputs WHERE session_id=$1")
+            .bind(cli_id.parse::<Uuid>().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inputs_after_resume, inputs_before_mismatch + 1);
+
+    let persisted_origins: Vec<(String, String)> = sqlx::query_as(
+        "SELECT session_id::text, chat_origin::text FROM chats WHERE session_id = ANY($1)",
+    )
+    .bind(vec![
+        web_id.parse::<Uuid>().unwrap(),
+        cli_id.parse::<Uuid>().unwrap(),
+    ])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(persisted_origins.contains(&(web_id.clone(), "web".to_owned())));
+    assert!(persisted_origins.contains(&(cli_id.clone(), "cli".to_owned())));
+
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn mapped_tools_require_user_auth_and_streaming_before_start() {
     let (_log, address) = remote().await;
     let model = Arc::new(Model::default());
@@ -1107,15 +1262,15 @@ async fn permanent_and_temporary_chats_run_every_stage() {
         assert_eq!(id.get_version_num(), 7);
     }
     assert!(model.prompts.lock().unwrap()[0].contains("The secret code is 42."));
-    let (title, app): (String, String) =
-        sqlx::query_as("SELECT title, app_id FROM chats WHERE session_id=$1")
+    let (title, app, origin): (String, String, String) =
+        sqlx::query_as("SELECT title, app_id, chat_origin::text FROM chats WHERE session_id=$1")
             .bind(session)
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(
-        (title.as_str(), app.as_str()),
-        ("What is the secret code?", "cortex")
+        (title.as_str(), app.as_str(), origin.as_str()),
+        ("What is the secret code?", "cortex", "web")
     );
     let file_memory: String = sqlx::query_scalar("SELECT memory_id FROM chat_input_files")
         .fetch_one(&pool)

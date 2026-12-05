@@ -50,6 +50,7 @@ async fn relational_roundtrip_scoping_cascade_and_reversible_migration() {
         session_id: Uuid::now_v7(),
         app_id: owner.app_id.clone(),
         user_id: owner.user_id.clone(),
+        chat_origin: cortex_api::domain::models::storage::ChatOrigin::Web,
         title: "Synthetic answer".into(),
         persona_id: None,
         model_id: "cortex-t0".into(),
