@@ -14,7 +14,7 @@ fn inserted(rows: u64) -> Result<(), StorageError> {
 }
 impl Chats {
     pub async fn insert_chat(&self, c: &Chat) -> Result<(), StorageError> {
-        sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,is_pinned,created_at,updated_at,persona_id,model_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(c.session_id).bind(&c.app_id).bind(&c.user_id).bind(&c.title).bind(c.is_pinned).bind(c.created_at).bind(c.updated_at).bind(&c.persona_id).bind(&c.model_id).execute(&self.pool).await?;
+        sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,is_pinned,created_at,updated_at,persona_id,model_id,chat_origin) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(c.session_id).bind(&c.app_id).bind(&c.user_id).bind(&c.title).bind(c.is_pinned).bind(c.created_at).bind(c.updated_at).bind(&c.persona_id).bind(&c.model_id).bind(c.chat_origin).execute(&self.pool).await?;
         Ok(())
     }
     pub async fn chat(&self, s: &AppUser, id: Uuid) -> Result<Option<Chat>, StorageError> {
@@ -67,7 +67,7 @@ impl Chats {
     ) -> Result<(), StorageError> {
         let mut transaction = self.pool.begin().await?;
         if let Some(chat) = &prepared.new_chat {
-            sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,is_pinned,created_at,updated_at,persona_id,model_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(chat.session_id).bind(&chat.app_id).bind(&chat.user_id).bind(&chat.title).bind(chat.is_pinned).bind(chat.created_at).bind(chat.updated_at).bind(&chat.persona_id).bind(&chat.model_id).execute(&mut *transaction).await?;
+            sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,is_pinned,created_at,updated_at,persona_id,model_id,chat_origin) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(chat.session_id).bind(&chat.app_id).bind(&chat.user_id).bind(&chat.title).bind(chat.is_pinned).bind(chat.created_at).bind(chat.updated_at).bind(&chat.persona_id).bind(&chat.model_id).bind(chat.chat_origin).execute(&mut *transaction).await?;
         }
         let input = &prepared.input;
         let scope = &prepared.scope;
@@ -150,8 +150,12 @@ impl Chats {
                 .await?,
         )
     }
-    pub async fn list_chats(&self, user: &str) -> Result<Vec<Chat>, StorageError> {
-        Ok(sqlx::query_as("SELECT * FROM chats WHERE user_id=$1 ORDER BY is_pinned DESC,updated_at DESC,session_id DESC").bind(user).fetch_all(&self.pool).await?)
+    pub async fn list_chats(
+        &self,
+        user: &str,
+        origin: crate::domain::models::storage::ChatOrigin,
+    ) -> Result<Vec<Chat>, StorageError> {
+        Ok(sqlx::query_as("SELECT * FROM chats WHERE user_id=$1 AND chat_origin=$2 ORDER BY is_pinned DESC,updated_at DESC,session_id DESC").bind(user).bind(origin).fetch_all(&self.pool).await?)
     }
     /// Exchange and file memories of the chat (19.3).
     pub async fn exchange_memory_ids(
@@ -181,8 +185,12 @@ impl Chats {
                 .rows_affected(),
         )
     }
-    pub async fn running_chats(&self, user: &str) -> Result<Vec<Chat>, StorageError> {
-        Ok(sqlx::query_as("SELECT c.* FROM chats c WHERE c.user_id=$1 AND EXISTS(SELECT 1 FROM chat_outputs o WHERE o.session_id=c.session_id AND o.status='running') ORDER BY c.is_pinned DESC,c.updated_at DESC,c.session_id DESC").bind(user).fetch_all(&self.pool).await?)
+    pub async fn running_chats(
+        &self,
+        user: &str,
+        origin: crate::domain::models::storage::ChatOrigin,
+    ) -> Result<Vec<Chat>, StorageError> {
+        Ok(sqlx::query_as("SELECT c.* FROM chats c WHERE c.user_id=$1 AND c.chat_origin=$2 AND EXISTS(SELECT 1 FROM chat_outputs o WHERE o.session_id=c.session_id AND o.status='running') ORDER BY c.is_pinned DESC,c.updated_at DESC,c.session_id DESC").bind(user).bind(origin).fetch_all(&self.pool).await?)
     }
     pub async fn page_inputs(
         &self,

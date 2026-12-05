@@ -135,6 +135,7 @@ pub fn new_permanent(
         session_id: session,
         app_id: caller.app_id.clone(),
         user_id: caller.user_id.clone().unwrap_or_default(),
+        chat_origin: body.chat_origin,
         title,
         persona_id: body.persona_id,
         model_id,

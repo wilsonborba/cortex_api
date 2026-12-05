@@ -1,6 +1,6 @@
 use crate::domain::models::{
     events::{Memory, Source},
-    storage::{Chat, ChatInput, ChatOutput},
+    storage::{Chat, ChatInput, ChatOrigin, ChatOutput},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -9,11 +9,15 @@ use uuid::Uuid;
 pub struct PageQuery {
     pub before: Option<Uuid>,
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListQuery {
     pub status: Option<ListStatus>,
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
 }
 /// `GET /chats?status=running`: chats with a running output (10.4.4).
 #[derive(Deserialize, Clone, Copy)]

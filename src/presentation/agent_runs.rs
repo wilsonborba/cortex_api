@@ -711,6 +711,7 @@ fn start_bound_child(
         }
         let body = crate::domain::models::chat_session::NewChat {
             app_id: "cortex".into(),
+            chat_origin: crate::domain::models::storage::ChatOrigin::Cli,
             // Inherited from the trusted active parent output, never the child request.
             model_id: parent_control.model_profile(),
             text: task,
@@ -1771,6 +1772,7 @@ mod child_start_tests {
             crate::domain::models::chat_runtime::TurnRequest::New(
                 crate::domain::models::chat_session::NewChat {
                     app_id: "cortex".into(),
+                    chat_origin: crate::domain::models::storage::ChatOrigin::Cli,
                     model_id: None,
                     text: "Child task".into(),
                     file_ids: vec![],
