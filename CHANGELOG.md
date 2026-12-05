@@ -1,7 +1,7 @@
 # Changelog
 
 
-## v2.5.0 - 2026-12-04
+## v2.5.0 - 2026-12-05
 
 
 ### Bug Fixes
@@ -23,6 +23,13 @@
 - Fence progress lookup by call binding
 
 - Forward cancellation to active model calls
+
+- Request serial tool calls from the runtime
+
+
+### Chores
+
+- Prepare 2.5.0 release
 
 
 ### Features
@@ -113,6 +120,16 @@
 - Record reviewed temporary context and image content (#140)
 
 - Fold approved prism fab6dfe recovery preflight fix onto backend13 cohort
+
+- Prepare v2.4.0
+
+- Merge v2.3.0 back to development
+
+- Integrate reviewed Cortex v2.4.0
+
+- Include development integration for v2.4.0
+
+- Release v2.4.0
 
 
 ### Documentation
@@ -1059,3 +1076,5 @@
 - Finalize generic judge command lists in release/main
 
 - Issues #33 #34 #35 full calibration sweep into release/main
+
+
