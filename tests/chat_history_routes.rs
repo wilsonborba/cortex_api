@@ -353,6 +353,7 @@ async fn routes_order_page_rename_pin_and_refuse_other_users_even_admins() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(hidden_page["data"]["error_number"], 1016);
     let (status, cli_page) = call(
         &app,
         Method::GET,
