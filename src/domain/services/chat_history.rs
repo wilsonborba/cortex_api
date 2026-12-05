@@ -62,9 +62,27 @@ impl ChatHistory {
     }
     pub async fn list(&self, user: &str, query: ListQuery) -> Result<Vec<Chat>, ProcessNumber> {
         match query.status {
-            None => self.repo.list_chats(user, query.chat_origin).await,
+            None => {
+                self.repo
+                    .list_chats(
+                        user,
+                        query.chat_origin,
+                        query.top_level_only,
+                        query.remote_controlled_only,
+                    )
+                    .await
+            }
             // Temporary chats are never in SQL, so they are never listed (10.4.8).
-            Some(ListStatus::Running) => self.repo.running_chats(user, query.chat_origin).await,
+            Some(ListStatus::Running) => {
+                self.repo
+                    .running_chats(
+                        user,
+                        query.chat_origin,
+                        query.top_level_only,
+                        query.remote_controlled_only,
+                    )
+                    .await
+            }
         }
         .map_err(error)
     }

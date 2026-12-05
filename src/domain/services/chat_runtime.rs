@@ -382,7 +382,7 @@ impl Run {
                 Err(process) => return Err(process),
             }
         }
-        let (prepared, persona_id) = match turn.request.as_ref() {
+        let (mut prepared, persona_id) = match turn.request.as_ref() {
             TurnRequest::New(body) => {
                 let mut body = body.clone();
                 body.file_ids = files.iter().map(|file| file.file_id.clone()).collect();
@@ -414,6 +414,17 @@ impl Run {
                 )
             }
         };
+        if turn.is_agent_child {
+            let Some(chat) = prepared.new_chat.as_ref() else {
+                return Err(process_numbers::INVALID_DATA);
+            };
+            if prepared.scope.app_id != "cortex"
+                || chat.chat_origin != crate::domain::models::storage::ChatOrigin::Cli
+            {
+                return Err(process_numbers::INVALID_DATA);
+            }
+            prepared.is_agent_child = true;
+        }
         let recent = match &prepared.new_chat {
             Some(_) => vec![],
             None => rt
