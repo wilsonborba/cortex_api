@@ -1,8 +1,14 @@
 use std::borrow::Cow;
 
+use chrono::Utc;
 use cortex_api::{
-    dal::local::database::{self, Target},
+    dal::local::{
+        agent_runs::PostgresAgentRunStore,
+        chats::Chats,
+        database::{self, Target},
+    },
     domain::models::{chat_session::NewChat, storage::ChatOrigin},
+    domain::services::agent_runs::AgentRunStore,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
@@ -45,6 +51,32 @@ fn new_chat_origin_is_backwards_compatible_and_explicit() {
     );
 }
 
+#[test]
+fn chat_list_visibility_filters_are_opt_in_and_independent() {
+    use cortex_api::domain::models::chat_history::ListQuery;
+
+    let default: ListQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(!default.top_level_only);
+    assert!(!default.remote_controlled_only);
+
+    let remote: ListQuery = serde_json::from_value(serde_json::json!({
+        "chat_origin": "cli",
+        "top_level_only": true,
+        "remote_controlled_only": true,
+    }))
+    .unwrap();
+    assert!(remote.top_level_only);
+    assert!(remote.remote_controlled_only);
+
+    let cli_resume: ListQuery = serde_json::from_value(serde_json::json!({
+        "chat_origin": "cli",
+        "top_level_only": true,
+    }))
+    .unwrap();
+    assert!(cli_resume.top_level_only);
+    assert!(!cli_resume.remote_controlled_only);
+}
+
 #[tokio::test]
 #[ignore = "requires cortex_api_test; uses a unique temporary schema"]
 async fn migration_backfills_only_owned_typed_cli_child_bindings() {
@@ -77,12 +109,14 @@ async fn migration_backfills_only_owned_typed_cli_child_bindings() {
 
     let owner = "origin-owner";
     let child = Uuid::now_v7();
+    let root_cli = Uuid::now_v7();
     let parent = Uuid::now_v7();
     let action_chat = Uuid::now_v7();
     let cross_owner_child = Uuid::now_v7();
     let legacy = Uuid::now_v7();
     for (id, user, app) in [
         (child, owner, "cortex"),
+        (root_cli, owner, "cortex"),
         (parent, owner, "cortex"),
         (action_chat, owner, "cortex"),
         (cross_owner_child, "different-owner", "cortex"),
@@ -96,8 +130,9 @@ async fn migration_backfills_only_owned_typed_cli_child_bindings() {
     let remote_session = Uuid::now_v7();
     sqlx::query("INSERT INTO remote_cli_sessions(session_id,owner_user,device_name,platform,last_seen_at,created_at) VALUES($1,$2,'fixture','test',now(),now())")
         .bind(remote_session).bind(owner).execute(&pool).await.unwrap();
+    let child_id = Uuid::now_v7();
     sqlx::query("INSERT INTO remote_cli_children(session_id,child_id,parent_run_id,parent_chat_session_id,parent_output_id,parent_call_id,child_chat_session_id,child_output_id,role,task,budget_tokens,depth,status,created_at,updated_at) VALUES($1,$2,'run-fixture',$3,$4,$5,$6,$7,'assistant','child task',128,1,'completed',now(),now())")
-        .bind(remote_session).bind(Uuid::now_v7()).bind(parent).bind(parent_output).bind(Uuid::now_v7()).bind(child).bind(child_output).execute(&pool).await.unwrap();
+        .bind(remote_session).bind(child_id).bind(parent).bind(parent_output).bind(Uuid::now_v7()).bind(child).bind(child_output).execute(&pool).await.unwrap();
     let foreign_session = Uuid::now_v7();
     sqlx::query("INSERT INTO remote_cli_sessions(session_id,owner_user,device_name,platform,last_seen_at,created_at) VALUES($1,'other-owner','fixture','test',now(),now())")
         .bind(foreign_session).execute(&pool).await.unwrap();
@@ -112,11 +147,89 @@ async fn migration_backfills_only_owned_typed_cli_child_bindings() {
         .bind(remote_session).bind(action_output.to_string()).execute(&pool).await.unwrap();
 
     all.run(&pool).await.unwrap();
+    sqlx::query("UPDATE chats SET chat_origin='cli' WHERE session_id=$1")
+        .bind(root_cli)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(stored_origin(&pool, child).await, "cli");
     assert_eq!(stored_origin(&pool, parent).await, "web");
     assert_eq!(stored_origin(&pool, action_chat).await, "web");
     assert_eq!(stored_origin(&pool, cross_owner_child).await, "web");
     assert_eq!(stored_origin(&pool, legacy).await, "web");
+    let child_classification: bool =
+        sqlx::query_scalar("SELECT is_agent_child FROM chats WHERE session_id=$1")
+            .bind(child)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(child_classification);
+    let root_classification: bool =
+        sqlx::query_scalar("SELECT is_agent_child FROM chats WHERE session_id=$1")
+            .bind(root_cli)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!root_classification);
+    sqlx::query("UPDATE chats SET is_agent_child=false WHERE session_id=$1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    PostgresAgentRunStore::new(pool.clone())
+        .bind_child_output(
+            owner,
+            remote_session,
+            child_id,
+            child,
+            child_output,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let marked_by_typed_binding: bool =
+        sqlx::query_scalar("SELECT is_agent_child FROM chats WHERE session_id=$1")
+            .bind(child)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(marked_by_typed_binding);
+
+    sqlx::query("DELETE FROM remote_cli_sessions WHERE session_id=$1")
+        .bind(remote_session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let child_survives_session_cleanup: bool =
+        sqlx::query_scalar("SELECT is_agent_child FROM chats WHERE session_id=$1")
+            .bind(child)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(child_survives_session_cleanup);
+    let chats = Chats { pool: pool.clone() };
+    let all_cli = chats
+        .list_chats(
+            owner,
+            cortex_api::domain::models::storage::ChatOrigin::Cli,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(all_cli.iter().any(|chat| chat.session_id == child));
+    assert!(all_cli.iter().any(|chat| chat.session_id == root_cli));
+    let top_level_cli = chats
+        .list_chats(
+            owner,
+            cortex_api::domain::models::storage::ChatOrigin::Cli,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!top_level_cli.iter().any(|chat| chat.session_id == child));
+    assert!(top_level_cli.iter().any(|chat| chat.session_id == root_cli));
 
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

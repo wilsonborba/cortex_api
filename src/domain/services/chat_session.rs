@@ -79,6 +79,7 @@ pub(crate) fn prepare(
     };
     Ok(PreparedInput {
         new_chat: None,
+        is_agent_child: false,
         scope,
         input: ChatInput {
             input_id,

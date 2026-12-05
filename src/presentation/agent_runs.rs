@@ -733,6 +733,7 @@ fn start_bound_child(
         inherit_parent_workspace_context(&mut turn, &parent_control);
         turn.tools_enabled = true;
         turn.tools_protocol_v2 = true;
+        turn.is_agent_child = true;
         turn.token_budget = Some(token_budget.clone());
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut finished = runtime.start(turn, Some(events_tx));
@@ -1035,6 +1036,7 @@ fn map_remote_error(error: RemoteCliError) -> Response {
         RemoteCliError::NotFound => (StatusCode::NOT_FOUND, p::REMOTE_SESSION_NOT_FOUND),
         RemoteCliError::Forbidden => (StatusCode::FORBIDDEN, p::REMOTE_SESSION_FORBIDDEN),
         RemoteCliError::AlreadyAnswered => (StatusCode::CONFLICT, p::REMOTE_APPROVAL_ANSWERED),
+        RemoteCliError::BindingConflict => (StatusCode::CONFLICT, p::REMOTE_CHAT_BINDING_CONFLICT),
         RemoteCliError::BadRequest(_) => (StatusCode::BAD_REQUEST, p::INVALID_DATA),
         RemoteCliError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, p::REMOTE_CLI_UNAVAILABLE),
     };
