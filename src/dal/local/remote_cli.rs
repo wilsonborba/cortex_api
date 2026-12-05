@@ -78,6 +78,7 @@ struct EventPayloadFields {
     command_id: Option<i64>,
     status: Option<String>,
     command_catalog: Option<serde_json::Value>,
+    command_result: Option<serde_json::Value>,
 }
 
 fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_json::Value {
@@ -97,6 +98,9 @@ fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_js
                 }
                 if let Some(status) = f.status {
                     map.insert("status".into(), serde_json::Value::String(status));
+                }
+                if let Some(result) = f.command_result {
+                    map.insert("command_result".into(), result);
                 }
             }
             if stage.as_deref() == Some("cli_commands_v1")
@@ -945,6 +949,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let command_id = json_opt_i64(payload, "command_id");
             let status = json_opt_str(payload, "status");
             let command_catalog = payload.get("command_catalog").cloned();
+            let command_result = payload.get("command_result").cloned();
 
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = approval_id
@@ -992,8 +997,8 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 "INSERT INTO remote_cli_events (
                     session_id, seq, kind, turn_id, message_text, stage,
                     approval_id, action_text, approved, file_id, artifact_name,
-                    content_type, command_id, status, command_catalog, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+                    content_type, command_id, status, command_catalog, command_result, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
             )
             .bind(sid)
             .bind(new_ctrl_seq)
@@ -1010,6 +1015,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .bind(command_id)
             .bind(&status)
             .bind(&command_catalog)
+            .bind(&command_result)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -1034,6 +1040,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         command_id,
                         status,
                         command_catalog,
+                        command_result,
                     },
                 ),
                 created_at_ms: now_ms,
@@ -1377,7 +1384,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let rows = sqlx::query(
                 "SELECT seq, kind, turn_id, message_text, stage, approval_id, action_text,
                         approved, file_id, artifact_name, content_type, command_id, status,
-                        command_catalog, created_at
+                        command_catalog, command_result, created_at
                  FROM remote_cli_events
                  WHERE session_id = $1 AND seq > $2
                  ORDER BY seq ASC",
@@ -1438,6 +1445,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                             .map_err(|_| RemoteCliError::Unavailable)?,
                         command_catalog: row
                             .try_get("command_catalog")
+                            .map_err(|_| RemoteCliError::Unavailable)?,
+                        command_result: row
+                            .try_get("command_result")
                             .map_err(|_| RemoteCliError::Unavailable)?,
                     },
                 );

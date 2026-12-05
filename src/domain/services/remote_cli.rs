@@ -42,6 +42,10 @@ const MAX_CLI_COMMANDS: usize = 16;
 const MAX_CLI_COMMAND_NAME_BYTES: usize = 33;
 const MAX_CLI_COMMAND_DESCRIPTION_BYTES: usize = 256;
 const MAX_CLI_PROGRESS_MESSAGE_BYTES: usize = 256;
+const MAX_CLI_COMMAND_RESULT_TEXT_BYTES: usize = 16 * 1024;
+// JSON may escape each accepted newline/tab with one extra byte; allow that
+// bounded encoding overhead plus the fixed event envelope.
+const MAX_CLI_COMMAND_RESULT_PAYLOAD_BYTES: usize = 2 * MAX_CLI_COMMAND_RESULT_TEXT_BYTES + 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +60,13 @@ pub struct CliCommandDescriptor {
     pub name: String,
     pub description: String,
     pub remote_safe: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CliCommandResult {
+    pub version: u8,
+    pub text: String,
 }
 
 fn bad_progress(message: &str) -> RemoteCliError {
@@ -97,8 +108,10 @@ pub fn validate_cli_progress_payload(
 ) -> Result<(), RemoteCliError> {
     let stage = payload.get("stage").and_then(serde_json::Value::as_str);
     let has_catalog = payload.get("command_catalog").is_some();
+    let has_command_result = payload.get("command_result").is_some();
     if kind != RemoteEventKind::Progress {
         return if has_catalog
+            || has_command_result
             || matches!(stage, Some(CLI_COMMANDS_STAGE | CLI_COMMAND_RESULT_STAGE))
         {
             Err(bad_progress("typed command data requires a progress event"))
@@ -149,7 +162,14 @@ pub fn validate_cli_progress_payload(
         Some(CLI_COMMAND_RESULT_STAGE) => {
             reject_unknown_progress_fields(
                 payload,
-                &["stage", "message", "command_id", "status", "turn_id"],
+                &[
+                    "stage",
+                    "message",
+                    "command_id",
+                    "status",
+                    "turn_id",
+                    "command_result",
+                ],
             )?;
             if has_catalog {
                 return Err(bad_progress("command result cannot include a catalog"));
@@ -174,10 +194,33 @@ pub fn validate_cli_progress_payload(
             {
                 return Err(bad_progress("command result is invalid"));
             }
+            if let Some(value) = payload.get("command_result") {
+                if serde_json::to_vec(payload)
+                    .map_err(|_| bad_progress("command_result is invalid"))?
+                    .len()
+                    > MAX_CLI_COMMAND_RESULT_PAYLOAD_BYTES
+                {
+                    return Err(bad_progress("command_result payload is too large"));
+                }
+                let result: CliCommandResult = serde_json::from_value(value.clone())
+                    .map_err(|_| bad_progress("command_result is invalid"))?;
+                if result.version != 1
+                    || result.text.trim().is_empty()
+                    || result.text.len() > MAX_CLI_COMMAND_RESULT_TEXT_BYTES
+                    || result.text.chars().any(|character| {
+                        character.is_control() && !matches!(character, '\n' | '\t')
+                    })
+                {
+                    return Err(bad_progress("command_result version or text is invalid"));
+                }
+            }
             Ok(())
         }
         _ if has_catalog => Err(bad_progress(
             "command_catalog is allowed only in the command catalog stage",
+        )),
+        _ if has_command_result => Err(bad_progress(
+            "command_result is allowed only in the command result stage",
         )),
         _ => Ok(()),
     }
@@ -871,6 +914,25 @@ mod local_session_tests {
         }
         let invalid_id = serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":0,"status":"failed"});
         assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &invalid_id).is_err());
+
+        let full_result = serde_json::json!({
+            "stage": CLI_COMMAND_RESULT_STAGE,
+            "message": "Command completed",
+            "command_id": 1,
+            "status": "completed",
+            "command_result": {"version": 1, "text": "Model list:\n• local\tready"}
+        });
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &full_result).is_ok());
+        for malformed in [
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":"completed","command_result":{"version":2,"text":"ok"}}),
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":"completed","command_result":{"version":1,"text":"  "}}),
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":"completed","command_result":{"version":1,"text":"bad\u{0001}control"}}),
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":"completed","command_result":{"version":1,"text":"x".repeat(MAX_CLI_COMMAND_RESULT_TEXT_BYTES + 1)}}),
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":"completed","command_result":{"version":1,"text":"ok","truncated":true}}),
+            serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"two\nlines","command_id":1,"status":"completed"}),
+        ] {
+            assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &malformed).is_err());
+        }
 
         let too_many = serde_json::json!({
             "stage": CLI_COMMANDS_STAGE,

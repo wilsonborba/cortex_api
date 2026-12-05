@@ -2144,12 +2144,18 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
             .await
             .unwrap();
         for (command, status) in [(&second, "completed"), (&first, "failed")] {
-            let result = json!({
+            let mut result = json!({
                 "stage":"cli_command_result_v1",
                 "message":format!("Command {status}"),
                 "command_id":command.id,
                 "status":status
             });
+            if status == "completed" {
+                result["command_result"] = json!({
+                    "version": 1,
+                    "text": "Available models:\n• local-small\tready\nUse /model <id> to select."
+                });
+            }
             store
                 .post_cli_event(
                     &alice.session_id,
@@ -2189,8 +2195,16 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
         assert_eq!(replay[0].payload["command_catalog"], catalog["command_catalog"]);
         assert_eq!(replay[1].payload["command_id"], second.id);
         assert_eq!(replay[1].payload["status"], "completed");
+        assert_eq!(
+            replay[1].payload["command_result"],
+            json!({
+                "version": 1,
+                "text": "Available models:\n• local-small\tready\nUse /model <id> to select."
+            })
+        );
         assert_eq!(replay[2].payload["command_id"], first.id);
         assert_eq!(replay[2].payload["status"], "failed");
+        assert!(replay[2].payload.get("command_result").is_none());
 
         let persisted: serde_json::Value = sqlx::query_scalar(
             "SELECT command_catalog FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_commands_v1'",
@@ -2200,14 +2214,27 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
         .await
         .unwrap();
         assert_eq!(persisted, catalog["command_catalog"]);
-        let result_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-            "SELECT command_id, status FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_command_result_v1' ORDER BY seq",
+        let result_rows: Vec<(i64, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT command_id, status, command_result FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_command_result_v1' ORDER BY seq",
         )
         .bind(Uuid::parse_str(&alice.session_id).unwrap())
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(result_rows, vec![(second.id as i64, Some("completed".into())), (first.id as i64, Some("failed".into()))]);
+        assert_eq!(
+            result_rows,
+            vec![
+                (
+                    second.id as i64,
+                    Some("completed".into()),
+                    Some(json!({
+                        "version": 1,
+                        "text": "Available models:\n• local-small\tready\nUse /model <id> to select."
+                    }))
+                ),
+                (first.id as i64, Some("failed".into()), None)
+            ]
+        );
     }
     .await;
     pool.close().await;
