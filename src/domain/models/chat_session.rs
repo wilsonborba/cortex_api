@@ -101,6 +101,8 @@ pub struct SessionFile {
 #[derive(Clone)]
 pub struct PreparedInput {
     pub new_chat: Option<Chat>,
+    /// Trusted internal classification. Never populated from request JSON.
+    pub(crate) is_agent_child: bool,
     pub scope: AppUser,
     pub input: ChatInput,
     pub output: ChatOutput,

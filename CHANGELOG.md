@@ -1,6 +1,14 @@
 # Changelog
 
 
+## v2.7.0 - 2026-12-06
+
+
+### Features
+
+- Bind Remote sessions to canonical CLI chat history
+- Persist Remote transcript progress and sharing state
+
 ## v2.6.1 - 2026-12-05
 
 

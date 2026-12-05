@@ -18,6 +18,10 @@ pub struct ListQuery {
     pub status: Option<ListStatus>,
     #[serde(default)]
     pub chat_origin: ChatOrigin,
+    #[serde(default)]
+    pub top_level_only: bool,
+    #[serde(default)]
+    pub remote_controlled_only: bool,
 }
 /// `GET /chats?status=running`: chats with a running output (10.4.4).
 #[derive(Deserialize, Clone, Copy)]

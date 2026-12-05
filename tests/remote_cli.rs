@@ -1617,6 +1617,46 @@ async fn bound_child_parent_cancel_waits_for_real_chat_runtime_provider_stop() {
         .await
         .unwrap()
         .unwrap();
+    let accepted_child_chat: Uuid =
+        sqlx::query_scalar("SELECT session_id FROM chat_outputs WHERE output_id = $1")
+            .bind(provider_output)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let accepted_child_marker: bool =
+        sqlx::query_scalar("SELECT is_agent_child FROM chats WHERE session_id = $1")
+            .bind(accepted_child_chat)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        accepted_child_marker,
+        "trusted child classification commits with accepted chat before its binding callback"
+    );
+    let child_in_default_cli_list: bool = Chats { pool: pool.clone() }
+        .list_chats(
+            "owner",
+            cortex_api::domain::models::storage::ChatOrigin::Cli,
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|chat| chat.session_id == accepted_child_chat);
+    let child_in_top_level_cli_list: bool = Chats { pool: pool.clone() }
+        .list_chats(
+            "owner",
+            cortex_api::domain::models::storage::ChatOrigin::Cli,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|chat| chat.session_id == accepted_child_chat);
+    assert!(child_in_default_cli_list);
+    assert!(!child_in_top_level_cli_list);
     let child_output = tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
         .await
         .unwrap()
@@ -2143,6 +2183,65 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
             )
             .await
             .unwrap();
+        let output_id = Uuid::now_v7();
+        let accepted_prompt = json!({
+            "event":"stage",
+            "message":"Accepted",
+            "stage":"accept",
+            "status":"started",
+            "expected_ms":null,
+            "command_id":first.id,
+            "turn_id":output_id.to_string(),
+        });
+        store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &accepted_prompt,
+                None,
+                15,
+                60_000,
+            )
+            .await
+            .unwrap();
+        let step = json!({
+            "event":"step",
+            "message":"Reading file",
+            "step":"file.read.page",
+            "progress":[3,10],
+            "elapsed_ms":400,
+            "turn_id":output_id.to_string(),
+        });
+        store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &step,
+                None,
+                15,
+                60_000,
+            )
+            .await
+            .unwrap();
+        let notice = json!({
+            "event":"notice",
+            "notice_number":2089,
+            "turn_id":output_id.to_string(),
+        });
+        store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &notice,
+                None,
+                15,
+                60_000,
+            )
+            .await
+            .unwrap();
         for (command, status) in [(&second, "completed"), (&first, "failed")] {
             let mut result = json!({
                 "stage":"cli_command_result_v1",
@@ -2169,6 +2268,23 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
                 .await
                 .unwrap();
         }
+        let cancel = store
+            .cancel_turn(&alice.session_id, "alice", Some(&output_id.to_string()), 16, 10_000, 60_000)
+            .await
+            .unwrap();
+        let cancel_ack = json!({"command_id":cancel.id,"status":"cancel_pending"});
+        store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &cancel_ack,
+                None,
+                17,
+                60_000,
+            )
+            .await
+            .unwrap();
         let cross_session_result = json!({
             "stage":"cli_command_result_v1",
             "message":"wrong session",
@@ -2191,20 +2307,26 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
         ));
 
         let replay = store.ctrl_events_since(&alice.session_id, "alice", 0).await.unwrap();
-        assert_eq!(replay.len(), 3);
+        assert_eq!(replay.len(), 8);
         assert_eq!(replay[0].payload["command_catalog"], catalog["command_catalog"]);
-        assert_eq!(replay[1].payload["command_id"], second.id);
-        assert_eq!(replay[1].payload["status"], "completed");
+        assert_eq!(replay[1].payload, accepted_prompt);
+        assert_eq!(replay[2].payload, step);
+        assert_eq!(replay[3].payload, notice);
+        assert_eq!(replay[4].payload["command_id"], second.id);
+        assert_eq!(replay[4].payload["status"], "completed");
         assert_eq!(
-            replay[1].payload["command_result"],
+            replay[4].payload["command_result"],
             json!({
                 "version": 1,
                 "text": "Available models:\n• local-small\tready\nUse /model <id> to select."
             })
         );
-        assert_eq!(replay[2].payload["command_id"], first.id);
-        assert_eq!(replay[2].payload["status"], "failed");
-        assert!(replay[2].payload.get("command_result").is_none());
+        assert_eq!(replay[5].payload["command_id"], first.id);
+        assert_eq!(replay[5].payload["status"], "failed");
+        assert!(replay[5].payload.get("command_result").is_none());
+        assert_eq!(replay[6].kind, RemoteEventKind::Cancel);
+        assert_eq!(replay[6].payload["turn_id"], output_id.to_string());
+        assert_eq!(replay[7].payload, cancel_ack);
 
         let persisted: serde_json::Value = sqlx::query_scalar(
             "SELECT command_catalog FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_commands_v1'",
@@ -2242,4 +2364,377 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
         .execute(&admin)
         .await;
     drop_result.unwrap();
+}
+
+#[tokio::test]
+async fn remote_cli_chat_binding_is_owner_origin_cas_and_running_output_safe() {
+    dotenvy::dotenv().ok();
+    if std::env::var_os("CORTEX_TEST_DATABASE_URL").is_none() {
+        eprintln!(
+            "Skipping Remote chat-binding PostgreSQL test: CORTEX_TEST_DATABASE_URL is not set"
+        );
+        return;
+    }
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_remote_chat_binding_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    async fn insert_chat(pool: &sqlx::PgPool, id: Uuid, owner: &str, origin: &str, running: bool) {
+        sqlx::query(
+            "INSERT INTO chats(session_id, app_id, user_id, title, is_pinned, created_at,
+                               updated_at, persona_id, model_id, chat_origin)
+             VALUES ($1, 'cortex', $2, 'test', false, now(), now(), NULL, 'cortex-t0', $3::chat_origin)",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(origin)
+        .execute(pool)
+        .await
+        .unwrap();
+        if running {
+            let input = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO chat_inputs(input_id, session_id, text, needs_web, web_mode,
+                                         use_memory, memory_topic, thinking, created_at, model_id)
+                 VALUES ($1, $2, 'input', false, 'fast', false, NULL, false, now(), 'cortex-t0')",
+            )
+            .bind(input)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO chat_outputs(output_id, input_id, session_id, status, text, created_at)
+                 VALUES ($1, $2, $3, 'running', '', now())",
+            )
+            .bind(Uuid::now_v7())
+            .bind(input)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let alice_chat_a = Uuid::now_v7();
+        let alice_chat_b = Uuid::now_v7();
+        let alice_unshared_chat = Uuid::now_v7();
+        let alice_running_chat = Uuid::now_v7();
+        let alice_web_chat = Uuid::now_v7();
+        let bob_chat = Uuid::now_v7();
+        insert_chat(&pool, alice_chat_a, "alice", "cli", true).await;
+        insert_chat(&pool, alice_chat_b, "alice", "cli", false).await;
+        insert_chat(&pool, alice_unshared_chat, "alice", "cli", false).await;
+        insert_chat(&pool, alice_running_chat, "alice", "cli", true).await;
+        insert_chat(&pool, alice_web_chat, "alice", "web", false).await;
+        insert_chat(&pool, bob_chat, "bob", "cli", false).await;
+
+        let store = PostgresRemoteCliStore::new(pool.clone());
+        let alice = store
+            .register("alice", "phone", "android", true, 1, 60_000)
+            .await
+            .unwrap();
+        let initial = store
+            .bind_chat(&alice.session_id, "alice", alice_chat_a, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            initial
+                .chat_session_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            Some(alice_chat_a)
+        );
+        let shared_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT remote_shared_at FROM chats WHERE session_id = $1")
+                .bind(alice_chat_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            shared_at.is_some(),
+            "an explicit authorized bind is durable sharing"
+        );
+        let never_shared_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT remote_shared_at FROM chats WHERE session_id = $1")
+                .bind(alice_unshared_chat)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            never_shared_at.is_none(),
+            "CLI origin alone does not share a chat"
+        );
+
+        let idempotent = store
+            .bind_chat(&alice.session_id, "alice", alice_chat_a, None)
+            .await
+            .unwrap();
+        assert_eq!(idempotent.chat_session_id, initial.chat_session_id);
+        assert!(matches!(
+            store
+                .bind_chat(&alice.session_id, "alice", alice_chat_b, None)
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::BindingConflict)
+        ));
+        assert!(matches!(
+            store
+                .bind_chat(
+                    &alice.session_id,
+                    "alice",
+                    alice_web_chat,
+                    Some(alice_chat_a)
+                )
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::NotFound)
+        ));
+        assert!(matches!(
+            store
+                .bind_chat(&alice.session_id, "alice", bob_chat, Some(alice_chat_a))
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::NotFound)
+        ));
+        assert!(matches!(
+            store
+                .bind_chat(&alice.session_id, "bob", alice_chat_b, Some(alice_chat_a))
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::Forbidden)
+        ));
+        let web_shared_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT remote_shared_at FROM chats WHERE session_id = $1")
+                .bind(alice_web_chat)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            web_shared_at.is_none(),
+            "wrong-origin targets are never shared"
+        );
+        let foreign_shared_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT remote_shared_at FROM chats WHERE session_id = $1")
+                .bind(bob_chat)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            foreign_shared_at.is_none(),
+            "foreign targets are never shared"
+        );
+
+        assert!(matches!(
+            store
+                .bind_chat(&alice.session_id, "alice", alice_chat_b, Some(alice_chat_a))
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::BindingConflict)
+        ));
+        sqlx::query("UPDATE chat_outputs SET status = 'done' WHERE session_id = $1")
+            .bind(alice_chat_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let switched = store
+            .bind_chat(&alice.session_id, "alice", alice_chat_b, Some(alice_chat_a))
+            .await
+            .unwrap();
+        assert_eq!(
+            switched
+                .chat_session_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            Some(alice_chat_b)
+        );
+
+        // A normal accepted-input transaction locks chats before inserting
+        // its running output. A binding switch must wait for that transaction
+        // and then reject while the output is still running.
+        let accepting_chat = Uuid::now_v7();
+        let replacement_chat = Uuid::now_v7();
+        insert_chat(&pool, accepting_chat, "alice", "cli", false).await;
+        insert_chat(&pool, replacement_chat, "alice", "cli", false).await;
+        let accepting_session = store
+            .register("alice", "acceptance phone", "android", true, 4, 60_000)
+            .await
+            .unwrap();
+        store
+            .bind_chat(&accepting_session.session_id, "alice", accepting_chat, None)
+            .await
+            .unwrap();
+        let input_id = Uuid::now_v7();
+        let output_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO chat_inputs(input_id, session_id, text, needs_web, web_mode,
+                                     use_memory, memory_topic, thinking, created_at, model_id)
+             VALUES ($1, $2, 'input', false, 'fast', false, NULL, false, now(), 'cortex-t0')",
+        )
+        .bind(input_id)
+        .bind(accepting_chat)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut accepting = pool.begin().await.unwrap();
+        sqlx::query("UPDATE chats SET updated_at = now() WHERE session_id = $1")
+            .bind(accepting_chat)
+            .execute(&mut *accepting)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_outputs(output_id, input_id, session_id, status, text, created_at)
+             VALUES ($1, $2, $3, 'running', '', now())",
+        )
+        .bind(output_id)
+        .bind(input_id)
+        .bind(accepting_chat)
+        .execute(&mut *accepting)
+        .await
+        .unwrap();
+        let binding_store = store.clone();
+        let binding_session_id = accepting_session.session_id.clone();
+        let pending_binding = tokio::spawn(async move {
+            binding_store
+                .bind_chat(
+                    &binding_session_id,
+                    "alice",
+                    replacement_chat,
+                    Some(accepting_chat),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!pending_binding.is_finished());
+        accepting.commit().await.unwrap();
+        assert!(matches!(
+            pending_binding.await.unwrap(),
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::BindingConflict)
+        ));
+
+        // Chat deletion takes the chat row before its FK SET NULL updates the
+        // Remote session. Binding follows that same lock order and sees the
+        // cleared CAS value instead of deadlocking or restoring a deleted FK.
+        let deleting_chat = Uuid::now_v7();
+        let deletion_target = Uuid::now_v7();
+        insert_chat(&pool, deleting_chat, "alice", "cli", false).await;
+        insert_chat(&pool, deletion_target, "alice", "cli", false).await;
+        let deleting_session = store
+            .register("alice", "deletion phone", "android", true, 5, 60_000)
+            .await
+            .unwrap();
+        store
+            .bind_chat(&deleting_session.session_id, "alice", deleting_chat, None)
+            .await
+            .unwrap();
+        let mut deleting = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM chats WHERE session_id = $1")
+            .bind(deleting_chat)
+            .execute(&mut *deleting)
+            .await
+            .unwrap();
+        let binding_store = store.clone();
+        let binding_session_id = deleting_session.session_id.clone();
+        let pending_deletion_binding = tokio::spawn(async move {
+            binding_store
+                .bind_chat(
+                    &binding_session_id,
+                    "alice",
+                    deletion_target,
+                    Some(deleting_chat),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!pending_deletion_binding.is_finished());
+        deleting.commit().await.unwrap();
+        assert!(matches!(
+            pending_deletion_binding.await.unwrap(),
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::BindingConflict)
+        ));
+
+        let first_bind_to_running = store
+            .register("alice", "second phone", "android", true, 2, 60_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .bind_chat(
+                    &first_bind_to_running.session_id,
+                    "alice",
+                    alice_running_chat,
+                    None,
+                )
+                .await
+                .unwrap()
+                .chat_session_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            Some(alice_running_chat)
+        );
+
+        sqlx::query("DELETE FROM chats WHERE session_id = $1")
+            .bind(alice_chat_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = store.list_sessions("alice", 3, 60_000).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|session| session.session_id == alice.session_id)
+                .unwrap()
+                .chat_session_id,
+            None
+        );
+
+        let shared_rows = Chats { pool: pool.clone() }
+            .list_chats(
+                "alice",
+                cortex_api::domain::models::storage::ChatOrigin::Cli,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            shared_rows
+                .iter()
+                .any(|chat| chat.session_id == alice_chat_a)
+        );
+        assert!(
+            !shared_rows
+                .iter()
+                .any(|chat| chat.session_id == alice_unshared_chat)
+        );
+        store.unregister(&alice.session_id, "alice").await.unwrap();
+        let retained_shared_rows = Chats { pool: pool.clone() }
+            .list_chats(
+                "alice",
+                cortex_api::domain::models::storage::ChatOrigin::Cli,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            retained_shared_rows
+                .iter()
+                .any(|chat| chat.session_id == alice_chat_a)
+        );
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }

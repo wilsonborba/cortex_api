@@ -264,6 +264,10 @@ pub const AUDIO_NO_SPEECH: ProcessNumber = ProcessNumber {
     number: 1063,
     message: "No speech could be detected in the audio",
 };
+pub const REMOTE_CHAT_BINDING_CONFLICT: ProcessNumber = ProcessNumber {
+    number: 1064,
+    message: "The Remote conversation binding changed; refresh and retry",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -329,6 +333,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     TOOL_TURN_TIMEOUT,
     TOOL_IDLE_TIMEOUT,
     AUDIO_NO_SPEECH,
+    REMOTE_CHAT_BINDING_CONFLICT,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {

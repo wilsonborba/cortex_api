@@ -6,13 +6,14 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 use crate::core::process_numbers;
 use crate::domain::services::remote_cli::{
@@ -32,13 +33,39 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod register_compatibility_tests {
-    use super::RegisterReq;
+    use super::{BindChatReq, RegisterReq};
+    use uuid::Uuid;
 
     #[test]
     fn omitted_phone_control_keeps_legacy_phone_session_behavior() {
         let request: RegisterReq =
             serde_json::from_str(r#"{"device_name":"legacy","platform":"linux"}"#).unwrap();
         assert!(request.phone_control);
+    }
+
+    #[test]
+    fn chat_binding_requires_an_explicit_nullable_cas_value_and_rejects_extra_fields() {
+        let target = Uuid::now_v7();
+        assert!(
+            serde_json::from_value::<BindChatReq>(serde_json::json!({
+                "chat_session_id": target,
+            }))
+            .is_err()
+        );
+        let first: BindChatReq = serde_json::from_value(serde_json::json!({
+            "chat_session_id": target,
+            "expected_chat_session_id": null,
+        }))
+        .unwrap();
+        assert_eq!(first.expected_chat_session_id, serde_json::Value::Null);
+        assert!(
+            serde_json::from_value::<BindChatReq>(serde_json::json!({
+                "chat_session_id": target,
+                "expected_chat_session_id": null,
+                "owner_user": "alice",
+            }))
+            .is_err()
+        );
     }
 }
 
@@ -55,6 +82,10 @@ fn map_err(err: RemoteCliError) -> Response {
         RemoteCliError::AlreadyAnswered => response::error(
             StatusCode::CONFLICT,
             process_numbers::REMOTE_APPROVAL_ANSWERED,
+        ),
+        RemoteCliError::BindingConflict => response::error(
+            StatusCode::CONFLICT,
+            process_numbers::REMOTE_CHAT_BINDING_CONFLICT,
         ),
         RemoteCliError::BadRequest(_) => {
             response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA)
@@ -103,6 +134,15 @@ pub struct CancelReq {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindChatReq {
+    pub chat_session_id: Uuid,
+    // JSON Value is deliberate: unlike Option<Uuid>, it lets us distinguish
+    // a required explicit null (first binding) from an omitted CAS field.
+    pub expected_chat_session_id: serde_json::Value,
+}
+
+#[derive(Deserialize)]
 pub struct CursorQuery {
     pub cursor: Option<u64>,
     pub after: Option<u64>,
@@ -126,6 +166,7 @@ pub fn routes(service: RemoteCliService) -> Router {
         )
         .route("/remote/sessions/{id}", delete(unregister_session))
         .route("/remote/sessions/{id}/heartbeat", post(heartbeat_session))
+        .route("/remote/sessions/{id}/chat", put(bind_chat))
         .route("/remote/sessions/{id}/commands", get(cli_commands_sse))
         .route(
             "/remote/sessions/{id}/events",
@@ -172,6 +213,37 @@ async fn heartbeat_session(
     match svc.heartbeat(&id, &user, now_ms()).await {
         Ok(view) => Envelope::new("Remote session heartbeat accepted", view).into_response(),
         Err(e) => map_err(e),
+    }
+}
+
+async fn bind_chat(
+    State(svc): State<RemoteCliService>,
+    UserId(user): UserId,
+    Path(id): Path<String>,
+    Json(req): Json<BindChatReq>,
+) -> Response {
+    let expected = match req.expected_chat_session_id {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(value) => match Uuid::parse_str(&value) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return map_err(RemoteCliError::BadRequest(
+                    "expected_chat_session_id must be a UUID or null".into(),
+                ));
+            }
+        },
+        _ => {
+            return map_err(RemoteCliError::BadRequest(
+                "expected_chat_session_id must be a UUID or null".into(),
+            ));
+        }
+    };
+    match svc
+        .bind_chat(&id, &user, req.chat_session_id, expected, now_ms())
+        .await
+    {
+        Ok(view) => Envelope::new("Remote conversation binding updated", view).into_response(),
+        Err(error) => map_err(error),
     }
 }
 
