@@ -1,6 +1,19 @@
 # Changelog
 
 
+## v2.5.1 - 2026-12-05
+
+
+### Bug Fixes
+
+- Give permanent attachment saves a dedicated deadline
+
+
+### Chores
+
+- Synchronize Cortex API 2.5.0 release
+
+
 ## v2.5.0 - 2026-12-05
 
 
