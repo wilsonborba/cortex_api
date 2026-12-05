@@ -2,7 +2,10 @@ use crate::{
     core::process_numbers,
     domain::{
         models::{extraction::DocumentFile, files::Upload},
-        services::files::FileProxy,
+        services::{
+            events::channel,
+            files::{FileProxy, is_audio},
+        },
     },
     presentation::{
         identity::CallerContext,
@@ -23,6 +26,10 @@ pub fn router(state: FileProxy) -> Router {
     let limit = state.config.file_bytes + state.config.file_form_overhead;
     Router::new()
         .route("/files", post(upload).layer(DefaultBodyLimit::max(limit)))
+        .route(
+            "/voice/transcriptions",
+            post(transcribe).layer(DefaultBodyLimit::max(limit)),
+        )
         .route("/files/{file_id}/content", get(download))
         .with_state(state)
 }
@@ -32,6 +39,28 @@ fn status(process: process_numbers::ProcessNumber) -> StatusCode {
         n if n == process_numbers::FILE_NOT_FOUND.number => StatusCode::NOT_FOUND,
         n if n == process_numbers::MEMORY_LOAD_FAILED.number
             || n == process_numbers::TEMPORARY_UNAVAILABLE.number =>
+        {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+fn transcription_status(process: process_numbers::ProcessNumber) -> StatusCode {
+    match process.number {
+        n if n == process_numbers::AUDIO_LIMIT.number || n == process_numbers::FILE_SIZE.number => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        n if n == process_numbers::WRONG_CONTENT_TYPE.number
+            || n == process_numbers::FILE_TYPE.number =>
+        {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        }
+        n if n == process_numbers::AUDIO_NO_SPEECH.number => StatusCode::UNPROCESSABLE_ENTITY,
+        n if n == process_numbers::AUDIO_FAILED.number
+            || n == process_numbers::HEAVY_LOAD.number
+            || n == process_numbers::QUEUE_FAULT.number
+            || n == process_numbers::OLLAMA_FAILED.number
+            || n == process_numbers::FILE_WORKER_FAILED.number =>
         {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -122,6 +151,109 @@ async fn upload(
             Ok(Envelope::notice(process_numbers::FILE_NOT_SAVED, json!({})).into_response())
         }
         Err(process) => Err(response::error(status(process), process)),
+    }
+}
+/// Transcribe an audio upload without creating a file or memory record.
+/// The owned task deliberately outlives this request future: dropping the HTTP
+/// receiver must not cancel native Whisper work while it owns the shared queue.
+async fn transcribe(
+    State(state): State<FileProxy>,
+    context: CallerContext,
+    form: Result<Multipart, MultipartRejection>,
+) -> Result<Response, Response> {
+    let mut form = form.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
+        } else {
+            invalid()
+        }
+    })?;
+    let (mut file, mut app_id) = (None, None);
+    while let Some(field) = form.next_field().await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
+        } else {
+            invalid()
+        }
+    })? {
+        match field.name().unwrap_or_default() {
+            "file" if file.is_none() => {
+                let name = field.file_name().unwrap_or("dictation.wav").to_owned();
+                let content_type = field
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                if name.trim().is_empty() || name.len() > 255 {
+                    return Err(invalid());
+                }
+                let bytes = field.bytes().await.map_err(|error| {
+                    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
+                    } else {
+                        invalid()
+                    }
+                })?;
+                file = Some(DocumentFile {
+                    name,
+                    content_type,
+                    bytes: Arc::new(bytes.to_vec()),
+                });
+            }
+            "app_id" if app_id.is_none() => {
+                app_id = Some(field.text().await.map_err(|_| invalid())?)
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let (Some(file), Some(app_id)) = (file, app_id) else {
+        return Err(invalid());
+    };
+    if file.bytes.is_empty() {
+        return Err(invalid());
+    }
+    if file.bytes.len() > state.config.file_bytes {
+        return Err(response::error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            process_numbers::FILE_SIZE,
+        ));
+    }
+    if !is_audio(&file) {
+        return Err(response::error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            process_numbers::WRONG_CONTENT_TYPE,
+        ));
+    }
+    let caller = context
+        .for_app(&app_id, true)
+        .map_err(IntoResponse::into_response)?;
+    // Dropping a Tokio JoinHandle detaches the task; it does not abort it.
+    // The transcriber task therefore owns its caller, input bytes, progress
+    // workers, and (inside the existing transcriber) queue lease through EOF.
+    let result = tokio::spawn(async move {
+        let (events, mut output, event_task) = channel(&state.config, None);
+        let output_task = tokio::spawn(async move { while output.recv().await.is_some() {} });
+        let result = state
+            .transcriber
+            .transcribe(&caller, &file.name, file.bytes, &events)
+            .await;
+        drop(events);
+        let _ = event_task.await;
+        let _ = output_task.await;
+        result
+    })
+    .await
+    .unwrap_or(Err(process_numbers::AUDIO_FAILED));
+    match result {
+        Ok(text) if text.trim().is_empty() => Err(response::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            process_numbers::AUDIO_NO_SPEECH,
+        )),
+        Ok(text) => Ok((
+            StatusCode::OK,
+            Envelope::new("Audio transcribed", json!({"text": text})),
+        )
+            .into_response()),
+        Err(process) => Err(response::error(transcription_status(process), process)),
     }
 }
 #[derive(Deserialize)]

@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.6.0 - 2026-12-05
+
+
+### Features
+
+- Add transient voice transcription endpoint
+
+- Persist typed command progress
+
+- Persist typed command output
+
+
+### Tests
+
+- Add isolated CPU smoke
+
 
 ## v2.5.1 - 2026-12-05
 
