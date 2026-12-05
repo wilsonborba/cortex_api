@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::domain::services::remote_cli::{
     CLI_COMMAND_RESULT_STAGE, RemoteCliError, RemoteCliEvent, RemoteCliSessionRecord,
-    RemoteCliStore, RemoteEventKind, cli_command_result_id, validate_cli_progress_payload,
+    RemoteCliStore, RemoteEventKind, cli_command_result_id, cli_progress_command_id,
+    cli_progress_details_value, validate_cli_progress_payload,
 };
 
 const MAX_PG_TS_MS: u64 = 253_402_300_799_000;
@@ -79,6 +80,7 @@ struct EventPayloadFields {
     status: Option<String>,
     command_catalog: Option<serde_json::Value>,
     command_result: Option<serde_json::Value>,
+    progress_details: Option<serde_json::Value>,
 }
 
 fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_json::Value {
@@ -92,16 +94,19 @@ fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_js
             if let Some(m) = f.message_text {
                 map.insert("message".into(), serde_json::Value::String(m));
             }
-            if stage.as_deref() == Some(CLI_COMMAND_RESULT_STAGE) {
-                if let Some(command_id) = f.command_id {
-                    map.insert("command_id".into(), serde_json::json!(command_id));
-                }
-                if let Some(status) = f.status {
-                    map.insert("status".into(), serde_json::Value::String(status));
-                }
-                if let Some(result) = f.command_result {
-                    map.insert("command_result".into(), result);
-                }
+            if let Some(command_id) = f.command_id {
+                map.insert("command_id".into(), serde_json::json!(command_id));
+            }
+            if let Some(status) = f.status {
+                map.insert("status".into(), serde_json::Value::String(status));
+            }
+            if let Some(details) = f.progress_details.and_then(|v| v.as_object().cloned()) {
+                map.extend(details);
+            }
+            if stage.as_deref() == Some(CLI_COMMAND_RESULT_STAGE)
+                && let Some(result) = f.command_result
+            {
+                map.insert("command_result".into(), result);
             }
             if stage.as_deref() == Some("cli_commands_v1")
                 && let Some(catalog) = f.command_catalog
@@ -527,6 +532,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 phone_control,
                 cli_connected: phone_control,
                 last_disconnect_ms: None,
+                chat_session_id: None,
             })
         })
     }
@@ -547,7 +553,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .map_err(|_| RemoteCliError::Unavailable)?;
             let row = sqlx::query(
                 "SELECT owner_user, device_name, platform, phone_control, cli_connected,
-                        last_seen_at, last_disconnect_at
+                        last_seen_at, last_disconnect_at, chat_session_id
                  FROM remote_cli_sessions WHERE session_id = $1 FOR UPDATE",
             )
             .bind(sid)
@@ -591,6 +597,10 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                     .try_get::<Option<DateTime<Utc>>, _>("last_disconnect_at")
                     .map_err(|_| RemoteCliError::Unavailable)?
                     .map(ms_from_ts),
+                chat_session_id: row
+                    .try_get::<Option<Uuid>, _>("chat_session_id")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                    .map(|id| id.to_string()),
             })
         })
     }
@@ -630,7 +640,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         Box::pin(async move {
             let cutoff = ts_from_ms(now_ms.saturating_sub(session_ttl_ms.max(1)));
             let rows = sqlx::query(
-                "SELECT session_id, device_name, platform, phone_control, cli_connected, last_seen_at, last_disconnect_at
+                "SELECT session_id, device_name, platform, phone_control, cli_connected, last_seen_at, last_disconnect_at, chat_session_id
                  FROM remote_cli_sessions
                  WHERE owner_user = $1 AND phone_control = true AND last_seen_at > $2
                  ORDER BY last_seen_at DESC, session_id DESC",
@@ -668,9 +678,189 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         .try_get("cli_connected")
                         .map_err(|_| RemoteCliError::Unavailable)?,
                     last_disconnect_ms: last_disc.map(ms_from_ts),
+                    chat_session_id: row
+                        .try_get::<Option<Uuid>, _>("chat_session_id")
+                        .map_err(|_| RemoteCliError::Unavailable)?
+                        .map(|id| id.to_string()),
                 });
             }
             Ok(out)
+        })
+    }
+
+    fn bind_chat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        chat_session_id: Uuid,
+        expected_chat_session_id: Option<Uuid>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            // Read the existing FK target before acquiring locks, then lock
+            // chat rows in stable UUID order before locking the session row.
+            // Chat deletion cascades SET NULL from chat -> session, so this
+            // ordering avoids a chat/session lock inversion.
+            let session_row = sqlx::query(
+                "SELECT owner_user, phone_control, chat_session_id
+                 FROM remote_cli_sessions WHERE session_id = $1",
+            )
+            .bind(sid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?
+            .ok_or(RemoteCliError::NotFound)?;
+            let owner: String = session_row
+                .try_get("owner_user")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            let phone_control: bool = session_row
+                .try_get("phone_control")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            if owner != caller {
+                return Err(RemoteCliError::Forbidden);
+            }
+            if !phone_control {
+                return Err(RemoteCliError::NotFound);
+            }
+            let observed_current: Option<Uuid> = session_row
+                .try_get("chat_session_id")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+
+            let mut chat_ids = vec![chat_session_id];
+            if let Some(old) = observed_current
+                && old != chat_session_id
+            {
+                chat_ids.push(old);
+            }
+            chat_ids.sort_unstable();
+            chat_ids.dedup();
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT session_id FROM chats WHERE session_id = ANY($1)
+                 ORDER BY session_id FOR UPDATE",
+            )
+            .bind(&chat_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?;
+
+            let _ = Self::lock_session(&mut tx, sid, caller, true).await?;
+            let current: Option<Uuid> = sqlx::query_scalar(
+                "SELECT chat_session_id FROM remote_cli_sessions WHERE session_id = $1",
+            )
+            .bind(sid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?;
+            if current != observed_current && current != Some(chat_session_id) {
+                return Err(RemoteCliError::BindingConflict);
+            }
+
+            let target_ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM chats
+                    WHERE session_id = $1 AND user_id = $2
+                      AND app_id = 'cortex' AND chat_origin::text = 'cli'
+                )",
+            )
+            .bind(chat_session_id)
+            .bind(caller)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?;
+            if !target_ok {
+                return Err(RemoteCliError::NotFound);
+            }
+
+            if current != Some(chat_session_id) {
+                if current != expected_chat_session_id {
+                    return Err(RemoteCliError::BindingConflict);
+                }
+                if let Some(old) = current {
+                    let still_running: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM chat_outputs
+                            WHERE session_id = $1 AND status = 'running'
+                        )",
+                    )
+                    .bind(old)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| RemoteCliError::Unavailable)?;
+                    if still_running {
+                        return Err(RemoteCliError::BindingConflict);
+                    }
+                }
+                sqlx::query(
+                    "UPDATE remote_cli_sessions SET chat_session_id = $2
+                     WHERE session_id = $1",
+                )
+                .bind(sid)
+                .bind(chat_session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            }
+
+            // A successful explicit Remote bind is the durable sharing
+            // action. Keep the first timestamp and never infer it from CLI
+            // origin or historical Remote activity.
+            sqlx::query(
+                "UPDATE chats SET remote_shared_at = COALESCE(remote_shared_at, now())
+                 WHERE session_id = $1 AND user_id = $2
+                   AND app_id = 'cortex' AND chat_origin::text = 'cli'",
+            )
+            .bind(chat_session_id)
+            .bind(caller)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?;
+
+            let row = sqlx::query(
+                "SELECT session_id, device_name, platform, phone_control, cli_connected,
+                        last_seen_at, last_disconnect_at, chat_session_id
+                 FROM remote_cli_sessions WHERE session_id = $1",
+            )
+            .bind(sid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| RemoteCliError::Unavailable)?;
+            tx.commit().await.map_err(|_| RemoteCliError::Unavailable)?;
+            let last_seen: DateTime<Utc> = row
+                .try_get("last_seen_at")
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            Ok(RemoteCliSessionRecord {
+                session_id: row
+                    .try_get::<Uuid, _>("session_id")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                    .to_string(),
+                device_name: row
+                    .try_get("device_name")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                platform: row
+                    .try_get("platform")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                last_seen_ms: ms_from_ts(last_seen),
+                phone_control: row
+                    .try_get("phone_control")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                cli_connected: row
+                    .try_get("cli_connected")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                last_disconnect_ms: row
+                    .try_get::<Option<DateTime<Utc>>, _>("last_disconnect_at")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                    .map(ms_from_ts),
+                chat_session_id: row
+                    .try_get::<Option<Uuid>, _>("chat_session_id")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                    .map(|id| id.to_string()),
+            })
         })
     }
 
@@ -900,6 +1090,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .map_err(|_| RemoteCliError::Unavailable)?;
             let (_, _, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
             validate_cli_progress_payload(kind, payload)?;
+            let progress_details = cli_progress_details_value(kind, payload)?;
             if let Some(command_id) = cli_command_result_id(kind, payload) {
                 let exists: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
@@ -915,6 +1106,22 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 if !exists {
                     return Err(RemoteCliError::BadRequest(
                         "command_id does not belong to this session".into(),
+                    ));
+                }
+            }
+            if let Some((command_id, expected_kind)) = cli_progress_command_id(kind, payload)? {
+                let actual_kind: Option<String> = sqlx::query_scalar(
+                    "SELECT kind FROM remote_cli_commands
+                     WHERE session_id = $1 AND seq = $2",
+                )
+                .bind(sid)
+                .bind(command_id as i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+                if actual_kind.as_deref() != Some(expected_kind) {
+                    return Err(RemoteCliError::BadRequest(
+                        "command_id does not match this progress event".into(),
                     ));
                 }
             }
@@ -997,8 +1204,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 "INSERT INTO remote_cli_events (
                     session_id, seq, kind, turn_id, message_text, stage,
                     approval_id, action_text, approved, file_id, artifact_name,
-                    content_type, command_id, status, command_catalog, command_result, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+                    content_type, command_id, status, command_catalog, command_result,
+                    progress_details, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
             )
             .bind(sid)
             .bind(new_ctrl_seq)
@@ -1016,6 +1224,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .bind(&status)
             .bind(&command_catalog)
             .bind(&command_result)
+            .bind(&progress_details)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -1041,6 +1250,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         status,
                         command_catalog,
                         command_result,
+                        progress_details,
                     },
                 ),
                 created_at_ms: now_ms,
@@ -1384,7 +1594,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let rows = sqlx::query(
                 "SELECT seq, kind, turn_id, message_text, stage, approval_id, action_text,
                         approved, file_id, artifact_name, content_type, command_id, status,
-                        command_catalog, command_result, created_at
+                        command_catalog, command_result, progress_details, created_at
                  FROM remote_cli_events
                  WHERE session_id = $1 AND seq > $2
                  ORDER BY seq ASC",
@@ -1448,6 +1658,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                             .map_err(|_| RemoteCliError::Unavailable)?,
                         command_result: row
                             .try_get("command_result")
+                            .map_err(|_| RemoteCliError::Unavailable)?,
+                        progress_details: row
+                            .try_get("progress_details")
                             .map_err(|_| RemoteCliError::Unavailable)?,
                     },
                 );

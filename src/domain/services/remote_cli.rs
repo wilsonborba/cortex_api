@@ -43,6 +43,8 @@ const MAX_CLI_COMMAND_NAME_BYTES: usize = 33;
 const MAX_CLI_COMMAND_DESCRIPTION_BYTES: usize = 256;
 const MAX_CLI_PROGRESS_MESSAGE_BYTES: usize = 256;
 const MAX_CLI_COMMAND_RESULT_TEXT_BYTES: usize = 16 * 1024;
+const MAX_CLI_PROGRESS_DETAILS_BYTES: usize = 4 * 1024;
+const MAX_CLI_PROGRESS_STEP_BYTES: usize = 512;
 // JSON may escape each accepted newline/tab with one extra byte; allow that
 // bounded encoding overhead plus the fixed event envelope.
 const MAX_CLI_COMMAND_RESULT_PAYLOAD_BYTES: usize = 2 * MAX_CLI_COMMAND_RESULT_TEXT_BYTES + 1024;
@@ -67,6 +69,168 @@ pub struct CliCommandDescriptor {
 pub struct CliCommandResult {
     pub version: u8,
     pub text: String,
+}
+
+/// Bounded presentation details emitted by the CLI during a parent turn.
+/// These fields augment the durable chat/output transcript; they are not a
+/// replacement for it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CliProgressDetails {
+    pub event: Option<String>,
+    pub step: Option<String>,
+    pub progress: Option<[u64; 2]>,
+    pub elapsed_ms: Option<u64>,
+    pub expected_ms: Option<u64>,
+    pub notice_number: Option<u64>,
+}
+
+pub fn cli_progress_details(
+    kind: RemoteEventKind,
+    payload: &serde_json::Value,
+) -> Result<Option<CliProgressDetails>, RemoteCliError> {
+    let Some(object) = payload.as_object() else {
+        return Ok(None);
+    };
+    let keys = [
+        "event",
+        "step",
+        "progress",
+        "elapsed_ms",
+        "expected_ms",
+        "notice_number",
+    ];
+    let has_details = object.keys().any(|key| keys.contains(&key.as_str()));
+    if !has_details {
+        return Ok(None);
+    }
+    if kind != RemoteEventKind::Progress {
+        return Err(bad_progress("progress details require a progress event"));
+    }
+    let details_value = serde_json::Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| keys.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    if serde_json::to_vec(&details_value)
+        .map_err(|_| bad_progress("progress details are invalid"))?
+        .len()
+        > MAX_CLI_PROGRESS_DETAILS_BYTES
+    {
+        return Err(bad_progress("progress details are too large"));
+    }
+    let details: CliProgressDetails = serde_json::from_value(details_value)
+        .map_err(|_| bad_progress("progress details are invalid"))?;
+    match details.event.as_deref() {
+        Some("stage")
+            if details.step.is_none()
+                && details.progress.is_none()
+                && details.elapsed_ms.is_none()
+                && details.notice_number.is_none() => {}
+        Some("step")
+            if details.step.is_some()
+                && details.expected_ms.is_none()
+                && details.notice_number.is_none() => {}
+        Some("notice")
+            if details.notice_number.is_some()
+                && details.step.is_none()
+                && details.progress.is_none()
+                && details.elapsed_ms.is_none()
+                && details.expected_ms.is_none() => {}
+        Some(_) => return Err(bad_progress("progress event details are invalid")),
+        None if details.step.is_none()
+            && details.progress.is_none()
+            && details.elapsed_ms.is_none()
+            && details.expected_ms.is_none()
+            && details.notice_number.is_none() => {}
+        None => return Err(bad_progress("progress event type is required")),
+    }
+    if details
+        .step
+        .as_ref()
+        .is_some_and(|step| step.trim().is_empty() || step.len() > MAX_CLI_PROGRESS_STEP_BYTES)
+        || details
+            .progress
+            .is_some_and(|[completed, total]| completed > total)
+    {
+        return Err(bad_progress("progress event values are invalid"));
+    }
+    Ok(Some(details))
+}
+
+pub fn cli_progress_details_value(
+    kind: RemoteEventKind,
+    payload: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, RemoteCliError> {
+    let Some(_) = cli_progress_details(kind, payload)? else {
+        return Ok(None);
+    };
+    let Some(object) = payload.as_object() else {
+        return Ok(None);
+    };
+    let keys = [
+        "event",
+        "step",
+        "progress",
+        "elapsed_ms",
+        "expected_ms",
+        "notice_number",
+    ];
+    Ok(Some(serde_json::Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| keys.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )))
+}
+
+pub fn cli_progress_command_id(
+    kind: RemoteEventKind,
+    payload: &serde_json::Value,
+) -> Result<Option<(u64, &'static str)>, RemoteCliError> {
+    if kind != RemoteEventKind::Progress
+        || !payload
+            .as_object()
+            .is_some_and(|o| o.contains_key("command_id"))
+    {
+        return Ok(None);
+    }
+    let id = payload
+        .get("command_id")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+        .ok_or_else(|| bad_progress("command_id is invalid"))?;
+    let stage = payload.get("stage").and_then(serde_json::Value::as_str);
+    let status = payload.get("status").and_then(serde_json::Value::as_str);
+    let event = payload.get("event").and_then(serde_json::Value::as_str);
+    let expected_kind = match stage {
+        Some(CLI_COMMAND_RESULT_STAGE) => "prompt",
+        Some("accept") if event == Some("stage") && status == Some("started") => "prompt",
+        None if event.is_none()
+            && matches!(
+                status,
+                Some(
+                    "no_active_turn"
+                        | "output_not_active"
+                        | "cancel_failed"
+                        | "cancel_requested"
+                        | "cancel_pending"
+                        | "cancelled"
+                )
+            ) =>
+        {
+            "cancel"
+        }
+        _ => {
+            return Err(bad_progress(
+                "command_id is not valid for this progress stage",
+            ));
+        }
+    };
+    Ok(Some((id, expected_kind)))
 }
 
 fn bad_progress(message: &str) -> RemoteCliError {
@@ -247,6 +411,7 @@ pub struct RemoteCliSessionView {
     pub expires_at_ms: u64,
     pub phone_control: bool,
     pub online: bool,
+    pub chat_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,6 +430,7 @@ pub struct RemoteCliSessionRecord {
     pub phone_control: bool,
     pub cli_connected: bool,
     pub last_disconnect_ms: Option<u64>,
+    pub chat_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +438,7 @@ pub enum RemoteCliError {
     NotFound,
     Forbidden,
     AlreadyAnswered,
+    BindingConflict,
     BadRequest(String),
     Unavailable,
 }
@@ -308,6 +475,14 @@ pub trait RemoteCliStore: Send + Sync {
     ) -> Pin<
         Box<dyn Future<Output = Result<Vec<RemoteCliSessionRecord>, RemoteCliError>> + Send + 'a>,
     >;
+
+    fn bind_chat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        chat_session_id: Uuid,
+        expected_chat_session_id: Option<Uuid>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
 
     fn set_cli_connected<'a>(
         &'a self,
@@ -435,6 +610,7 @@ struct MemSession {
     ctrl_events: Vec<RemoteCliEvent>,
     pending_commands: Vec<PendingCommand>,
     answered_approvals: BTreeMap<String, bool>,
+    chat_session_id: Option<String>,
 }
 
 fn require_mem_phone_control(session: &MemSession, caller: &str) -> Result<(), RemoteCliError> {
@@ -482,6 +658,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 ctrl_events: Vec::new(),
                 pending_commands: Vec::new(),
                 answered_approvals: BTreeMap::new(),
+                chat_session_id: None,
             };
             let out = RemoteCliSessionRecord {
                 session_id: rec.session_id.clone(),
@@ -491,6 +668,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 phone_control: rec.phone_control,
                 cli_connected: rec.cli_connected,
                 last_disconnect_ms: None,
+                chat_session_id: rec.chat_session_id.clone(),
             };
             self.sessions.write().await.insert(sid, rec);
             Ok(out)
@@ -519,6 +697,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 phone_control: s.phone_control,
                 cli_connected: s.cli_connected,
                 last_disconnect_ms: s.last_disconnect_ms,
+                chat_session_id: s.chat_session_id.clone(),
             })
         })
     }
@@ -561,8 +740,42 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                     phone_control: s.phone_control,
                     cli_connected: s.cli_connected,
                     last_disconnect_ms: s.last_disconnect_ms,
+                    chat_session_id: s.chat_session_id.clone(),
                 })
                 .collect())
+        })
+    }
+
+    fn bind_chat<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller: &'a str,
+        chat_session_id: Uuid,
+        expected_chat_session_id: Option<Uuid>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut guard = self.sessions.write().await;
+            let session = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
+            require_mem_phone_control(session, caller)?;
+            let current = session
+                .chat_session_id
+                .as_deref()
+                .and_then(|value| Uuid::parse_str(value).ok());
+            if current != Some(chat_session_id) && current != expected_chat_session_id {
+                return Err(RemoteCliError::BindingConflict);
+            }
+            session.chat_session_id = Some(chat_session_id.to_string());
+            Ok(RemoteCliSessionRecord {
+                session_id: session.session_id.clone(),
+                device_name: session.device_name.clone(),
+                platform: session.platform.clone(),
+                last_seen_ms: session.last_seen_ms,
+                phone_control: session.phone_control,
+                cli_connected: session.cli_connected,
+                last_disconnect_ms: session.last_disconnect_ms,
+                chat_session_id: session.chat_session_id.clone(),
+            })
         })
     }
 
@@ -692,6 +905,18 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
             require_mem_phone_control(s, caller)?;
             validate_cli_progress_payload(kind, payload)?;
+            cli_progress_details(kind, payload)?;
+            if let Some((command_id, expected_kind)) = cli_progress_command_id(kind, payload)?
+                && !s.cli_commands.iter().any(|event| {
+                    event.id == command_id
+                        && ((expected_kind == "prompt" && event.kind == RemoteEventKind::Prompt)
+                            || (expected_kind == "cancel" && event.kind == RemoteEventKind::Cancel))
+                })
+            {
+                return Err(bad_progress(
+                    "command_id does not match this progress event",
+                ));
+            }
             if let Some(command_id) = cli_command_result_id(kind, payload)
                 && !s
                     .cli_commands
@@ -875,6 +1100,79 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
 #[cfg(test)]
 mod local_session_tests {
     use super::*;
+
+    #[test]
+    fn cli_progress_details_keep_bounded_stage_step_and_notice_fields() {
+        let step = serde_json::json!({
+            "event":"step",
+            "step":"file.read.page",
+            "progress":[3,10],
+            "elapsed_ms":400,
+        });
+        let parsed = cli_progress_details(RemoteEventKind::Progress, &step)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.event.as_deref(), Some("step"));
+        assert_eq!(parsed.step.as_deref(), Some("file.read.page"));
+        assert_eq!(parsed.progress, Some([3, 10]));
+        assert_eq!(parsed.elapsed_ms, Some(400));
+
+        let notice = serde_json::json!({"event":"notice","notice_number":2089});
+        let parsed = cli_progress_details(RemoteEventKind::Progress, &notice)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.notice_number, Some(2089));
+
+        let too_large = serde_json::json!({
+            "event":"step",
+            "step":"x".repeat(MAX_CLI_PROGRESS_STEP_BYTES + 1),
+        });
+        assert!(cli_progress_details(RemoteEventKind::Progress, &too_large).is_err());
+        assert!(cli_progress_details(RemoteEventKind::AnswerPart, &step).is_err());
+        let malformed_notice = serde_json::json!({"event":"notice","notice_number":null});
+        assert!(cli_progress_details(RemoteEventKind::Progress, &malformed_notice).is_err());
+        let malformed_step = serde_json::json!({"event":"step","step":{"name":"file.read.page"}});
+        assert!(cli_progress_details(RemoteEventKind::Progress, &malformed_step).is_err());
+        let malformed_progress =
+            serde_json::json!({"event":"step","step":"file.read.page","progress":[3,"10"]});
+        assert!(cli_progress_details(RemoteEventKind::Progress, &malformed_progress).is_err());
+    }
+
+    #[tokio::test]
+    async fn session_chat_binding_uses_compare_and_set_and_replays_in_session_list() {
+        let service = RemoteCliService::default();
+        let session = service
+            .register("alice", "phone", "android", 10)
+            .await
+            .unwrap();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        let linked = service
+            .bind_chat(&session.session_id, "alice", first, None, 11)
+            .await
+            .unwrap();
+        assert_eq!(
+            linked
+                .chat_session_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            Some(first)
+        );
+        assert!(matches!(
+            service
+                .bind_chat(&session.session_id, "alice", second, None, 12)
+                .await,
+            Err(RemoteCliError::BindingConflict)
+        ));
+        let sessions = service.list_sessions("alice", 13).await.unwrap();
+        assert_eq!(sessions[0].chat_session_id, Some(first.to_string()));
+        assert!(matches!(
+            service
+                .bind_chat(&session.session_id, "bob", second, Some(first), 14)
+                .await,
+            Err(RemoteCliError::Forbidden)
+        ));
+    }
 
     #[test]
     fn typed_cli_progress_payloads_are_bounded_and_versioned() {
@@ -1341,6 +1639,50 @@ impl RemoteCliService {
             expires_at_ms: now_ms.saturating_add(self.session_ttl_ms),
             phone_control,
             online: phone_control,
+            chat_session_id: rec.chat_session_id,
+        })
+    }
+
+    pub async fn bind_chat(
+        &self,
+        session_id: &str,
+        caller: &str,
+        chat_session_id: Uuid,
+        expected_chat_session_id: Option<Uuid>,
+        now_ms: u64,
+    ) -> Result<RemoteCliSessionView, RemoteCliError> {
+        let rec = self
+            .store
+            .bind_chat(
+                session_id,
+                caller,
+                chat_session_id,
+                expected_chat_session_id,
+            )
+            .await?;
+        let valkey_online = if self.cache.is_configured() {
+            self.cache
+                .get(&CacheKey::RemoteCliPresence(rec.session_id.clone()))
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+        let within_window = rec
+            .last_disconnect_ms
+            .map(|disconnected| now_ms.saturating_sub(disconnected) <= self.reconnect_window_ms)
+            .unwrap_or(false);
+        Ok(RemoteCliSessionView {
+            session_id: rec.session_id,
+            device_name: rec.device_name,
+            platform: rec.platform,
+            last_seen_ms: rec.last_seen_ms,
+            expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
+            phone_control: rec.phone_control,
+            online: rec.cli_connected || valkey_online || within_window,
+            chat_session_id: rec.chat_session_id,
         })
     }
 
@@ -1416,6 +1758,7 @@ impl RemoteCliService {
                     expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
                     phone_control: rec.phone_control,
                     online,
+                    chat_session_id: rec.chat_session_id,
                 }
             })
             .collect())

@@ -57,6 +57,8 @@ impl AcceptedTurn {
 pub struct Turn {
     pub caller: Caller,
     pub tools_enabled: bool,
+    /// Set only by the server-side AgentRun child launcher.
+    pub(crate) is_agent_child: bool,
     /// Set only from the negotiated mapped-v2 header or an internal bound child.
     pub tools_protocol_v2: bool,
     pub request: Arc<TurnRequest>,
@@ -84,6 +86,7 @@ impl Turn {
         Self {
             caller,
             tools_enabled: false,
+            is_agent_child: false,
             tools_protocol_v2: false,
             request: Arc::new(request),
             accepted: None,
