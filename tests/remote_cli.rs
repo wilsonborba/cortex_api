@@ -294,6 +294,7 @@ impl cortex_api::domain::services::agent_runs::AgentRunStore for LifecycleRunSto
     forward_agent_store!(answer_action(owner: &'a str, session_id: Uuid, child_id: Uuid, action_id: Uuid, approved: bool, digest: &'a str, event_id: Uuid, now: chrono::DateTime<chrono::Utc>) -> cortex_api::domain::services::agent_runs::ChildRunEvent);
     forward_agent_store!(create_output_action(owner: &'a str, session_id: Uuid, action: cortex_api::domain::services::agent_runs::OutputAction, now: chrono::DateTime<chrono::Utc>) -> cortex_api::domain::services::agent_runs::OutputAction);
     forward_agent_store!(output_action(owner: &'a str, session_id: Uuid, chat_session_id: Uuid, output_id: Uuid, action_id: Uuid) -> cortex_api::domain::services::agent_runs::OutputAction);
+    forward_agent_store!(output_action_for_call(owner: &'a str, chat_session_id: Uuid, output_id: Uuid, call_id: Uuid) -> cortex_api::domain::services::agent_runs::OutputAction);
     forward_agent_store!(answer_output_action(owner: &'a str, session_id: Uuid, chat_session_id: Uuid, output_id: Uuid, action_id: Uuid, approved: bool, now: chrono::DateTime<chrono::Utc>) -> cortex_api::domain::services::agent_runs::OutputAction);
     forward_agent_store!(claim_output_action(owner: &'a str, session_id: Uuid, chat_session_id: Uuid, output_id: Uuid, action_id: Uuid, call_id: Uuid, digest: &'a str, now: chrono::DateTime<chrono::Utc>) -> cortex_api::domain::services::agent_runs::OutputAction);
     forward_agent_store!(cancel_output_actions(owner: &'a str, chat_session_id: Uuid, output_id: Uuid, now: chrono::DateTime<chrono::Utc>) -> ());
@@ -893,16 +894,15 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
         let (live, _) = tokio::sync::broadcast::channel(8);
-        let test_tools = tools.clone();
-        runtime.controls.open(
-            output,
-            cortex_api::domain::services::output_controls::Control::new(
-                Arc::new(cancel),
-                Arc::new(stop_thinking),
-                live,
-                tools,
-            ),
+        let control = cortex_api::domain::services::output_controls::Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            tools,
         );
+        control.set_tools_protocol_v2(true);
+        let test_tools = control.tools.clone();
+        runtime.controls.open(output, control);
 
         let child_path = format!("/remote/sessions/{first_session}/outputs/{chat}/{output}/children");
         let (wrong_call_status, _) = json_req(
@@ -960,6 +960,27 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(first["data"]["action_digest"], cli_digest);
         let action_id = first["data"]["action_id"].as_str().unwrap();
+        let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
+        let (progress_status, progress) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"run_command"})),
+        )
+        .await;
+        assert_eq!(progress_status, StatusCode::OK);
+        assert_eq!(progress["data"]["state"], "awaiting_approval");
+        assert!(progress["data"]["remaining_ms"].as_u64().unwrap() <= 120_000);
+        let (wrong_progress_status, _) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":Uuid::now_v7(),"name":"run_command"})),
+        )
+        .await;
+        assert_eq!(wrong_progress_status, StatusCode::CONFLICT);
         let (retry_status, retry) = json_req(
             &app,
             "POST",
@@ -1041,6 +1062,27 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         )
         .await;
         assert_eq!(answer_status, StatusCode::OK);
+        let (running_progress_status, running_progress) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"run_command"})),
+        )
+        .await;
+        assert_eq!(running_progress_status, StatusCode::OK);
+        assert_eq!(running_progress["data"]["state"], "running");
+        assert!(running_progress["data"]["remaining_ms"].as_u64().unwrap() <= 900_000);
+        let binding_disposition: String = sqlx::query_scalar(
+            "SELECT disposition FROM remote_cli_output_call_bindings
+             WHERE output_id = $1 AND call_id = $2",
+        )
+        .bind(output)
+        .bind(call)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(binding_disposition, "approved");
         let phone_path = format!("/remote/sessions/{first_session}/approvals/{action_id}");
         let (phone_loser_status, _) = json_req(
             &app,
@@ -1762,7 +1804,11 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
             .unwrap()
             .unwrap();
         assert_eq!(child_result.call_id, parent.call);
-        assert!(child_result.output.contains("synthetic child result"));
+        assert!(matches!(
+            child_result.payload,
+            cortex_api::domain::models::tools::ToolResultPayload::Output(output)
+                if output.contains("synthetic child result")
+        ));
 
         // Exercise the existing approval/claim handoff without invoking a
         // command runner. A synthetic result is posted only after approval.
@@ -1836,7 +1882,11 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
             .unwrap()
             .unwrap();
         assert_eq!(delivered.call_id, command_call);
-        assert_eq!(delivered.output, "synthetic approved result");
+        assert!(matches!(
+            delivered.payload,
+            cortex_api::domain::models::tools::ToolResultPayload::Output(output)
+                if output == "synthetic approved result"
+        ));
         assert_eq!(parent_control.model_profile(), Some(profile));
 
         sqlx::query("DELETE FROM chats WHERE session_id=$1")

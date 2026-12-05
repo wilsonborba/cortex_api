@@ -91,4 +91,31 @@ impl EventJournal {
         }
         Ok(Some(events))
     }
+
+    /// Highest validated cursor visible when the caller takes its replay snapshot.
+    pub async fn high_water(&self, output: Uuid) -> Result<Option<u64>, CacheError> {
+        let key = CacheKey::Events(output.to_string());
+        let reply: redis::streams::StreamRangeReply = self
+            .cache
+            .execute(
+                redis::cmd("XREVRANGE")
+                    .arg(key.name())
+                    .arg("+")
+                    .arg("-")
+                    .arg("COUNT")
+                    .arg(1),
+            )
+            .await?;
+        let Some(row) = reply.ids.into_iter().next() else {
+            return Ok(None);
+        };
+        let raw = row.map.get("event").ok_or(CacheError::Unavailable)?;
+        let bytes: Vec<u8> = redis::from_redis_value(raw).map_err(|_| CacheError::Unavailable)?;
+        let event: StoredEvent =
+            serde_json::from_slice(&bytes).map_err(|_| CacheError::Unavailable)?;
+        if !event.valid() || row.id != format!("{}-0", event.id) {
+            return Err(CacheError::Unavailable);
+        }
+        Ok(Some(event.id))
+    }
 }

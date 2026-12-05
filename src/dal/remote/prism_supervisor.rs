@@ -728,11 +728,11 @@ mod tests {
                                 "reject unexpected tool arguments before fixture response"
                             );
                             requests.push(request.clone());
-                            tool_control.submit(ToolResult {
-                                call_id: request.call_id,
-                                name: request.name,
-                                output: "Synthetic fixture content: job KITE-204 status READY, retry_count 2.".into(),
-                            }).expect("respond only to a pending synthetic tool request");
+                            tool_control.submit(ToolResult::output(
+                                request.call_id,
+                                request.name,
+                                "Synthetic fixture content: job KITE-204 status READY, retry_count 2.".into(),
+                            )).expect("respond only to a pending synthetic tool request");
                         }
                     }
                     _ = monitor.tick() => {

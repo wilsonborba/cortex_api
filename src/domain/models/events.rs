@@ -159,6 +159,20 @@ pub enum NativeEvent {
         text: String,
     },
     ToolCall(crate::domain::models::tools::ToolRequest),
+    ToolResultAccepted {
+        session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+    },
+    ToolContextAccepted {
+        session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+        action_digest: String,
+        context_digest: String,
+    },
     Token(String),
     Notice(ProcessNumber),
     Error(ProcessNumber),
@@ -178,6 +192,8 @@ impl NativeEvent {
             Self::Memories(_) => "memories",
             Self::Thinking { .. } => "thinking",
             Self::ToolCall(_) => "tool_call",
+            Self::ToolResultAccepted { .. } => "tool_result_accepted",
+            Self::ToolContextAccepted { .. } => "tool_context_accepted",
             Self::Token(_) => "token",
             Self::Notice(_) => "notice",
             Self::Error(_) => "error",
@@ -198,6 +214,8 @@ impl NativeEvent {
             Self::Memories(_) => "Memories used",
             Self::Thinking { .. } => "Thinking",
             Self::ToolCall(_) => "Tool requested",
+            Self::ToolResultAccepted { .. } => "Tool result accepted",
+            Self::ToolContextAccepted { .. } => "Workspace context accepted; tool deferred",
             Self::Token(_) => "Answer text",
             Self::Notice(p) | Self::Error(p) => p.message,
             Self::Done { .. } => "Output complete",
@@ -212,6 +230,24 @@ impl NativeEvent {
             Self::Memories(m) => json!({"memories":m}),
             Self::Thinking { role, round, text } => json!({"role":role,"round":round,"text":text}),
             Self::ToolCall(request) => to_value(request).expect("tool request serializes"),
+            Self::ToolResultAccepted {
+                session_id,
+                output_id,
+                call_id,
+                name,
+            } => {
+                json!({"protocol_version":1,"session_id":session_id,"output_id":output_id,"call_id":call_id,"name":name.as_str()})
+            }
+            Self::ToolContextAccepted {
+                session_id,
+                output_id,
+                call_id,
+                name,
+                action_digest,
+                context_digest,
+            } => {
+                json!({"protocol_version":1,"session_id":session_id,"output_id":output_id,"call_id":call_id,"name":name.as_str(),"action_digest":action_digest,"context_digest":context_digest})
+            }
             Self::Token(text) => json!({"text":text}),
             Self::Notice(p) => json!({"notice_number":p.number}),
             Self::Error(p) => json!({"error_number":p.number}),
