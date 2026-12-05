@@ -44,7 +44,7 @@ use cortex_api::domain::{
         memory_graph::MemoryGraph,
         personas::Personas,
         recall::MemoryRecall,
-        remote_cli::{RemoteCliEvent, RemoteCliService, RemoteEventKind},
+        remote_cli::{RemoteCliEvent, RemoteCliService, RemoteCliStore, RemoteEventKind},
         run_evidence::RunEvidence,
         search::WebSearch,
         security::SecurityShield,
@@ -2074,4 +2074,145 @@ async fn remote_cli_postgres_and_valkey_multi_instance_persistence_and_sse_fanou
         .execute(&admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
+    dotenvy::dotenv().ok();
+    if std::env::var_os("CORTEX_TEST_DATABASE_URL").is_none() {
+        eprintln!(
+            "Skipping typed remote CLI PostgreSQL roundtrip: CORTEX_TEST_DATABASE_URL is not set"
+        );
+        return;
+    }
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_remote_cli_typed_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    async {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let store = PostgresRemoteCliStore::new(pool.clone());
+        let alice = store
+            .register("alice", "phone", "android", true, 10, 60_000)
+            .await
+            .unwrap();
+        let bob = store
+            .register("bob", "phone", "android", true, 10, 60_000)
+            .await
+            .unwrap();
+        let first = store
+            .send_prompt(&alice.session_id, "alice", "/one", &[], 11, 10_000, 60_000)
+            .await
+            .unwrap();
+        let second = store
+            .send_prompt(&alice.session_id, "alice", "/two", &[], 12, 10_000, 60_000)
+            .await
+            .unwrap();
+        let _bob_command = store
+            .send_prompt(&bob.session_id, "bob", "/other", &[], 13, 10_000, 60_000)
+            .await
+            .unwrap();
+        let catalog = json!({
+            "stage":"cli_commands_v1",
+            "message":"CLI commands available",
+            "command_catalog":{"version":1,"commands":[
+                {"name":"/status","description":"Show status","remote_safe":true},
+                {"name":"/sync","description":"Synchronize","remote_safe":false}
+            ]}
+        });
+        store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &catalog,
+                None,
+                14,
+                60_000,
+            )
+            .await
+            .unwrap();
+        for (command, status) in [(&second, "completed"), (&first, "failed")] {
+            let result = json!({
+                "stage":"cli_command_result_v1",
+                "message":format!("Command {status}"),
+                "command_id":command.id,
+                "status":status
+            });
+            store
+                .post_cli_event(
+                    &alice.session_id,
+                    "alice",
+                    RemoteEventKind::Progress,
+                    &result,
+                    None,
+                    15,
+                    60_000,
+                )
+                .await
+                .unwrap();
+        }
+        let cross_session_result = json!({
+            "stage":"cli_command_result_v1",
+            "message":"wrong session",
+            "command_id":second.id,
+            "status":"completed"
+        });
+        assert!(matches!(
+            store
+                .post_cli_event(
+                    &bob.session_id,
+                    "bob",
+                    RemoteEventKind::Progress,
+                    &cross_session_result,
+                    None,
+                    16,
+                    60_000,
+                )
+                .await,
+            Err(cortex_api::domain::services::remote_cli::RemoteCliError::BadRequest(_))
+        ));
+
+        let replay = store.ctrl_events_since(&alice.session_id, "alice", 0).await.unwrap();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0].payload["command_catalog"], catalog["command_catalog"]);
+        assert_eq!(replay[1].payload["command_id"], second.id);
+        assert_eq!(replay[1].payload["status"], "completed");
+        assert_eq!(replay[2].payload["command_id"], first.id);
+        assert_eq!(replay[2].payload["status"], "failed");
+
+        let persisted: serde_json::Value = sqlx::query_scalar(
+            "SELECT command_catalog FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_commands_v1'",
+        )
+        .bind(Uuid::parse_str(&alice.session_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted, catalog["command_catalog"]);
+        let result_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT command_id, status FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_command_result_v1' ORDER BY seq",
+        )
+        .bind(Uuid::parse_str(&alice.session_id).unwrap())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(result_rows, vec![(second.id as i64, Some("completed".into())), (first.id as i64, Some("failed".into()))]);
+    }
+    .await;
+    pool.close().await;
+    let drop_result = sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await;
+    drop_result.unwrap();
 }

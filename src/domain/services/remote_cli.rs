@@ -34,6 +34,167 @@ pub struct RemoteCliEvent {
     pub created_at_ms: u64,
 }
 
+pub const CLI_COMMANDS_STAGE: &str = "cli_commands_v1";
+pub const CLI_COMMAND_RESULT_STAGE: &str = "cli_command_result_v1";
+const CLI_COMMANDS_MESSAGE: &str = "CLI commands available";
+const MAX_CLI_COMMAND_CATALOG_BYTES: usize = 8 * 1024;
+const MAX_CLI_COMMANDS: usize = 16;
+const MAX_CLI_COMMAND_NAME_BYTES: usize = 33;
+const MAX_CLI_COMMAND_DESCRIPTION_BYTES: usize = 256;
+const MAX_CLI_PROGRESS_MESSAGE_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CliCommandCatalog {
+    pub version: u8,
+    pub commands: Vec<CliCommandDescriptor>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CliCommandDescriptor {
+    pub name: String,
+    pub description: String,
+    pub remote_safe: bool,
+}
+
+fn bad_progress(message: &str) -> RemoteCliError {
+    RemoteCliError::BadRequest(message.to_owned())
+}
+
+fn valid_cli_command_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2
+        || bytes.len() > MAX_CLI_COMMAND_NAME_BYTES
+        || bytes[0] != b'/'
+        || !bytes[1].is_ascii_lowercase()
+    {
+        return false;
+    }
+    bytes[2..].iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+    })
+}
+
+fn reject_unknown_progress_fields(
+    payload: &serde_json::Value,
+    allowed: &[&str],
+) -> Result<(), RemoteCliError> {
+    let Some(object) = payload.as_object() else {
+        return Err(bad_progress("progress payload must be an object"));
+    };
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(bad_progress("progress payload contains unsupported fields"));
+    }
+    Ok(())
+}
+
+/// Validate only the reserved typed progress stages; ordinary progress stays
+/// wire-compatible with existing CLI versions.
+pub fn validate_cli_progress_payload(
+    kind: RemoteEventKind,
+    payload: &serde_json::Value,
+) -> Result<(), RemoteCliError> {
+    let stage = payload.get("stage").and_then(serde_json::Value::as_str);
+    let has_catalog = payload.get("command_catalog").is_some();
+    if kind != RemoteEventKind::Progress {
+        return if has_catalog
+            || matches!(stage, Some(CLI_COMMANDS_STAGE | CLI_COMMAND_RESULT_STAGE))
+        {
+            Err(bad_progress("typed command data requires a progress event"))
+        } else {
+            Ok(())
+        };
+    }
+
+    match stage {
+        Some(CLI_COMMANDS_STAGE) => {
+            reject_unknown_progress_fields(
+                payload,
+                &["stage", "message", "command_catalog", "turn_id"],
+            )?;
+            if payload.get("message").and_then(serde_json::Value::as_str)
+                != Some(CLI_COMMANDS_MESSAGE)
+            {
+                return Err(bad_progress("command catalog message is invalid"));
+            }
+            let value = payload
+                .get("command_catalog")
+                .ok_or_else(|| bad_progress("command_catalog is required for this stage"))?;
+            if serde_json::to_vec(value)
+                .map_err(|_| bad_progress("command_catalog is invalid"))?
+                .len()
+                > MAX_CLI_COMMAND_CATALOG_BYTES
+            {
+                return Err(bad_progress("command_catalog is too large"));
+            }
+            let catalog: CliCommandCatalog = serde_json::from_value(value.clone())
+                .map_err(|_| bad_progress("command_catalog is invalid"))?;
+            if catalog.version != 1 || catalog.commands.len() > MAX_CLI_COMMANDS {
+                return Err(bad_progress("command_catalog version or size is invalid"));
+            }
+            let mut names = std::collections::HashSet::new();
+            for command in catalog.commands {
+                if !valid_cli_command_name(&command.name)
+                    || command.description.trim().is_empty()
+                    || command.description.len() > MAX_CLI_COMMAND_DESCRIPTION_BYTES
+                    || command.description.chars().any(char::is_control)
+                    || !names.insert(command.name.to_ascii_lowercase())
+                {
+                    return Err(bad_progress("command_catalog command is invalid"));
+                }
+            }
+            Ok(())
+        }
+        Some(CLI_COMMAND_RESULT_STAGE) => {
+            reject_unknown_progress_fields(
+                payload,
+                &["stage", "message", "command_id", "status", "turn_id"],
+            )?;
+            if has_catalog {
+                return Err(bad_progress("command result cannot include a catalog"));
+            }
+            let message = payload
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| bad_progress("command result message is required"))?;
+            let _command_id = payload
+                .get("command_id")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+                .ok_or_else(|| bad_progress("a valid command_id is required"))?;
+            let status = payload
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| bad_progress("command result status is required"))?;
+            if message.trim().is_empty()
+                || message.len() > MAX_CLI_PROGRESS_MESSAGE_BYTES
+                || message.chars().any(char::is_control)
+                || !matches!(status, "completed" | "failed" | "unsupported")
+            {
+                return Err(bad_progress("command result is invalid"));
+            }
+            Ok(())
+        }
+        _ if has_catalog => Err(bad_progress(
+            "command_catalog is allowed only in the command catalog stage",
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub fn cli_command_result_id(kind: RemoteEventKind, payload: &serde_json::Value) -> Option<u64> {
+    (kind == RemoteEventKind::Progress
+        && payload.get("stage").and_then(serde_json::Value::as_str)
+            == Some(CLI_COMMAND_RESULT_STAGE))
+    .then(|| {
+        payload
+            .get("command_id")
+            .and_then(serde_json::Value::as_u64)
+    })
+    .flatten()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteCliSessionView {
     pub session_id: String,
@@ -487,6 +648,15 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             let mut guard = self.sessions.write().await;
             let s = guard.get_mut(session_id).ok_or(RemoteCliError::NotFound)?;
             require_mem_phone_control(s, caller)?;
+            validate_cli_progress_payload(kind, payload)?;
+            if let Some(command_id) = cli_command_result_id(kind, payload)
+                && !s
+                    .cli_commands
+                    .iter()
+                    .any(|event| event.id == command_id && event.kind == RemoteEventKind::Prompt)
+            {
+                return Err(bad_progress("command_id does not belong to this session"));
+            }
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = payload
                     .get("approval_id")
@@ -662,6 +832,160 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
 #[cfg(test)]
 mod local_session_tests {
     use super::*;
+
+    #[test]
+    fn typed_cli_progress_payloads_are_bounded_and_versioned() {
+        let catalog = serde_json::json!({
+            "stage": CLI_COMMANDS_STAGE,
+            "message": CLI_COMMANDS_MESSAGE,
+            "command_catalog": {
+                "version": 1,
+                "commands": [
+                    {"name":"/status","description":"Show status","remote_safe":true},
+                    {"name":"/open-log","description":"Open a log","remote_safe":false}
+                ]
+            }
+        });
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &catalog).is_ok());
+
+        for malformed in [
+            serde_json::json!({"stage":CLI_COMMANDS_STAGE,"message":CLI_COMMANDS_MESSAGE,"command_catalog":{"version":2,"commands":[]}}),
+            serde_json::json!({"stage":CLI_COMMANDS_STAGE,"message":CLI_COMMANDS_MESSAGE,"command_catalog":{"version":1,"commands":[{"name":"/status","description":"a","remote_safe":true},{"name":"/status","description":"b","remote_safe":true}]}}),
+            serde_json::json!({"stage":CLI_COMMANDS_STAGE,"message":CLI_COMMANDS_MESSAGE,"command_catalog":{"version":1,"commands":[{"name":"status","description":"a","remote_safe":true}]}}),
+            serde_json::json!({"stage":CLI_COMMANDS_STAGE,"message":"other","command_catalog":{"version":1,"commands":[]}}),
+            serde_json::json!({"stage":"other","message":"ok","command_catalog":{"version":1,"commands":[]}}),
+        ] {
+            assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &malformed).is_err());
+        }
+
+        let result = serde_json::json!({
+            "stage": CLI_COMMAND_RESULT_STAGE,
+            "message": "Command completed",
+            "command_id": 1,
+            "status": "completed"
+        });
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &result).is_ok());
+        for status in ["running", "cancelled", ""] {
+            let malformed = serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":1,"status":status});
+            assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &malformed).is_err());
+        }
+        let invalid_id = serde_json::json!({"stage":CLI_COMMAND_RESULT_STAGE,"message":"done","command_id":0,"status":"failed"});
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &invalid_id).is_err());
+
+        let too_many = serde_json::json!({
+            "stage": CLI_COMMANDS_STAGE,
+            "message": CLI_COMMANDS_MESSAGE,
+            "command_catalog": {"version":1,"commands":(0..17).map(|index| serde_json::json!({"name":format!("/cmd{index}"),"description":"ok","remote_safe":true})).collect::<Vec<_>>()}
+        });
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &too_many).is_err());
+        let too_long = serde_json::json!({
+            "stage": CLI_COMMANDS_STAGE,
+            "message": CLI_COMMANDS_MESSAGE,
+            "command_catalog": {"version":1,"commands":[{"name":"/cmd","description":"x".repeat(MAX_CLI_COMMAND_DESCRIPTION_BYTES + 1),"remote_safe":true}]}
+        });
+        assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_cli_catalog_and_results_replay_without_cross_finishing_commands() {
+        let store = InMemoryRemoteCliStore::default();
+        let alice = store
+            .register("alice", "phone", "android", true, 1, 10_000)
+            .await
+            .unwrap();
+        let bob = store
+            .register("bob", "phone", "android", true, 1, 10_000)
+            .await
+            .unwrap();
+        let first = store
+            .send_prompt(&alice.session_id, "alice", "/one", &[], 2, 100, 1000)
+            .await
+            .unwrap();
+        let second = store
+            .send_prompt(&alice.session_id, "alice", "/two", &[], 3, 100, 1000)
+            .await
+            .unwrap();
+        let bob_command = store
+            .send_prompt(&bob.session_id, "bob", "/other", &[], 4, 100, 1000)
+            .await
+            .unwrap();
+
+        let catalog = serde_json::json!({
+            "stage": CLI_COMMANDS_STAGE,
+            "message": CLI_COMMANDS_MESSAGE,
+            "command_catalog": {"version":1,"commands":[
+                {"name":"/status","description":"Show status","remote_safe":true}
+            ]}
+        });
+        let listed = store
+            .post_cli_event(
+                &alice.session_id,
+                "alice",
+                RemoteEventKind::Progress,
+                &catalog,
+                None,
+                5,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.payload["command_catalog"]["commands"][0]["name"],
+            "/status"
+        );
+
+        for (command, status) in [(&second, "completed"), (&first, "failed")] {
+            let payload = serde_json::json!({
+                "stage": CLI_COMMAND_RESULT_STAGE,
+                "message": format!("{} result", status),
+                "command_id": command.id,
+                "status": status
+            });
+            store
+                .post_cli_event(
+                    &alice.session_id,
+                    "alice",
+                    RemoteEventKind::Progress,
+                    &payload,
+                    None,
+                    6,
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+        let wrong_session = serde_json::json!({
+            "stage": CLI_COMMAND_RESULT_STAGE,
+            "message": "wrong owner command",
+            "command_id": second.id,
+            "status": "completed"
+        });
+        assert!(matches!(
+            store
+                .post_cli_event(
+                    &bob.session_id,
+                    "bob",
+                    RemoteEventKind::Progress,
+                    &wrong_session,
+                    None,
+                    7,
+                    1000
+                )
+                .await,
+            Err(RemoteCliError::BadRequest(_))
+        ));
+        let replay = store
+            .ctrl_events_since(&alice.session_id, "alice", 0)
+            .await
+            .unwrap();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0].payload["command_catalog"]["version"], 1);
+        assert_eq!(replay[1].payload["command_id"], second.id);
+        assert_eq!(replay[1].payload["status"], "completed");
+        assert_eq!(replay[2].payload["command_id"], first.id);
+        assert_eq!(replay[2].payload["status"], "failed");
+        assert_eq!(bob_command.id, first.id);
+    }
 
     #[tokio::test]
     async fn local_session_is_owner_heartbeat_only_and_hidden_from_phone_routes() {

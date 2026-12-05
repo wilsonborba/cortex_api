@@ -6,7 +6,8 @@ use std::pin::Pin;
 use uuid::Uuid;
 
 use crate::domain::services::remote_cli::{
-    RemoteCliError, RemoteCliEvent, RemoteCliSessionRecord, RemoteCliStore, RemoteEventKind,
+    CLI_COMMAND_RESULT_STAGE, RemoteCliError, RemoteCliEvent, RemoteCliSessionRecord,
+    RemoteCliStore, RemoteEventKind, cli_command_result_id, validate_cli_progress_payload,
 };
 
 const MAX_PG_TS_MS: u64 = 253_402_300_799_000;
@@ -76,17 +77,32 @@ struct EventPayloadFields {
     content_type: Option<String>,
     command_id: Option<i64>,
     status: Option<String>,
+    command_catalog: Option<serde_json::Value>,
 }
 
 fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     match kind {
         RemoteEventKind::Progress => {
-            if let Some(s) = f.stage {
-                map.insert("stage".into(), serde_json::Value::String(s));
+            let stage = f.stage;
+            if let Some(s) = stage.as_ref() {
+                map.insert("stage".into(), serde_json::Value::String(s.clone()));
             }
             if let Some(m) = f.message_text {
                 map.insert("message".into(), serde_json::Value::String(m));
+            }
+            if stage.as_deref() == Some(CLI_COMMAND_RESULT_STAGE) {
+                if let Some(command_id) = f.command_id {
+                    map.insert("command_id".into(), serde_json::json!(command_id));
+                }
+                if let Some(status) = f.status {
+                    map.insert("status".into(), serde_json::Value::String(status));
+                }
+            }
+            if stage.as_deref() == Some("cli_commands_v1")
+                && let Some(catalog) = f.command_catalog
+            {
+                map.insert("command_catalog".into(), catalog);
             }
             if let Some(t) = f.turn_id {
                 map.insert("turn_id".into(), serde_json::Value::String(t));
@@ -879,6 +895,25 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
             let (_, _, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
+            validate_cli_progress_payload(kind, payload)?;
+            if let Some(command_id) = cli_command_result_id(kind, payload) {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM remote_cli_commands
+                        WHERE session_id = $1 AND seq = $2 AND kind = 'prompt'
+                    )",
+                )
+                .bind(sid)
+                .bind(command_id as i64)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+                if !exists {
+                    return Err(RemoteCliError::BadRequest(
+                        "command_id does not belong to this session".into(),
+                    ));
+                }
+            }
             let now = ts_from_ms(now_ms);
 
             if let Some(cmd_id) = ack_command_id {
@@ -909,6 +944,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let content_type = json_opt_str(payload, "content_type");
             let command_id = json_opt_i64(payload, "command_id");
             let status = json_opt_str(payload, "status");
+            let command_catalog = payload.get("command_catalog").cloned();
 
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = approval_id
@@ -956,8 +992,8 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 "INSERT INTO remote_cli_events (
                     session_id, seq, kind, turn_id, message_text, stage,
                     approval_id, action_text, approved, file_id, artifact_name,
-                    content_type, command_id, status, created_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+                    content_type, command_id, status, command_catalog, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
             )
             .bind(sid)
             .bind(new_ctrl_seq)
@@ -973,6 +1009,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .bind(&content_type)
             .bind(command_id)
             .bind(&status)
+            .bind(&command_catalog)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -996,6 +1033,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         content_type,
                         command_id,
                         status,
+                        command_catalog,
                     },
                 ),
                 created_at_ms: now_ms,
@@ -1338,7 +1376,8 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let after = i64::try_from(after_cursor).unwrap_or(i64::MAX);
             let rows = sqlx::query(
                 "SELECT seq, kind, turn_id, message_text, stage, approval_id, action_text,
-                        approved, file_id, artifact_name, content_type, command_id, status, created_at
+                        approved, file_id, artifact_name, content_type, command_id, status,
+                        command_catalog, created_at
                  FROM remote_cli_events
                  WHERE session_id = $1 AND seq > $2
                  ORDER BY seq ASC",
@@ -1396,6 +1435,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                             .map_err(|_| RemoteCliError::Unavailable)?,
                         status: row
                             .try_get("status")
+                            .map_err(|_| RemoteCliError::Unavailable)?,
+                        command_catalog: row
+                            .try_get("command_catalog")
                             .map_err(|_| RemoteCliError::Unavailable)?,
                     },
                 );
