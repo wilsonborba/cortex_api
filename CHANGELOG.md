@@ -1,6 +1,39 @@
 # Changelog
 
 
+## v2.5.0 - 2026-12-04
+
+
+### Bug Fixes
+
+- Make agent acceptance output-owned
+
+- Close acceptance and phone SSE races
+
+- Release event channel after pipeline
+
+- Drain acceptance events before closing
+
+- Retain output call effect bindings
+
+- Advance binding on approval routes
+
+- Bound tool observations to model context
+
+- Fence progress lookup by call binding
+
+- Forward cancellation to active model calls
+
+
+### Features
+
+- Support local agent harness protocol
+
+- Defer actions for workspace context
+
+- Track bounded agent tool progress
+
+
 ## v2.4.0 - 2026-12-04
 
 
