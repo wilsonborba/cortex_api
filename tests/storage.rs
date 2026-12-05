@@ -47,6 +47,7 @@ async fn every_table_scope_constraints_and_reversible_migrations() {
         session_id: Uuid::now_v7(),
         app_id: actor.app_id.clone(),
         user_id: actor.user_id.clone(),
+        chat_origin: ChatOrigin::Web,
         title: "Fixture".into(),
         persona_id: None,
         model_id: "cortex-t0".into(),

@@ -303,6 +303,67 @@ async fn routes_order_page_rename_pin_and_refuse_other_users_even_admins() {
     assert_eq!(pinned["data"]["is_pinned"], true);
     let (_, list) = call(&app, Method::GET, "/chats", Some("user-a"), false, None).await;
     assert_eq!(list["data"][0]["session_id"], session.to_string());
+
+    let cli_body: NewChat = serde_json::from_value(json!({
+        "app_id":"cortex",
+        "text":"CLI-origin conversation",
+        "chat_origin":"cli"
+    }))
+    .unwrap();
+    let cli_chat = new_permanent(
+        &config,
+        &a,
+        cli_body,
+        &[],
+        now + chrono::Duration::seconds(120),
+    )
+    .unwrap_or_else(|_| panic!("prepare CLI chat failed"));
+    repo.save_accepted(&cli_chat).await.unwrap();
+    let cli_session = cli_chat.input.session_id;
+    let (status, web_list) = call(&app, Method::GET, "/chats", Some("user-a"), false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(web_list["data"].as_array().unwrap().len(), 2);
+    assert!(
+        web_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|chat| chat["chat_origin"] == "web")
+    );
+    let (status, cli_list) = call(
+        &app,
+        Method::GET,
+        "/chats?chat_origin=cli",
+        Some("user-a"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cli_list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_list["data"][0]["session_id"], cli_session.to_string());
+    assert_eq!(cli_list["data"][0]["chat_origin"], "cli");
+    let (status, hidden_page) = call(
+        &app,
+        Method::GET,
+        &format!("/chats/{cli_session}"),
+        Some("user-a"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, cli_page) = call(
+        &app,
+        Method::GET,
+        &format!("/chats/{cli_session}?chat_origin=cli"),
+        Some("user-a"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cli_page["data"]["chat"]["chat"]["chat_origin"], "cli");
     let (status, renamed) = call(
         &app,
         Method::PATCH,

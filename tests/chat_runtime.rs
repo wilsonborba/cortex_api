@@ -1107,15 +1107,15 @@ async fn permanent_and_temporary_chats_run_every_stage() {
         assert_eq!(id.get_version_num(), 7);
     }
     assert!(model.prompts.lock().unwrap()[0].contains("The secret code is 42."));
-    let (title, app): (String, String) =
-        sqlx::query_as("SELECT title, app_id FROM chats WHERE session_id=$1")
+    let (title, app, origin): (String, String, String) =
+        sqlx::query_as("SELECT title, app_id, chat_origin::text FROM chats WHERE session_id=$1")
             .bind(session)
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(
-        (title.as_str(), app.as_str()),
-        ("What is the secret code?", "cortex")
+        (title.as_str(), app.as_str(), origin.as_str()),
+        ("What is the secret code?", "cortex", "web")
     );
     let file_memory: String = sqlx::query_scalar("SELECT memory_id FROM chat_input_files")
         .fetch_one(&pool)
@@ -1458,7 +1458,80 @@ async fn permanent_and_temporary_chats_run_every_stage() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    for id in [session, temp_session, a2a]
+    // Explicit CLI origin is persisted and required on page/resume paths;
+    // ordinary history remains web by default.
+    let (status, cli_text) = call(
+        &rt,
+        "/chats",
+        Some("alice"),
+        json!({"app_id":"cortex","text":"CLI conversation","chat_origin":"cli"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{cli_text}");
+    let cli_body: Value = serde_json::from_str(&cli_text).unwrap();
+    let cli_session: Uuid = cli_body["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cli_origin: String =
+        sqlx::query_scalar("SELECT chat_origin::text FROM chats WHERE session_id=$1")
+            .bind(cli_session)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(cli_origin, "cli");
+    let web_list = json_body(send(&rt, "GET", "/chats", "alice", None).await).await;
+    assert!(
+        !web_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat["session_id"] == cli_session.to_string())
+    );
+    let cli_list = json_body(send(&rt, "GET", "/chats?chat_origin=cli", "alice", None).await).await;
+    assert!(
+        cli_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat["session_id"] == cli_session.to_string())
+    );
+    let hidden_page = send(&rt, "GET", &format!("/chats/{cli_session}"), "alice", None).await;
+    assert_eq!(hidden_page.status(), StatusCode::NOT_FOUND);
+    let cli_page = send(
+        &rt,
+        "GET",
+        &format!("/chats/{cli_session}?chat_origin=cli"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(cli_page.status(), StatusCode::OK);
+    let prompts_before_refused_resume = model.prompts.lock().unwrap().len();
+    let hidden_resume = send(
+        &rt,
+        "POST",
+        &format!("/chats/{cli_session}/inputs?chat_origin=web"),
+        "alice",
+        Some(json!({"text":"must not run"})),
+    )
+    .await;
+    assert_eq!(hidden_resume.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        model.prompts.lock().unwrap().len(),
+        prompts_before_refused_resume
+    );
+    let cli_resume = send(
+        &rt,
+        "POST",
+        &format!("/chats/{cli_session}/inputs?chat_origin=cli"),
+        "alice",
+        Some(json!({"text":"continue CLI conversation"})),
+    )
+    .await;
+    assert_eq!(cli_resume.status(), StatusCode::CREATED);
+    for id in [session, temp_session, a2a, cli_session]
         .into_iter()
         .chain(a2a_outputs)
         .chain(outputs.iter().map(|o| o.0))

@@ -62,9 +62,9 @@ impl ChatHistory {
     }
     pub async fn list(&self, user: &str, query: ListQuery) -> Result<Vec<Chat>, ProcessNumber> {
         match query.status {
-            None => self.repo.list_chats(user).await,
+            None => self.repo.list_chats(user, query.chat_origin).await,
             // Temporary chats are never in SQL, so they are never listed (10.4.8).
-            Some(ListStatus::Running) => self.repo.running_chats(user).await,
+            Some(ListStatus::Running) => self.repo.running_chats(user, query.chat_origin).await,
         }
         .map_err(error)
     }
@@ -172,6 +172,9 @@ impl ChatHistory {
             return Err(process_numbers::INVALID_DATA);
         }
         let (chat, scope) = self.owned(user, session).await?;
+        if chat.chat_origin != query.chat_origin {
+            return Err(process_numbers::CHAT_NOT_FOUND);
+        }
         let inputs = self
             .repo
             .page_inputs(&scope, session, query.before, limit)

@@ -1,7 +1,7 @@
 use crate::domain::models::{
     model_profile::ModelProfile,
     run_record::WebMode,
-    storage::{AppUser, Chat, ChatInput, ChatOutput, InputFile},
+    storage::{AppUser, Chat, ChatInput, ChatOrigin, ChatOutput, InputFile},
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -13,6 +13,9 @@ fn fast() -> WebMode {
 #[serde(deny_unknown_fields)]
 pub struct NewChat {
     pub app_id: String,
+    /// History partition only; normal clients omit this and remain `web`.
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
     #[serde(default)]
     pub model_id: Option<ModelProfile>,
     #[serde(default)]

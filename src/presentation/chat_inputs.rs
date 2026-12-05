@@ -15,7 +15,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
@@ -24,6 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::stream;
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -49,6 +50,13 @@ pub fn router(runtime: Arc<ChatRuntime>) -> Router {
             post(tool_progress),
         )
         .with_state(runtime)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatOriginQuery {
+    #[serde(default)]
+    chat_origin: crate::domain::models::storage::ChatOrigin,
 }
 fn status(process: ProcessNumber) -> StatusCode {
     let unavailable = [
@@ -156,6 +164,12 @@ async fn create(
     let caller = context
         .for_app(&body.app_id, false)
         .map_err(IntoResponse::into_response)?;
+    if body.temporary && body.chat_origin != crate::domain::models::storage::ChatOrigin::Web {
+        return Err(response::error(
+            StatusCode::BAD_REQUEST,
+            process_numbers::INVALID_DATA,
+        ));
+    }
     let stream = body.stream;
     let accepted_tools = requested_tool_protocol(&headers)
         .map_err(|_| response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA))?;
@@ -176,6 +190,7 @@ async fn next(
     context: CallerContext,
     headers: HeaderMap,
     Path(session): Path<Uuid>,
+    Query(query): Query<ChatOriginQuery>,
     Json(body): Json<NextInput>,
 ) -> Result<Response, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
@@ -185,6 +200,9 @@ async fn next(
     let mut body = body;
     let app = match runtime.chats.owned_chat(&user, session).await {
         Ok(Some(chat)) => {
+            if chat.chat_origin != query.chat_origin {
+                return Err(failure(process_numbers::CHAT_NOT_FOUND));
+            }
             let scope = crate::domain::models::storage::AppUser {
                 app_id: chat.app_id.clone(),
                 user_id: user.clone(),
@@ -194,6 +212,9 @@ async fn next(
                 .await
                 .map_err(failure)?;
             chat.app_id
+        }
+        Ok(None) if query.chat_origin == crate::domain::models::storage::ChatOrigin::Cli => {
+            return Err(failure(process_numbers::CHAT_NOT_FOUND));
         }
         // Temporary chats save no inspection data, so they cannot continue.
         Ok(None) if body.continue_from.is_some() => {
