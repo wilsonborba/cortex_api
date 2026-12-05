@@ -29,7 +29,7 @@ const AUDIO_EXTENSIONS: [&str; 7] = ["opus", "ogg", "oga", "mp3", "wav", "m4a", 
 const MAX_SELECTION_SPEC_BYTES: usize = 2000;
 const MAX_SELECTION_RANGES: usize = 100;
 const MAX_SELECTED_PDF_PAGES: u64 = 100;
-fn is_audio(file: &DocumentFile) -> bool {
+pub(crate) fn is_audio(file: &DocumentFile) -> bool {
     file.content_type.to_ascii_lowercase().starts_with("audio/")
         || file
             .name
