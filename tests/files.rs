@@ -133,6 +133,8 @@ impl cortex_api::domain::services::transcription::AudioTranscriber for Speech {
         Box::pin(async move {
             if bytes.starts_with(b"ok") {
                 Ok("spoken text".into())
+            } else if bytes.starts_with(b"silent") {
+                Ok(String::new())
             } else {
                 Err(cortex_api::core::process_numbers::AUDIO_FAILED)
             }
@@ -157,10 +159,17 @@ impl cortex_api::domain::services::transcription::AudioTranscriber for Speech {
     }
 }
 fn app(config: &Config, cache: RedisCache) -> Router {
+    app_with_transcriber(config, cache, Arc::new(Speech))
+}
+fn app_with_transcriber(
+    config: &Config,
+    cache: RedisCache,
+    transcriber: Arc<dyn cortex_api::domain::services::transcription::AudioTranscriber>,
+) -> Router {
     with_response_contract(router(FileProxy {
         hippocampus: Hippocampus::new(config).unwrap(),
         extractor: DocumentExtractor::new(config),
-        transcriber: Arc::new(Speech),
+        transcriber,
         temporary: TemporaryChats::new(config, cache),
         config: config.clone(),
     }))
@@ -221,6 +230,176 @@ async fn upload(
     )
     .await;
     (status, serde_json::from_slice(&body).unwrap())
+}
+async fn transcribe(
+    app: Router,
+    user: Option<&str>,
+    config: &Config,
+    parts: &[(&str, Option<&str>, &str)],
+) -> (StatusCode, Value) {
+    let (status, body) = send(
+        app,
+        Request::post("/voice/transcriptions")
+            .header("content-type", "multipart/form-data; boundary=XB"),
+        user,
+        form(parts),
+    )
+    .await;
+    assert!(body.len() <= config.file_bytes + config.file_form_overhead);
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn voice_transcription_returns_text_without_creating_a_file() {
+    let (double, config) = server().await;
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["text"], "spoken text");
+    assert!(double.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn voice_transcription_rejects_invalid_audio_and_empty_speech_explicitly() {
+    let (_, config) = server().await;
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "silent audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["data"]["error_number"], 1063);
+
+    let (status, _) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("text/plain"), "not audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "broken"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["data"]["error_number"], 1049);
+
+    let (status, _) = transcribe(
+        app(&config, no_redis()),
+        None,
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut small = config.clone();
+    small.file_bytes = 4;
+    let (status, body) = transcribe(
+        app(&small, no_redis()),
+        Some("alice"),
+        &small,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "12345"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["data"]["error_number"], 1031);
+}
+
+struct PendingSpeech {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+    finished: tokio::sync::mpsc::UnboundedSender<()>,
+}
+impl cortex_api::domain::services::transcription::AudioTranscriber for PendingSpeech {
+    fn transcribe<'a>(
+        &'a self,
+        _: &'a cortex_api::domain::models::identity::Caller,
+        _: &'a str,
+        _: Arc<Vec<u8>>,
+        _: &'a cortex_api::domain::services::events::EventSink,
+    ) -> cortex_api::domain::models::usage::Pending<
+        'a,
+        Result<String, cortex_api::core::process_numbers::ProcessNumber>,
+    > {
+        let started = self.started.clone();
+        let release = self.release.clone();
+        let finished = self.finished.clone();
+        Box::pin(async move {
+            let _ = started.send(());
+            let permit = release.acquire().await.unwrap();
+            permit.forget();
+            let _ = finished.send(());
+            Ok("finished after HTTP close".into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn voice_transcription_keeps_owned_work_alive_after_http_future_is_dropped() {
+    let (_, config) = server().await;
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let worker = PendingSpeech {
+        started: started_tx,
+        release: release.clone(),
+        finished: finished_tx,
+    };
+    let app = app_with_transcriber(&config, no_redis(), Arc::new(worker));
+    let request = Request::post("/voice/transcriptions")
+        .header("content-type", "multipart/form-data; boundary=XB")
+        .header("x-uuid", "alice")
+        .extension(axum::extract::ConnectInfo(
+            "203.0.113.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(form(&[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ]))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(request).await });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request_task.abort();
+    let _ = request_task.await;
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), finished_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
 }
 #[tokio::test]
 async fn upload_sends_file_scope_and_text_in_one_call() {
