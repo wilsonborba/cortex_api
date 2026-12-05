@@ -108,8 +108,11 @@ pub fn app_router(services: AppServices) -> Router {
             services.config,
             Some(runs),
         ))
-        .merge(remote_cli::routes(services.remote_cli));
-    let routes = routes.merge(agent_runs::router(services.agent_runs));
+        .merge(remote_cli::routes(services.remote_cli.clone()));
+    let routes = routes.merge(agent_runs::router_with_remote_cli(
+        services.agent_runs.clone(),
+        services.remote_cli.clone(),
+    ));
     let routes = routes.merge(agent_runs::output_router(
         output_action_service,
         output_action_runtime,
