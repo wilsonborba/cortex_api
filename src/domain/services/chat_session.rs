@@ -187,6 +187,7 @@ mod profile_tests {
             text: "hello".into(),
             model_id,
             file_ids: vec![],
+            workspace_context_file_id: None,
             stream: false,
             needs_web: false,
             web_mode: WebMode::Fast,

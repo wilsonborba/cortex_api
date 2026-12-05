@@ -1,5 +1,5 @@
 use cortex_api::domain::models::tools::{
-    PendingTool, ToolControl, ToolName, ToolRequest, ToolResult,
+    PendingTool, ToolControl, ToolName, ToolRequest, ToolResult, ToolResultPayload,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -107,31 +107,37 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
         name: ToolName::RunCommand,
         arguments: json!({"cwd":".","argv":["echo","ok"]}),
     }));
+    let mut progress = control.progress_receiver();
+    assert!(!control.mark_progress(Uuid::now_v7()));
+    assert!(control.mark_progress(call_id));
+    assert!(progress.has_changed().unwrap());
+    assert_eq!(progress.borrow_and_update().unwrap().0, call_id);
     assert!(
         control
-            .submit(ToolResult {
+            .submit(ToolResult::output(
                 call_id,
-                name: ToolName::ViewFile,
-                output: "wrong tool".into(),
-            })
+                ToolName::ViewFile,
+                "wrong tool".into()
+            ))
             .is_err()
     );
     control
-        .submit(ToolResult {
+        .submit(ToolResult::output(
             call_id,
-            name: ToolName::RunCommand,
-            output: "finished".into(),
-        })
+            ToolName::RunCommand,
+            "finished".into(),
+        ))
         .unwrap();
     assert!(
         control
-            .submit(ToolResult {
+            .submit(ToolResult::output(
                 call_id,
-                name: ToolName::RunCommand,
-                output: "replay".into(),
-            })
+                ToolName::RunCommand,
+                "replay".into()
+            ))
             .is_err()
     );
     let received = rx.recv().await.unwrap();
-    assert_eq!(received.output, "finished");
+    assert!(matches!(received.payload, ToolResultPayload::Output(output) if output == "finished"));
+    assert!(!control.mark_progress(call_id));
 }

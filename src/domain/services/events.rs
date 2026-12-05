@@ -16,6 +16,9 @@ pub struct EventSink {
     tx: mpsc::UnboundedSender<NativeEvent>,
 }
 impl EventSink {
+    pub fn send_marker(&self, event: NativeEvent) -> bool {
+        event.public() && self.tx.send(event).is_ok()
+    }
     pub fn send(&self, event: NativeEvent) {
         if event.public() {
             let _ = self.tx.send(event);

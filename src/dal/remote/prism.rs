@@ -411,8 +411,11 @@ impl Prism {
             });
             if input.allow_tools {
                 body["tools"] = crate::domain::models::tools::provider_definitions();
+                // The output journal and CLI authorize one exact pending call at a time.
+                body["parallel_tool_calls"] = json!(false);
             }
-            let probabilities = input.role == "answer";
+            // Installed Prism cannot stream tool calls with log probabilities.
+            let probabilities = input.role == "answer" && !input.allow_tools;
             if probabilities {
                 body["logprobs"] = json!(true);
                 body["top_logprobs"] = json!(crate::domain::models::inspection::ALTERNATIVES);
@@ -1151,6 +1154,61 @@ mod tests {
             stops: std::sync::atomic::AtomicUsize::new(0),
         });
         (Prism::managed(config, queue, supervisor), ledger)
+    }
+
+    #[tokio::test]
+    async fn requests_serial_tool_calls_without_unsupported_stream_logprobs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (prism, _) = driver(format!("http://{}", listener.local_addr().unwrap())).await;
+        let server = tokio::spawn(async move {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = request(&mut stream).await;
+                match index {
+                    0 => reply(&mut stream, "200 OK", "application/json", br#"{"model_path":"/weights/bonsai25-official-PTQ1_0-mtp.gguf","default_generation_settings":{"n_ctx":8192}}"#).await,
+                    1 => reply(&mut stream, "200 OK", "application/json", br#"{"data":[{"id":"bonsai25-official"}]}"#).await,
+                    _ => {
+                        assert!(headers.starts_with("POST /v1/chat/completions "));
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["parallel_tool_calls"], false);
+                        assert!(body["tools"].as_array().is_some_and(|tools| tools.len() == 5));
+                        assert!(body.get("logprobs").is_none());
+                        assert!(body.get("top_logprobs").is_none());
+                        let frames = [
+                            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"provider-id","function":{"name":"view_file","arguments":"{\"path\":"}}]},"finish_reason":null}]}),
+                            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"calc.py\"}"}}]},"finish_reason":"tool_calls"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                        ];
+                        let mut wire=frames.iter().map(|frame|format!("data: {frame}\n\n")).collect::<String>();
+                        wire.push_str("data: [DONE]\n\n");
+                        reply(&mut stream,"200 OK","text/event-stream",wire.as_bytes()).await;
+                    }
+                }
+            }
+        });
+        let mut call = input();
+        call.allow_tools = true;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prism.call(&test_output(), call, tx, cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(outcome.error.is_none());
+        let request = outcome.tool_request.unwrap();
+        assert_eq!(
+            request.name,
+            crate::domain::models::tools::ToolName::ViewFile
+        );
+        assert_eq!(
+            request.arguments,
+            json!({"path":"calc.py", "start_line":null, "end_line":null})
+        );
+        assert!(outcome.usage_measured);
+        server.await.unwrap();
     }
 
     #[test]

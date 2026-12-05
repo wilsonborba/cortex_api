@@ -114,6 +114,8 @@ pub enum DriverError {
     Ollama,
     InvalidInput,
     Cancelled,
+    ToolTurnTimeout,
+    ToolIdleTimeout,
 }
 pub struct CallOutcome {
     pub inspection: Option<crate::domain::models::inspection::AnswerInspection>,

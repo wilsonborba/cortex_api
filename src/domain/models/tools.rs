@@ -210,10 +210,50 @@ impl ToolRequest {
 }
 
 #[derive(Debug, Clone)]
+pub enum ToolResultPayload {
+    Output(String),
+    /// A typed request to add caller-owned workspace instructions and defer the
+    /// pending action. This carries no file/command result text.
+    ContextRequired {
+        context: crate::domain::models::context::WorkspaceContextSnapshot,
+        action_digest: String,
+        context_digest: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolResult {
     pub call_id: Uuid,
     pub name: ToolName,
-    pub output: String,
+    pub payload: ToolResultPayload,
+}
+
+impl ToolResult {
+    pub fn output(call_id: Uuid, name: ToolName, output: String) -> Self {
+        Self {
+            call_id,
+            name,
+            payload: ToolResultPayload::Output(output),
+        }
+    }
+
+    pub fn context_required(
+        call_id: Uuid,
+        name: ToolName,
+        context: crate::domain::models::context::WorkspaceContextSnapshot,
+        action_digest: String,
+        context_digest: String,
+    ) -> Self {
+        Self {
+            call_id,
+            name,
+            payload: ToolResultPayload::ContextRequired {
+                context,
+                action_digest,
+                context_digest,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,14 +273,55 @@ pub struct PendingTool {
 pub struct ToolControl {
     pending: Arc<Mutex<Option<PendingTool>>>,
     result_tx: mpsc::UnboundedSender<ToolResult>,
+    progress_tx: tokio::sync::watch::Sender<Option<(Uuid, tokio::time::Instant)>>,
+    deadline: Arc<Mutex<tokio::time::Instant>>,
 }
 
 impl ToolControl {
     pub fn new(result_tx: mpsc::UnboundedSender<ToolResult>) -> Self {
+        let now = tokio::time::Instant::now();
+        let (progress_tx, _) = tokio::sync::watch::channel(None);
         Self {
             pending: Arc::new(Mutex::new(None)),
             result_tx,
+            progress_tx,
+            deadline: Arc::new(Mutex::new(now + std::time::Duration::from_secs(900))),
         }
+    }
+
+    pub fn set_turn_deadline_after(&self, duration: std::time::Duration) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+            tokio::time::Instant::now() + duration;
+    }
+
+    pub fn turn_deadline(&self) -> tokio::time::Instant {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn remaining_ms(&self) -> u64 {
+        self.turn_deadline()
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn progress_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<(Uuid, tokio::time::Instant)>> {
+        self.progress_tx.subscribe()
+    }
+
+    /// Refreshes the idle wait only while this exact call is still pending.
+    pub fn mark_progress(&self, call_id: Uuid) -> bool {
+        if self
+            .pending()
+            .is_none_or(|pending| pending.call_id != call_id)
+        {
+            return false;
+        }
+        self.progress_tx
+            .send_replace(Some((call_id, tokio::time::Instant::now())));
+        true
     }
 
     pub fn set_pending(&self, pending: PendingTool) -> bool {
@@ -270,7 +351,8 @@ impl ToolControl {
     }
 
     pub fn submit(&self, result: ToolResult) -> Result<(), ToolError> {
-        if result.output.len() > MAX_RESULT_BYTES {
+        if matches!(&result.payload, ToolResultPayload::Output(output) if output.len() > MAX_RESULT_BYTES)
+        {
             return Err(ToolError::InvalidResult);
         }
         let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
