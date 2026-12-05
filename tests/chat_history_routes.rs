@@ -364,7 +364,7 @@ async fn routes_order_page_rename_pin_and_refuse_other_users_even_admins() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(cli_page["data"]["chat"]["chat"]["chat_origin"], "cli");
+    assert_eq!(cli_page["data"]["chat"]["chat_origin"], "cli");
     let (status, renamed) = call(
         &app,
         Method::PATCH,
