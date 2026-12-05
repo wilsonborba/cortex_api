@@ -566,6 +566,19 @@ impl AgentRunStore for PostgresAgentRunStore {
                     existing
                 }
             };
+            let marked = sqlx::query(
+                "UPDATE chats SET is_agent_child = true
+                 WHERE session_id = $1 AND user_id = $2 AND app_id = 'cortex'",
+            )
+            .bind(child_chat_session_id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ChildRunError::Unavailable)?
+            .rows_affected();
+            if marked != 1 {
+                return Err(ChildRunError::NotFound);
+            }
             let child = Self::child_from_row(&row)?;
             tx.commit().await.map_err(|_| ChildRunError::Unavailable)?;
             Ok(child)
