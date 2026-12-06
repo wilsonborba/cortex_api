@@ -84,6 +84,7 @@ pub struct AppServices {
     pub ledger: std::sync::Arc<dyn crate::domain::models::usage::UsageLedger>,
     pub remote_cli: crate::domain::services::remote_cli::RemoteCliService,
     pub agent_runs: crate::domain::services::agent_runs::AgentRunService,
+    pub android_releases: Option<crate::domain::services::android_releases::AndroidReleaseService>,
 }
 
 /// Application router used by the live server binary and end-to-end router tests.
@@ -93,8 +94,12 @@ pub fn app_router(services: AppServices) -> Router {
     let output_action_service = services.agent_runs.clone();
     let output_action_remote_cli = services.remote_cli.clone();
     let runs = services.runtime.runs.clone();
+    let android_router = match services.android_releases {
+        Some(service) => android_downloads::router_with_service(service),
+        None => android_downloads::router(services.config.clone()),
+    };
     let routes = models::router(services.config.clone())
-        .merge(android_downloads::router(services.config.clone()))
+        .merge(android_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
         .merge(chat_delete::router(services.chat_delete))

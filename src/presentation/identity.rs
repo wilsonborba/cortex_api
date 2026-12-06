@@ -20,6 +20,12 @@ impl CallerContext {
     pub fn user(&self) -> &str {
         self.user.as_deref().unwrap_or_default()
     }
+    pub fn user_opt(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+    pub fn is_admin(&self) -> bool {
+        self.admin
+    }
     /// A call with no user must come from a LAN backend (21.3.1).
     pub fn check_peer(&self) -> Result<(), IdentityError> {
         if self.user.is_none()
@@ -67,7 +73,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CallerContext {
                 .headers
                 .get("x-access-level")
                 .and_then(|s| s.to_str().ok())
-                == Some("admin"),
+                .is_some_and(|s| matches!(s.trim(), "1" | "admin")),
             peer: parts
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
@@ -86,5 +92,23 @@ impl axum::response::IntoResponse for IdentityError {
                 super::response::error(StatusCode::BAD_REQUEST, process_numbers::MISSING_USER)
             }
         }
+    }
+}
+
+/// Enforces administrator access (`x-access-level` = `1` or `admin`) before
+/// any request body extractor runs.
+pub struct AdminCaller(pub CallerContext);
+
+impl<S: Send + Sync> FromRequestParts<S> for AdminCaller {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let context = CallerContext::from_request_parts(parts, state).await?;
+        if !context.is_admin() {
+            return Err(super::response::error(
+                StatusCode::FORBIDDEN,
+                process_numbers::ADMIN_REQUIRED,
+            ));
+        }
+        Ok(Self(context))
     }
 }

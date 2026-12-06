@@ -61,10 +61,28 @@ impl RunStore {
         )
     }
     pub(crate) fn remote_payload_database(database: RunDatabase) -> Result<Self, RunStoreError> {
+        Self::named_database(
+            database,
+            "cortex_remote_payloads",
+            "cortex_remote_payloads_test",
+        )
+    }
+    pub(crate) fn android_release_database(database: RunDatabase) -> Result<Self, RunStoreError> {
+        Self::named_database(
+            database,
+            "cortex_android_releases",
+            "cortex_android_releases_test",
+        )
+    }
+    fn named_database(
+        database: RunDatabase,
+        primary: &str,
+        test: &str,
+    ) -> Result<Self, RunStoreError> {
         let mut store = Self::from_environment(database)?;
         let name = match database {
-            RunDatabase::Primary => "cortex_remote_payloads",
-            RunDatabase::Test => "cortex_remote_payloads_test",
+            RunDatabase::Primary => primary,
+            RunDatabase::Test => test,
         };
         store
             .base
