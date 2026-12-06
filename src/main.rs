@@ -236,9 +236,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         (runtime, personas, agent_runs)
     };
+    let remote_documents =
+        cortex_api::dal::local::remote_documents::RemoteDocuments::new(if production {
+            RunDatabase::Primary
+        } else {
+            RunDatabase::Test
+        })
+        .map_err(|_| "Remote payload store configuration failed")?;
+    remote_documents
+        .initialize()
+        .await
+        .map_err(|_| "Remote payload store unavailable")?;
     let remote_cli = cortex_api::domain::services::remote_cli::RemoteCliService::new(
         std::sync::Arc::new(
-            cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(chat_pool.clone()),
+            cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(
+                chat_pool.clone(),
+                remote_documents,
+            ),
         ),
         cortex_api::dal::remote::cache::RedisCache::from_environment(),
         &config,

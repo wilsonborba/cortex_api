@@ -12,4 +12,5 @@ pub mod agent_runs;
 pub mod office;
 pub mod output_inspection;
 pub mod remote_cli;
+pub mod remote_documents;
 pub mod research_sources;

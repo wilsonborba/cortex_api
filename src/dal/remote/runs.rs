@@ -60,12 +60,60 @@ impl RunStore {
             std::env::var("CORTEX_COUCHDB_PASSWORD").map_err(|_| RunStoreError::Unavailable)?,
         )
     }
+    pub(crate) fn remote_payload_database(database: RunDatabase) -> Result<Self, RunStoreError> {
+        let mut store = Self::from_environment(database)?;
+        let name = match database {
+            RunDatabase::Primary => "cortex_remote_payloads",
+            RunDatabase::Test => "cortex_remote_payloads_test",
+        };
+        store
+            .base
+            .path_segments_mut()
+            .map_err(|_| RunStoreError::Unavailable)?
+            .pop()
+            .push(name);
+        Ok(store)
+    }
+    pub(crate) async fn ensure_private_database(&self) -> Result<(), RunStoreError> {
+        let existing = self.request(reqwest::Method::GET, &[], None).await?;
+        if existing.status() == reqwest::StatusCode::NOT_FOUND {
+            let result = self.request(reqwest::Method::PUT, &[], None).await?;
+            if !result.status().is_success()
+                && result.status() != reqwest::StatusCode::PRECONDITION_FAILED
+            {
+                return Err(RunStoreError::Unavailable);
+            }
+        } else if !existing.status().is_success() {
+            return Err(RunStoreError::Unavailable);
+        }
+        let security = self
+            .document(&["_security"])
+            .await?
+            .ok_or(RunStoreError::Unavailable)?;
+        let members = &security["members"];
+        let restricted = ["names", "roles"]
+            .iter()
+            .any(|key| members[key].as_array().is_some_and(|a| !a.is_empty()));
+        if !restricted {
+            let mut policy = security;
+            policy["members"] = json!({"names":[self.user],"roles":[]});
+            if !self
+                .request(reqwest::Method::PUT, &["_security"], Some(&policy))
+                .await?
+                .status()
+                .is_success()
+            {
+                return Err(RunStoreError::Unavailable);
+            }
+        }
+        Ok(())
+    }
     fn url(&self, path: &[&str]) -> reqwest::Url {
         let mut url = self.base.clone();
         url.path_segments_mut().expect("database URL").extend(path);
         url
     }
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: reqwest::Method,
         path: &[&str],
@@ -80,7 +128,7 @@ impl RunStore {
         }
         request.send().await.map_err(|_| RunStoreError::Unavailable)
     }
-    async fn document(&self, path: &[&str]) -> Result<Option<Value>, RunStoreError> {
+    pub(crate) async fn document(&self, path: &[&str]) -> Result<Option<Value>, RunStoreError> {
         let response = self.request(reqwest::Method::GET, path, None).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);

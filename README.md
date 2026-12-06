@@ -2,7 +2,7 @@
 
 Rust API for Cortex. The gateway owns authentication and supplies the user identity.
 The API uses PostgreSQL for chat relations, Valkey for active text and scheduling,
-Hippocampus for memory and files, and CouchDB for run records. Ollama runs locally.
+Hippocampus for memory and files, and CouchDB for run records and versioned Remote event payloads. Ollama runs locally.
 
 Debian document extraction requires `antiword catdoc pandoc python3-xlrd python3-openpyxl bubblewrap util-linux coreutils` on each local extraction host.
 
@@ -121,3 +121,12 @@ Host resource and evaluation limits (RTX 4070 Laptop 8 GB, 16 GB host RAM):
 
 Plain labelled context is the default selected by the fixed real-model experiment.
 JSON and TOON remain configurable for model context. Service traffic stays JSON.
+
+
+## Remote event storage
+
+PostgreSQL owns the ordered event, session and command relationships, document ID, schema name and schema version. The normalized schema tables declare each permitted payload field, type, nullability and required status. The API validates incoming events and checks the published field definitions before publishing a document. The separate CouchDB database `cortex_remote_payloads` holds the command catalog, command result and progress details. Remote files use FSM references.
+
+Migration 17 records the remote prompt source. Migration 18 installs the document references, schema definitions and cleanup queue. With the old writer stopped, run the explicit migrator with `cortex --prepare` to copy and read back every legacy payload while preserving its original columns. Running `migrate cortex` rechecks equality and applies migration 19. Use `test` for the isolated database pair. Existing migration files remain in the ledger for upgrades.
+
+Replay enforces session ownership and resolves only the documents referenced by the selected events. The cleanup queue retains failed-write reservations and follows event deletion on session expiry or unregister. Existing run-record validation and FSM retention are independent.
