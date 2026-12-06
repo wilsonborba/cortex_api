@@ -236,17 +236,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         (runtime, personas, agent_runs)
     };
+    let db_target = if production {
+        RunDatabase::Primary
+    } else {
+        RunDatabase::Test
+    };
     let remote_documents =
-        cortex_api::dal::local::remote_documents::RemoteDocuments::new(if production {
-            RunDatabase::Primary
-        } else {
-            RunDatabase::Test
-        })
-        .map_err(|_| "Remote payload store configuration failed")?;
+        cortex_api::dal::local::remote_documents::RemoteDocuments::new(db_target)
+            .map_err(|_| "Remote payload store configuration failed")?;
     remote_documents
         .initialize()
         .await
         .map_err(|_| "Remote payload store unavailable")?;
+    let android_release_store = cortex_api::dal::local::android_releases::AndroidReleaseStore::new(
+        chat_pool.clone(),
+        db_target,
+    )
+    .map_err(|_| "Android release store configuration failed")?;
+    android_release_store
+        .initialize()
+        .await
+        .map_err(|_| "Android release store unavailable")?;
+    let _ = android_release_store.clean().await;
+    let android_releases =
+        cortex_api::domain::services::android_releases::AndroidReleaseService::new(
+            android_release_store,
+            config.fsm_service.clone(),
+        );
     let remote_cli = cortex_api::domain::services::remote_cli::RemoteCliService::new(
         std::sync::Arc::new(
             cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(
@@ -319,6 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ledger,
         remote_cli,
         agent_runs,
+        android_releases: Some(android_releases),
     });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(address = %config.listen, "Server started");
