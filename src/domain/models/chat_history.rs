@@ -69,8 +69,15 @@ pub struct ChatWithMemory {
     pub memory_node_id: Option<String>,
 }
 #[derive(Serialize)]
+pub struct AttachmentRef {
+    pub file_id: String,
+    pub name: Option<String>,
+}
+#[derive(Serialize)]
 pub struct ChatPage {
     pub chat: ChatWithMemory,
     pub inputs: Vec<ChatInput>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub input_attachments: std::collections::HashMap<Uuid, Vec<AttachmentRef>>,
     pub outputs: Vec<OutputDetails>,
 }

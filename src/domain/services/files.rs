@@ -81,6 +81,7 @@ fn parse_selection(
     match kind {
         "all" if spec.is_empty() => {
             if content_type.starts_with("text/")
+                || crate::dal::local::office::format(&file.name, &content_type).is_some()
                 || content_type == "application/pdf"
                 || content_type
                     == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -255,11 +256,41 @@ impl FileProxy {
         caller: &Caller,
         file: DocumentFile,
         temporary: bool,
+        require_readable: bool,
         selection_kind: Option<&str>,
         selection_spec: Option<&str>,
     ) -> Result<Upload, ProcessNumber> {
         if file.bytes.len() > self.config.file_bytes {
             return Err(process_numbers::FILE_SIZE);
+        }
+        let mut file = file;
+        // Browsers and Android document providers sometimes report only the container MIME.
+        let ext = std::path::Path::new(&file.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            file.content_type.as_str(),
+            "" | "application/octet-stream" | "application/zip" | "application/x-ole-storage"
+        ) {
+            let mime = match ext.as_str() {
+                "pdf" => Some("application/pdf"),
+                "docx" => {
+                    Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                }
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "png" => Some("image/png"),
+                "webp" => Some("image/webp"),
+                "gif" => Some("image/gif"),
+                "bmp" => Some("image/bmp"),
+                "heic" => Some("image/heic"),
+                "heif" => Some("image/heif"),
+                _ => crate::dal::local::office::mime(&ext),
+            };
+            if let Some(mime) = mime {
+                file.content_type = mime.to_owned();
+            }
         }
         let selection = parse_selection(&file, selection_kind, selection_spec)?;
         if selection.is_some() && !temporary {
@@ -281,8 +312,15 @@ impl FileProxy {
                             .await
                             .unwrap_or_default();
                     } else {
-                        text = self.extractor.extract(file.clone(), &events).await.text();
+                        let extracted = self.extractor.extract(file.clone(), &events).await;
+                        if require_readable && let Some(error) = extracted.error {
+                            return Err(error);
+                        }
+                        text = extracted.text();
                     }
+                }
+                if require_readable && !is_image && text.trim().is_empty() {
+                    return Err(process_numbers::FILE_EXTRACTION);
                 }
                 if !text.is_empty() {
                     pages.push(ContextText {

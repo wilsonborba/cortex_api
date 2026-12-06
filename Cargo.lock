@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-api"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -554,6 +554,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "tempfile",
  "tesseract",
  "text-splitter",
  "texting_robots",
