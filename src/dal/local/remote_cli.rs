@@ -1109,7 +1109,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                     ));
                 }
             }
-            if let Some((command_id, expected_kind)) = cli_progress_command_id(kind, payload)? {
+            if let Some((command_id, expected_kind)) =
+                cli_progress_command_id(kind, payload, ack_command_id)?
+            {
                 let actual_kind: Option<String> = sqlx::query_scalar(
                     "SELECT kind FROM remote_cli_commands
                      WHERE session_id = $1 AND seq = $2",
@@ -1119,7 +1121,11 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
-                if actual_kind.as_deref() != Some(expected_kind) {
+                if !actual_kind.as_deref().is_some_and(|actual| {
+                    expected_kind
+                        .iter()
+                        .any(|kind| kind_to_str(*kind) == actual)
+                }) {
                     return Err(RemoteCliError::BadRequest(
                         "command_id does not match this progress event".into(),
                     ));
@@ -1128,10 +1134,11 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let now = ts_from_ms(now_ms);
 
             if let Some(cmd_id) = ack_command_id {
-                sqlx::query(
+                let updated = sqlx::query(
                     "UPDATE remote_cli_commands
                      SET acked_at = COALESCE(acked_at, $3)
-                     WHERE session_id = $1 AND seq = $2",
+                     WHERE session_id = $1 AND seq = $2 AND expired_reported_at IS NULL
+                       AND (acked_at IS NOT NULL OR created_at + make_interval(secs => ttl_ms::double precision / 1000.0) >= $3)",
                 )
                 .bind(sid)
                 .bind(cmd_id as i64)
@@ -1139,6 +1146,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
+                if updated.rows_affected() == 0 {
+                    return Err(RemoteCliError::CommandExpired);
+                }
             }
 
             let turn_id = json_opt_str(payload, "turn_id");
@@ -1499,7 +1509,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let rows = sqlx::query(
                 "SELECT seq, kind, prompt_text, turn_id, approval_id, approved, created_at
                  FROM remote_cli_commands
-                 WHERE session_id = $1 AND seq > $2
+                 WHERE session_id = $1 AND seq > $2 AND expired_reported_at IS NULL
                  ORDER BY seq ASC",
             )
             .bind(sid)

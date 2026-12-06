@@ -268,6 +268,10 @@ pub const REMOTE_CHAT_BINDING_CONFLICT: ProcessNumber = ProcessNumber {
     number: 1064,
     message: "The Remote conversation binding changed; refresh and retry",
 };
+pub const REMOTE_COMMAND_EXPIRED: ProcessNumber = ProcessNumber {
+    number: 1065,
+    message: "The remote command expired before acknowledgement",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -334,6 +338,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     TOOL_IDLE_TIMEOUT,
     AUDIO_NO_SPEECH,
     REMOTE_CHAT_BINDING_CONFLICT,
+    REMOTE_COMMAND_EXPIRED,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {
