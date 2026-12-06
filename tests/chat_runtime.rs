@@ -1827,6 +1827,15 @@ async fn selected_temporary_files_are_preflighted_and_context_is_turn_scoped() {
         .unwrap();
     assert_eq!(expired.status(), StatusCode::NOT_FOUND);
 
+    let (status, answer) = call(
+        &rt, "/chats", Some("alice"),
+        json!({"app_id":"cortex", "chat_origin":"cli", "text":"Describe the attached picture", "file_ids":[image_id]}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(
+        model.image_payloads.lock().unwrap().last().unwrap(),
+        &[base64::engine::general_purpose::STANDARD.encode(&png)]
+    );
     let baseline_chats: i64 = sqlx::query_scalar("SELECT count(*) FROM chats")
         .fetch_one(&pool)
         .await

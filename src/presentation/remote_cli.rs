@@ -83,6 +83,9 @@ fn map_err(err: RemoteCliError) -> Response {
             StatusCode::CONFLICT,
             process_numbers::REMOTE_APPROVAL_ANSWERED,
         ),
+        RemoteCliError::CommandExpired => {
+            response::error(StatusCode::GONE, process_numbers::REMOTE_COMMAND_EXPIRED)
+        }
         RemoteCliError::BindingConflict => response::error(
             StatusCode::CONFLICT,
             process_numbers::REMOTE_CHAT_BINDING_CONFLICT,
