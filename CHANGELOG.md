@@ -1,6 +1,11 @@
 # Changelog
 
 
+## v2.7.1 - 2026-12-06
+
+- Pass temporary phone and terminal images to the vision model in saved chats.
+- Accept command receipts from the released CLI and reject delivery of expired prompts.
+
 ## v2.7.0 - 2026-12-06
 
 
