@@ -190,20 +190,80 @@ impl Chats {
         scope: &AppUser,
         session: Uuid,
     ) -> Result<Vec<String>, StorageError> {
-        Ok(sqlx::query_scalar("SELECT o.memory_id FROM chat_outputs o JOIN chats c USING(session_id) WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3 AND o.memory_id IS NOT NULL UNION SELECT f.memory_id FROM chat_input_files f JOIN chat_inputs i USING(input_id) JOIN chats c USING(session_id) WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3 ORDER BY 1").bind(session).bind(&scope.app_id).bind(&scope.user_id).fetch_all(&self.pool).await?)
-    }
-    /// Hard delete. The foreign keys remove every row of the chat in the
-    /// same statement, so it is one transaction (13.5).
-    pub async fn delete_chat(&self, scope: &AppUser, session: Uuid) -> Result<u64, StorageError> {
-        Ok(
-            sqlx::query("DELETE FROM chats WHERE session_id=$1 AND app_id=$2 AND user_id=$3")
-                .bind(session)
-                .bind(&scope.app_id)
-                .bind(&scope.user_id)
-                .execute(&self.pool)
-                .await?
-                .rows_affected(),
+        Ok(sqlx::query_scalar(
+            "WITH RECURSIVE tree AS (
+                SELECT $1::uuid AS session_id
+                UNION
+                SELECT ch.child_chat_session_id
+                FROM remote_cli_children ch
+                JOIN tree t ON ch.parent_chat_session_id = t.session_id
+                WHERE ch.child_chat_session_id IS NOT NULL
+            )
+            SELECT o.memory_id
+            FROM chat_outputs o
+            JOIN chats c USING(session_id)
+            JOIN tree t ON t.session_id = c.session_id
+            WHERE c.app_id=$2 AND c.user_id=$3 AND o.memory_id IS NOT NULL
+            UNION
+            SELECT f.memory_id
+            FROM chat_input_files f
+            JOIN chat_inputs i USING(input_id)
+            JOIN chats c USING(session_id)
+            JOIN tree t ON t.session_id = c.session_id
+            WHERE c.app_id=$2 AND c.user_id=$3
+            ORDER BY 1",
         )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    /// Hard delete. Removes any bound remote control sessions, child agent
+    /// chats, and all chat rows atomically in one transaction (13.5).
+    pub async fn delete_chat(&self, scope: &AppUser, session: Uuid) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let tree_ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE tree AS (
+                SELECT $1::uuid AS session_id
+                UNION
+                SELECT ch.child_chat_session_id
+                FROM remote_cli_children ch
+                JOIN tree t ON ch.parent_chat_session_id = t.session_id
+                WHERE ch.child_chat_session_id IS NOT NULL
+            )
+            SELECT c.session_id
+            FROM tree t
+            JOIN chats c ON c.session_id = t.session_id
+            WHERE c.app_id = $2 AND c.user_id = $3",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if tree_ids.is_empty() {
+            return Ok(0);
+        }
+        sqlx::query(
+            "DELETE FROM remote_cli_sessions
+             WHERE owner_user = $1 AND chat_session_id = ANY($2)",
+        )
+        .bind(&scope.user_id)
+        .bind(&tree_ids)
+        .execute(&mut *tx)
+        .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM chats WHERE session_id = ANY($1) AND app_id = $2 AND user_id = $3",
+        )
+        .bind(&tree_ids)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
     }
     pub async fn running_chats(
         &self,
