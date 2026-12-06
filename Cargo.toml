@@ -1,10 +1,11 @@
 [package]
 name = "cortex-api"
 default-run = "cortex-api"
-version = "2.7.2"
+version = "2.7.3"
 edition = "2024"
 
 [dependencies]
+tempfile = "3"
 futures-util = "0.3"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }

@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.7.3
+
+Read legacy and modern Office documents and include scoped attachment references for each remote chat input.
+
 ## v2.7.2 - 2026-12-06
 
 - Deliver stage notices to Remote and bound vision encoder memory on the production GPU.

@@ -39,6 +39,24 @@ impl Chats {
     pub async fn files(&self, s: &AppUser, id: Uuid) -> Result<Vec<InputFile>, StorageError> {
         Ok(sqlx::query_as("SELECT f.* FROM chat_input_files f JOIN chat_inputs i USING(input_id) JOIN chats c USING(session_id) WHERE f.input_id=$1 AND c.app_id=$2 AND c.user_id=$3 ORDER BY f.position").bind(id).bind(&s.app_id).bind(&s.user_id).fetch_all(&self.pool).await?)
     }
+    pub async fn page_files(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        inputs: &[Uuid],
+    ) -> Result<Vec<InputFile>, StorageError> {
+        Ok(sqlx::query_as(
+            "SELECT f.* FROM chat_input_files f JOIN chat_inputs i USING(input_id)
+                           JOIN chats c USING(session_id) WHERE i.session_id=$1 AND c.app_id=$2
+                           AND c.user_id=$3 AND f.input_id=ANY($4) ORDER BY f.input_id, f.position",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .bind(inputs)
+        .fetch_all(&self.pool)
+        .await?)
+    }
     pub async fn insert_output(&self, s: &AppUser, o: &ChatOutput) -> Result<(), StorageError> {
         inserted(sqlx::query("INSERT INTO chat_outputs(output_id,input_id,session_id,status,text,thinking_text,memory_id,created_at,finished_at) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 FROM chat_inputs i JOIN chats c USING(session_id) WHERE i.input_id=$2 AND i.session_id=$3 AND c.app_id=$10 AND c.user_id=$11").bind(o.output_id).bind(o.input_id).bind(o.session_id).bind(&o.status).bind(&o.text).bind(&o.thinking_text).bind(&o.memory_id).bind(o.created_at).bind(o.finished_at).bind(&s.app_id).bind(&s.user_id).execute(&self.pool).await?.rows_affected())
     }
