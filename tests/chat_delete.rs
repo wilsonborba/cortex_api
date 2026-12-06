@@ -176,3 +176,168 @@ async fn hippocampus_first_then_sql_failure_keeps_chat_repeat_and_other_user() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires cortex_api_test; uses a unique temporary schema"]
+async fn deleting_remote_cli_chat_removes_bound_remote_session_events_and_children() {
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_delete_remote_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+
+    let repo = Chats { pool: pool.clone() };
+    let config = Config::default();
+    let caller = Caller {
+        app_id: "cortex".into(),
+        user_id: Some("alice".into()),
+        is_admin: false,
+    };
+    let parent_body: NewChat =
+        serde_json::from_value(json!({"app_id":"cortex","text":"parent remote prompt"})).unwrap();
+    let mut parent = new_permanent(&config, &caller, parent_body, &[], chrono::Utc::now()).unwrap();
+    parent.new_chat.as_mut().unwrap().chat_origin =
+        cortex_api::domain::models::storage::ChatOrigin::Cli;
+    repo.save_accepted(&parent).await.unwrap();
+    sqlx::query("UPDATE chat_outputs SET status='done', memory_id='m-parent' WHERE output_id=$1")
+        .bind(parent.output.output_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let child_body: NewChat =
+        serde_json::from_value(json!({"app_id":"cortex","text":"child remote task"})).unwrap();
+    let mut child = new_permanent(&config, &caller, child_body, &[], chrono::Utc::now()).unwrap();
+    child.new_chat.as_mut().unwrap().chat_origin =
+        cortex_api::domain::models::storage::ChatOrigin::Cli;
+    repo.save_accepted(&child).await.unwrap();
+    sqlx::query("UPDATE chats SET is_agent_child = true WHERE session_id = $1")
+        .bind(child.input.session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat_outputs SET status='done', memory_id='m-child' WHERE output_id=$1")
+        .bind(child.output.output_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let remote_session_id = Uuid::now_v7();
+    let child_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO remote_cli_sessions (session_id, owner_user, device_name, platform, cli_connected, last_seen_at, created_at, chat_session_id)
+         VALUES ($1, 'alice', 'Termux', 'android', true, now(), now(), $2)",
+    )
+    .bind(remote_session_id)
+    .bind(parent.input.session_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_cli_commands (session_id, seq, kind, prompt_text, ttl_ms, created_at)
+         VALUES ($1, 1, 'prompt', '/web', 60000, now())",
+    )
+    .bind(remote_session_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_cli_events (session_id, seq, kind, command_id, status, message_text, created_at)
+         VALUES ($1, 1, 'progress', 1, 'command_received', 'ok', now())",
+    )
+    .bind(remote_session_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO remote_cli_children (
+            session_id, child_id, parent_run_id, parent_chat_session_id, parent_output_id,
+            parent_call_id, child_chat_session_id, child_output_id, role, task,
+            budget_tokens, depth, status, created_at, updated_at
+         ) VALUES ($1, $2, 'run-1', $3, $4, $5, $6, $7, 'researcher', 'inspect', 128, 1, 'completed', now(), now())",
+    )
+    .bind(remote_session_id)
+    .bind(child_id)
+    .bind(parent.input.session_id)
+    .bind(parent.output.output_id)
+    .bind(Uuid::now_v7())
+    .bind(child.input.session_id)
+    .bind(child.output.output_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let double = Double::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let remote = Router::new()
+        .route(
+            "/api/v1/memories/delete",
+            post(
+                |State(d): State<Double>, Json(body): Json<Value>| async move {
+                    d.calls.lock().unwrap().push(body);
+                    (StatusCode::OK, Json(json!({"data":["m-child","m-parent"]})))
+                },
+            ),
+        )
+        .with_state(double.clone());
+    tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+
+    let app = with_response_contract(router(ChatDelete {
+        history: ChatHistory {
+            repo: repo.clone(),
+            config: config.clone(),
+            hippocampus: Hippocampus::new(&config).unwrap(),
+            runs: None,
+        },
+        hippocampus: Hippocampus::new(&Config {
+            hippocampus_url: url,
+            ..Default::default()
+        })
+        .unwrap(),
+    }));
+
+    let response = app
+        .oneshot(
+            Request::delete(format!("/chats/{}", parent.input.session_id))
+                .header("x-uuid", "alice")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = double.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["memory_ids"], json!(["m-child", "m-parent"]));
+    for table in [
+        "chats",
+        "chat_inputs",
+        "chat_outputs",
+        "remote_cli_sessions",
+        "remote_cli_commands",
+        "remote_cli_events",
+        "remote_cli_children",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
