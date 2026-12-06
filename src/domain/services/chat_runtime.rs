@@ -374,7 +374,9 @@ impl Run {
                     let file_id =
                         Uuid::parse_str(id).map_err(|_| process_numbers::FILE_NOT_FOUND)?;
                     let file = rt.temporary.file(caller, file_id).await?;
-                    if file.pages.is_empty() {
+                    if let Some(image) = file.image.filter(|data| !data.is_empty()) {
+                        images.push(image);
+                    } else if file.pages.is_empty() {
                         return Err(process_numbers::FILE_NOT_FOUND);
                     }
                     temporary_pages.extend(file.pages);

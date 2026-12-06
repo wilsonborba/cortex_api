@@ -190,7 +190,8 @@ pub fn cli_progress_details_value(
 pub fn cli_progress_command_id(
     kind: RemoteEventKind,
     payload: &serde_json::Value,
-) -> Result<Option<(u64, &'static str)>, RemoteCliError> {
+    ack_command_id: Option<u64>,
+) -> Result<Option<(u64, &'static [RemoteEventKind])>, RemoteCliError> {
     if kind != RemoteEventKind::Progress
         || !payload
             .as_object()
@@ -206,9 +207,27 @@ pub fn cli_progress_command_id(
     let stage = payload.get("stage").and_then(serde_json::Value::as_str);
     let status = payload.get("status").and_then(serde_json::Value::as_str);
     let event = payload.get("event").and_then(serde_json::Value::as_str);
-    let expected_kind = match stage {
-        Some(CLI_COMMAND_RESULT_STAGE) => "prompt",
-        Some("accept") if event == Some("stage") && status == Some("started") => "prompt",
+    use RemoteEventKind::{ApprovalAnswer, Cancel, Prompt};
+    if ack_command_id.is_some_and(|ack| ack != id) {
+        return Err(bad_progress("receipt command IDs must match"));
+    }
+    let expected_kind: &[RemoteEventKind] = match stage {
+        None if event.is_none() && ack_command_id == Some(id) => match status {
+            Some("prompt_received" | "prompt_queued" | "command_received" | "invalid_prompt") => {
+                &[Prompt]
+            }
+            Some("approval_received" | "stale_approval_answer" | "invalid_approval_answer") => {
+                &[ApprovalAnswer]
+            }
+            Some("output_not_active") => &[Cancel, ApprovalAnswer],
+            Some(
+                "no_active_turn" | "cancel_failed" | "cancel_requested" | "cancel_pending"
+                | "cancelled",
+            ) => &[Cancel],
+            _ => return Err(bad_progress("invalid command receipt status")),
+        },
+        Some(CLI_COMMAND_RESULT_STAGE) => &[Prompt],
+        Some("accept") if event == Some("stage") && status == Some("started") => &[Prompt],
         None if event.is_none()
             && matches!(
                 status,
@@ -222,7 +241,7 @@ pub fn cli_progress_command_id(
                 )
             ) =>
         {
-            "cancel"
+            &[Cancel]
         }
         _ => {
             return Err(bad_progress(
@@ -439,6 +458,7 @@ pub enum RemoteCliError {
     Forbidden,
     AlreadyAnswered,
     BindingConflict,
+    CommandExpired,
     BadRequest(String),
     Unavailable,
 }
@@ -592,6 +612,7 @@ struct PendingCommand {
     event_id: u64,
     expires_at_ms: u64,
     acked: bool,
+    expired: bool,
 }
 
 struct MemSession {
@@ -844,6 +865,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 event_id: ev.id,
                 expires_at_ms: now_ms.saturating_add(command_ttl_ms.max(1)),
                 acked: false,
+                expired: false,
             });
             Ok(ev)
         })
@@ -878,6 +900,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 event_id: cli_ev.id,
                 expires_at_ms: now_ms.saturating_add(command_ttl_ms.max(1)),
                 acked: false,
+                expired: false,
             });
             s.next_ctrl_seq += 1;
             s.ctrl_events.push(RemoteCliEvent {
@@ -906,12 +929,12 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             require_mem_phone_control(s, caller)?;
             validate_cli_progress_payload(kind, payload)?;
             cli_progress_details(kind, payload)?;
-            if let Some((command_id, expected_kind)) = cli_progress_command_id(kind, payload)?
-                && !s.cli_commands.iter().any(|event| {
-                    event.id == command_id
-                        && ((expected_kind == "prompt" && event.kind == RemoteEventKind::Prompt)
-                            || (expected_kind == "cancel" && event.kind == RemoteEventKind::Cancel))
-                })
+            if let Some((command_id, expected_kind)) =
+                cli_progress_command_id(kind, payload, ack_command_id)?
+                && !s
+                    .cli_commands
+                    .iter()
+                    .any(|event| event.id == command_id && expected_kind.contains(&event.kind))
             {
                 return Err(bad_progress(
                     "command_id does not match this progress event",
@@ -924,6 +947,16 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                     .any(|event| event.id == command_id && event.kind == RemoteEventKind::Prompt)
             {
                 return Err(bad_progress("command_id does not belong to this session"));
+            }
+            if let Some(id) = ack_command_id {
+                let pending = s
+                    .pending_commands
+                    .iter()
+                    .find(|p| p.event_id == id)
+                    .ok_or_else(|| bad_progress("unknown receipt command"))?;
+                if pending.expired || (!pending.acked && now_ms > pending.expires_at_ms) {
+                    return Err(RemoteCliError::CommandExpired);
+                }
             }
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = payload
@@ -1002,6 +1035,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 event_id: cli_ev.id,
                 expires_at_ms: now_ms.saturating_add(command_ttl_ms.max(1)),
                 acked: false,
+                expired: false,
             });
             s.next_ctrl_seq += 1;
             s.ctrl_events.push(RemoteCliEvent {
@@ -1026,6 +1060,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 for p in &mut s.pending_commands {
                     if !p.acked && now_ms > p.expires_at_ms {
                         p.acked = true;
+                        p.expired = true;
                         expired.push(p.event_id);
                     }
                 }
@@ -1071,7 +1106,13 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             require_mem_phone_control(s, caller)?;
             Ok(s.cli_commands
                 .iter()
-                .filter(|e| e.id > after_cursor)
+                .filter(|e| {
+                    e.id > after_cursor
+                        && !s
+                            .pending_commands
+                            .iter()
+                            .any(|p| p.event_id == e.id && p.expired)
+                })
                 .cloned()
                 .collect())
         })
@@ -1244,6 +1285,93 @@ mod local_session_tests {
             "command_catalog": {"version":1,"commands":[{"name":"/cmd","description":"x".repeat(MAX_CLI_COMMAND_DESCRIPTION_BYTES + 1),"remote_safe":true}]}
         });
         assert!(validate_cli_progress_payload(RemoteEventKind::Progress, &too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn released_cli_receipts_accept_phone_files_and_skip_expired_prompts() {
+        let store = InMemoryRemoteCliStore::default();
+        let session = store
+            .register("alice", "termux", "android", true, 1, 1000)
+            .await
+            .unwrap();
+        let id = &session.session_id;
+        let files = vec!["image-file".to_owned()];
+        let mut now = 2;
+        for status in ["prompt_received", "prompt_queued", "command_received"] {
+            let cmd = store
+                .send_prompt(id, "alice", "describe", &files, now, 10, 1000)
+                .await
+                .unwrap();
+            let replay = store
+                .cli_commands_since(id, "alice", cmd.id - 1)
+                .await
+                .unwrap();
+            assert_eq!(replay[0].payload["file_ids"], serde_json::json!(files));
+            let receipt = serde_json::json!({"status":status,"command_id":cmd.id});
+            assert!(
+                store
+                    .post_cli_event(
+                        id,
+                        "alice",
+                        RemoteEventKind::Progress,
+                        &receipt,
+                        Some(cmd.id + 1),
+                        now + 1,
+                        1000
+                    )
+                    .await
+                    .is_err()
+            );
+            store
+                .post_cli_event(
+                    id,
+                    "alice",
+                    RemoteEventKind::Progress,
+                    &receipt,
+                    Some(cmd.id),
+                    now + 1,
+                    1000,
+                )
+                .await
+                .unwrap();
+            now += 20;
+        }
+        let cmd = store
+            .send_prompt(id, "alice", "late", &[], now, 10, 1000)
+            .await
+            .unwrap();
+        let receipt = serde_json::json!({"status":"prompt_received","command_id":cmd.id});
+        assert_eq!(
+            store
+                .post_cli_event(
+                    id,
+                    "alice",
+                    RemoteEventKind::Progress,
+                    &receipt,
+                    Some(cmd.id),
+                    now + 11,
+                    1000
+                )
+                .await
+                .unwrap_err(),
+            RemoteCliError::CommandExpired
+        );
+        store.expire_pending_commands(now + 12).await.unwrap();
+        assert!(
+            store
+                .cli_commands_since(id, "alice", cmd.id - 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let events = store.ctrl_events_since(id, "alice", 0).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == RemoteEventKind::CommandExpired)
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -1036,6 +1036,7 @@ fn map_remote_error(error: RemoteCliError) -> Response {
         RemoteCliError::NotFound => (StatusCode::NOT_FOUND, p::REMOTE_SESSION_NOT_FOUND),
         RemoteCliError::Forbidden => (StatusCode::FORBIDDEN, p::REMOTE_SESSION_FORBIDDEN),
         RemoteCliError::AlreadyAnswered => (StatusCode::CONFLICT, p::REMOTE_APPROVAL_ANSWERED),
+        RemoteCliError::CommandExpired => (StatusCode::GONE, p::REMOTE_COMMAND_EXPIRED),
         RemoteCliError::BindingConflict => (StatusCode::CONFLICT, p::REMOTE_CHAT_BINDING_CONFLICT),
         RemoteCliError::BadRequest(_) => (StatusCode::BAD_REQUEST, p::INVALID_DATA),
         RemoteCliError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, p::REMOTE_CLI_UNAVAILABLE),
