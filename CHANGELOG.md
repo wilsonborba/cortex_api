@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.7.5
+
+Replace static Android APK release environment variables with admin-only CRUD routes backed by normalized PostgreSQL rows, schema-validated CouchDB release metadata, and FSM binary storage.
+
 ## v2.7.4
 
 Retain the sending client type across command-stream reconnects. Move Remote catalogs, results and progress details to schema-validated CouchDB documents. Backfill and read back existing payloads before retiring the three JSONB columns.

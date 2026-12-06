@@ -490,6 +490,7 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
         ledger,
         remote_cli,
         agent_runs,
+        android_releases: None,
     });
     (app, runtime)
 }
