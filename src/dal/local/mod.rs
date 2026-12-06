@@ -9,6 +9,8 @@ pub mod documents;
 pub mod exchange_memory;
 
 pub mod agent_runs;
+pub mod android_releases;
+pub mod document_schema;
 pub mod office;
 pub mod output_inspection;
 pub mod remote_cli;

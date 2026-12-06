@@ -1,5 +1,6 @@
 use cortex_api::dal::{
     local::{
+        android_releases::AndroidReleaseStore,
         database::{self, Target},
         remote_documents::RemoteDocuments,
     },
@@ -63,6 +64,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     all.run(&pool).await?;
+    let android_store = AndroidReleaseStore::new(pool.clone(), docs_db)
+        .map_err(|_| "Android release store configuration failed")?;
+    android_store
+        .initialize()
+        .await
+        .map_err(|_| "Android release database unavailable")?;
     println!("Database migrations passed");
     Ok(())
 }
