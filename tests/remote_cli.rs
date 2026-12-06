@@ -564,6 +564,15 @@ fn lazy_test_pool() -> sqlx::PgPool {
         .unwrap()
 }
 
+async fn test_documents() -> cortex_api::dal::local::remote_documents::RemoteDocuments {
+    let docs = cortex_api::dal::local::remote_documents::RemoteDocuments::new(
+        cortex_api::dal::remote::runs::RunDatabase::Test,
+    )
+    .unwrap();
+    docs.initialize().await.unwrap();
+    docs
+}
+
 async fn json_req(
     app: &axum::Router,
     method: &str,
@@ -844,7 +853,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         let cache = RedisCache::new(None, Duration::from_millis(25));
         let config = Config::default();
         let remote_cli = RemoteCliService::new(
-            Arc::new(PostgresRemoteCliStore::new(pool.clone())),
+            Arc::new(PostgresRemoteCliStore::new(pool.clone(), test_documents().await)),
             cache.clone(),
             &config,
         );
@@ -1425,7 +1434,10 @@ async fn bound_child_parent_cancel_waits_for_real_chat_runtime_provider_stop() {
     let cache = RedisCache::new(None, Duration::from_millis(25));
     let config = Config::default();
     let remote_cli = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone())),
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
         cache.clone(),
         &config,
     );
@@ -1755,7 +1767,10 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
     };
     let cache = RedisCache::new(None, Duration::from_millis(50));
     let remote_cli = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone())),
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
         cache.clone(),
         &config,
     );
@@ -1970,7 +1985,10 @@ async fn remote_cli_postgres_and_valkey_multi_instance_persistence_and_sse_fanou
 
     // Instance 1
     let svc1 = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone())),
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
         cache.clone(),
         &config,
     );
@@ -2001,7 +2019,10 @@ async fn remote_cli_postgres_and_valkey_multi_instance_persistence_and_sse_fanou
 
     // Instance 2: brand-new service instance with no shared in-memory state
     let svc2 = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone())),
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
         cache.clone(),
         &config,
     );
@@ -2117,7 +2138,7 @@ async fn remote_cli_postgres_and_valkey_multi_instance_persistence_and_sse_fanou
 }
 
 #[tokio::test]
-async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
+async fn remote_cli_typed_progress_replays_versioned_documents_and_command_identity() {
     dotenvy::dotenv().ok();
     if std::env::var_os("CORTEX_TEST_DATABASE_URL").is_none() {
         eprintln!(
@@ -2142,7 +2163,7 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
 
     async {
         sqlx::migrate!().run(&pool).await.unwrap();
-        let store = PostgresRemoteCliStore::new(pool.clone());
+        let store = PostgresRemoteCliStore::new(pool.clone(), test_documents().await);
         let alice = store
             .register("alice", "phone", "android", true, 10, 60_000)
             .await
@@ -2152,15 +2173,15 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
             .await
             .unwrap();
         let first = store
-            .send_prompt(&alice.session_id, "alice", "/one", &[], 11, 10_000, 60_000)
+            .send_prompt(&alice.session_id, "alice", "/one", &[], None, 11, 10_000, 60_000)
             .await
             .unwrap();
         let second = store
-            .send_prompt(&alice.session_id, "alice", "/two", &[], 12, 10_000, 60_000)
+            .send_prompt(&alice.session_id, "alice", "/two", &[], None, 12, 10_000, 60_000)
             .await
             .unwrap();
         let _bob_command = store
-            .send_prompt(&bob.session_id, "bob", "/other", &[], 13, 10_000, 60_000)
+            .send_prompt(&bob.session_id, "bob", "/other", &[], None, 13, 10_000, 60_000)
             .await
             .unwrap();
         let catalog = json!({
@@ -2328,35 +2349,15 @@ async fn remote_cli_typed_progress_uses_postgres_jsonb_and_command_identity() {
         assert_eq!(replay[6].payload["turn_id"], output_id.to_string());
         assert_eq!(replay[7].payload, cancel_ack);
 
-        let persisted: serde_json::Value = sqlx::query_scalar(
-            "SELECT command_catalog FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_commands_v1'",
-        )
-        .bind(Uuid::parse_str(&alice.session_id).unwrap())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(persisted, catalog["command_catalog"]);
-        let result_rows: Vec<(i64, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-            "SELECT command_id, status, command_result FROM remote_cli_events WHERE session_id = $1 AND stage = 'cli_command_result_v1' ORDER BY seq",
-        )
-        .bind(Uuid::parse_str(&alice.session_id).unwrap())
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            result_rows,
-            vec![
-                (
-                    second.id as i64,
-                    Some("completed".into()),
-                    Some(json!({
-                        "version": 1,
-                        "text": "Available models:\n• local-small\tready\nUse /model <id> to select."
-                    }))
-                ),
-                (first.id as i64, Some("failed".into()), None)
-            ]
-        );
+        let rows:Vec<(Uuid,i32)>=sqlx::query_as("SELECT document_id,schema_version FROM remote_cli_events WHERE session_id=$1 AND stage='cli_commands_v1'").bind(Uuid::parse_str(&alice.session_id).unwrap()).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(),1);
+        let docs=test_documents().await;
+        assert_eq!(docs.read(rows[0].0,rows[0].1).await.unwrap()["command_catalog"],catalog["command_catalog"]);
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND data_type IN ('json','jsonb','ARRAY')").fetch_one(&pool).await.unwrap();
+        assert_eq!(count,0);
+        store.unregister(&alice.session_id,"alice").await.unwrap();
+        docs.clean(&pool).await.unwrap();
+        assert!(docs.read(rows[0].0,1).await.is_err());
     }
     .await;
     pool.close().await;
@@ -2442,7 +2443,7 @@ async fn remote_cli_chat_binding_is_owner_origin_cas_and_running_output_safe() {
         insert_chat(&pool, alice_web_chat, "alice", "web", false).await;
         insert_chat(&pool, bob_chat, "bob", "cli", false).await;
 
-        let store = PostgresRemoteCliStore::new(pool.clone());
+        let store = PostgresRemoteCliStore::new(pool.clone(), test_documents().await);
         let alice = store
             .register("alice", "phone", "android", true, 1, 60_000)
             .await

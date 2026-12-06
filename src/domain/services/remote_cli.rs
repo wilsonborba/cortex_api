@@ -528,6 +528,7 @@ pub trait RemoteCliStore: Send + Sync {
         caller: &'a str,
         prompt: &'a str,
         file_ids: &'a [String],
+        source: Option<&'static str>,
         now_ms: u64,
         command_ttl_ms: u64,
         session_ttl_ms: u64,
@@ -842,6 +843,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         caller: &'a str,
         prompt: &'a str,
         file_ids: &'a [String],
+        source: Option<&'static str>,
         now_ms: u64,
         command_ttl_ms: u64,
         session_ttl_ms: u64,
@@ -857,7 +859,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
             let ev = RemoteCliEvent {
                 id: s.next_cli_seq,
                 kind: RemoteEventKind::Prompt,
-                payload: serde_json::json!({ "prompt": prompt, "file_ids": file_ids }),
+                payload: serde_json::json!({ "prompt": prompt, "file_ids": file_ids, "source": source }),
                 created_at_ms: now_ms,
             };
             s.cli_commands.push(ev.clone());
@@ -1306,7 +1308,7 @@ mod local_session_tests {
         let mut now = 2;
         for status in ["prompt_received", "prompt_queued", "command_received"] {
             let cmd = store
-                .send_prompt(id, "alice", "describe", &files, now, 10, 1000)
+                .send_prompt(id, "alice", "describe", &files, None, now, 10, 1000)
                 .await
                 .unwrap();
             let replay = store
@@ -1344,7 +1346,7 @@ mod local_session_tests {
             now += 20;
         }
         let cmd = store
-            .send_prompt(id, "alice", "late", &[], now, 10, 1000)
+            .send_prompt(id, "alice", "late", &[], None, now, 10, 1000)
             .await
             .unwrap();
         let receipt = serde_json::json!({"status":"prompt_received","command_id":cmd.id});
@@ -1393,15 +1395,15 @@ mod local_session_tests {
             .await
             .unwrap();
         let first = store
-            .send_prompt(&alice.session_id, "alice", "/one", &[], 2, 100, 1000)
+            .send_prompt(&alice.session_id, "alice", "/one", &[], None, 2, 100, 1000)
             .await
             .unwrap();
         let second = store
-            .send_prompt(&alice.session_id, "alice", "/two", &[], 3, 100, 1000)
+            .send_prompt(&alice.session_id, "alice", "/two", &[], None, 3, 100, 1000)
             .await
             .unwrap();
         let bob_command = store
-            .send_prompt(&bob.session_id, "bob", "/other", &[], 4, 100, 1000)
+            .send_prompt(&bob.session_id, "bob", "/other", &[], None, 4, 100, 1000)
             .await
             .unwrap();
 
@@ -1524,7 +1526,16 @@ mod local_session_tests {
         );
         assert_eq!(
             store
-                .send_prompt(&session.session_id, "alice", "hello", &[], 200, 50, 500)
+                .send_prompt(
+                    &session.session_id,
+                    "alice",
+                    "hello",
+                    &[],
+                    None,
+                    200,
+                    50,
+                    500
+                )
                 .await,
             Err(RemoteCliError::NotFound)
         );
@@ -1919,6 +1930,7 @@ impl RemoteCliService {
         caller: &str,
         prompt: &str,
         file_ids: Vec<String>,
+        source: Option<&'static str>,
         now_ms: u64,
     ) -> Result<RemoteCliEvent, RemoteCliError> {
         if prompt.trim().is_empty() {
@@ -1931,6 +1943,7 @@ impl RemoteCliService {
                 caller,
                 prompt,
                 &file_ids,
+                source,
                 now_ms,
                 self.command_ttl_ms,
                 self.session_ttl_ms,
