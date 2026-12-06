@@ -4,6 +4,8 @@ Rust API for Cortex. The gateway owns authentication and supplies the user ident
 The API uses PostgreSQL for chat relations, Valkey for active text and scheduling,
 Hippocampus for memory and files, and CouchDB for run records. Ollama runs locally.
 
+Debian document extraction requires `antiword catdoc pandoc python3-xlrd python3-openpyxl bubblewrap util-linux coreutils` on each local extraction host.
+
 ## Run
 
 Private credentials belong in `.env`. Non-secret settings belong in
