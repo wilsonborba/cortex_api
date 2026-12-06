@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.7.4
+
+Retain the sending client type across command-stream reconnects. Move Remote catalogs, results and progress details to schema-validated CouchDB documents. Backfill and read back existing payloads before retiring the three JSONB columns.
+
 ## v2.7.3
 
 Read legacy and modern Office documents and include scoped attachment references for each remote chat input.

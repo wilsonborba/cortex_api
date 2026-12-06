@@ -280,10 +280,23 @@ async fn send_prompt(
     State(svc): State<RemoteCliService>,
     UserId(user): UserId,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PromptReq>,
 ) -> Response {
+    // Presentation only. Gateway authentication and command ownership are independent.
+    let source = if headers.contains_key(axum::http::header::ORIGIN) {
+        Some("web")
+    } else if headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("Dart/") && ua.contains("(dart:io)"))
+    {
+        Some("phone")
+    } else {
+        None
+    };
     match svc
-        .send_prompt(&id, &user, &req.prompt, req.file_ids, now_ms())
+        .send_prompt(&id, &user, &req.prompt, req.file_ids, source, now_ms())
         .await
     {
         Ok(ev) => (
