@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.7.2 - 2026-12-06
+
+- Deliver stage notices to Remote and bound vision encoder memory on the production GPU.
+
 ## v2.7.1 - 2026-12-06
 
 - Pass temporary phone and terminal images to the vision model in saved chats.
