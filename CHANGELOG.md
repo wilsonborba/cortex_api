@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.7.6
+
+Delete bound Remote CLI sessions, commands, events, and child agent chat trees completely when deleting a conversation.
+
 ## v2.7.5
 
 Replace static Android APK release environment variables with admin-only CRUD routes backed by normalized PostgreSQL rows, schema-validated CouchDB release metadata, and FSM binary storage.
