@@ -1,3 +1,4 @@
+use super::remote_documents::RemoteDocuments;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
@@ -196,11 +197,12 @@ fn build_event_payload(kind: RemoteEventKind, f: EventPayloadFields) -> serde_js
 #[derive(Clone)]
 pub struct PostgresRemoteCliStore {
     pool: PgPool,
+    documents: RemoteDocuments,
 }
 
 impl PostgresRemoteCliStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, documents: RemoteDocuments) -> Self {
+        Self { pool, documents }
     }
 
     async fn lock_session(
@@ -917,6 +919,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         caller: &'a str,
         prompt: &'a str,
         file_ids: &'a [String],
+        source: Option<&'static str>,
         now_ms: u64,
         command_ttl_ms: u64,
         _session_ttl_ms: u64,
@@ -947,14 +950,15 @@ impl RemoteCliStore for PostgresRemoteCliStore {
 
             sqlx::query(
                 "INSERT INTO remote_cli_commands (
-                    session_id, seq, kind, prompt_text, ttl_ms, created_at
-                 ) VALUES ($1, $2, 'prompt', $3, $4, $5)",
+                    session_id, seq, kind, prompt_text, ttl_ms, created_at, prompt_source
+                 ) VALUES ($1, $2, 'prompt', $3, $4, $5, $6)",
             )
             .bind(sid)
             .bind(seq)
             .bind(prompt)
             .bind(ttl_ms)
             .bind(now)
+            .bind(source)
             .execute(&mut *tx)
             .await
             .map_err(|_| RemoteCliError::Unavailable)?;
@@ -985,7 +989,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             Ok(RemoteCliEvent {
                 id: seq as u64,
                 kind: RemoteEventKind::Prompt,
-                payload: serde_json::json!({ "prompt": prompt, "file_ids": clean_files }),
+                payload: serde_json::json!({ "prompt": prompt, "file_ids": clean_files, "source": source }),
                 created_at_ms: now_ms,
             })
         })
@@ -1083,14 +1087,32 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 ));
             }
             let sid = Uuid::parse_str(session_id).map_err(|_| RemoteCliError::NotFound)?;
+            validate_cli_progress_payload(kind, payload)?;
+            let progress_details = cli_progress_details_value(kind, payload)?;
+            let command_catalog = payload.get("command_catalog").cloned();
+            let command_result = payload.get("command_result").cloned();
+            let mut content = serde_json::Map::new();
+            for (key, value) in [
+                ("command_catalog", &command_catalog),
+                ("command_result", &command_result),
+                ("progress_details", &progress_details),
+            ] {
+                if let Some(value) = value {
+                    content.insert(key.to_owned(), value.clone());
+                }
+            }
+            let doc_id = if content.is_empty() {
+                None
+            } else {
+                self.check_phone_control(sid, caller).await?;
+                Some(RemoteDocuments::reserve(&self.pool).await?)
+            };
             let mut tx = self
                 .pool
                 .begin()
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
             let (_, _, ctrl_seq) = Self::lock_session(&mut tx, sid, caller, true).await?;
-            validate_cli_progress_payload(kind, payload)?;
-            let progress_details = cli_progress_details_value(kind, payload)?;
             if let Some(command_id) = cli_command_result_id(kind, payload) {
                 let exists: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
@@ -1165,8 +1187,11 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let content_type = json_opt_str(payload, "content_type");
             let command_id = json_opt_i64(payload, "command_id");
             let status = json_opt_str(payload, "status");
-            let command_catalog = payload.get("command_catalog").cloned();
-            let command_result = payload.get("command_result").cloned();
+            if let Some(id) = doc_id {
+                self.documents
+                    .store(&mut tx, id, &serde_json::Value::Object(content))
+                    .await?;
+            }
 
             if kind == RemoteEventKind::ApprovalAnswer {
                 let aid = approval_id
@@ -1214,8 +1239,8 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 "INSERT INTO remote_cli_events (
                     session_id, seq, kind, turn_id, message_text, stage,
                     approval_id, action_text, approved, file_id, artifact_name,
-                    content_type, command_id, status, command_catalog, command_result,
-                    progress_details, created_at
+                    content_type, command_id, status, document_id, schema_name,
+                    schema_version, created_at
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
             )
             .bind(sid)
@@ -1232,9 +1257,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .bind(&content_type)
             .bind(command_id)
             .bind(&status)
-            .bind(&command_catalog)
-            .bind(&command_result)
-            .bind(&progress_details)
+            .bind(doc_id)
+            .bind(doc_id.map(|_| "remote_event"))
+            .bind(doc_id.map(|_| 1i32))
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -1491,6 +1516,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?
                 .rows_affected();
+            self.documents.clean(&self.pool).await?;
             Ok(affected as usize)
         })
     }
@@ -1507,7 +1533,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             self.check_phone_control(sid, caller).await?;
             let after = i64::try_from(after_cursor).unwrap_or(i64::MAX);
             let rows = sqlx::query(
-                "SELECT seq, kind, prompt_text, turn_id, approval_id, approved, created_at
+                "SELECT seq, kind, prompt_text, prompt_source, turn_id, approval_id, approved, created_at
                  FROM remote_cli_commands
                  WHERE session_id = $1 AND seq > $2 AND expired_reported_at IS NULL
                  ORDER BY seq ASC",
@@ -1558,7 +1584,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                             .map_err(|_| RemoteCliError::Unavailable)?
                             .unwrap_or_default();
                         let files = files_by_seq.remove(&seq).unwrap_or_default();
-                        serde_json::json!({ "prompt": prompt, "file_ids": files })
+                        serde_json::json!({ "prompt": prompt, "file_ids": files, "source": row.try_get::<Option<String>, _>("prompt_source").map_err(|_| RemoteCliError::Unavailable)? })
                     }
                     RemoteEventKind::ApprovalAnswer => {
                         let approval_id: String = row
@@ -1604,7 +1630,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let rows = sqlx::query(
                 "SELECT seq, kind, turn_id, message_text, stage, approval_id, action_text,
                         approved, file_id, artifact_name, content_type, command_id, status,
-                        command_catalog, command_result, progress_details, created_at
+                        document_id, schema_version, created_at
                  FROM remote_cli_events
                  WHERE session_id = $1 AND seq > $2
                  ORDER BY seq ASC",
@@ -1615,6 +1641,20 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .await
             .map_err(|_| RemoteCliError::Unavailable)?;
 
+            let mut refs = Vec::new();
+            for row in &rows {
+                if let Some(id) = row
+                    .try_get::<Option<Uuid>, _>("document_id")
+                    .map_err(|_| RemoteCliError::Unavailable)?
+                {
+                    refs.push((
+                        id,
+                        row.try_get("schema_version")
+                            .map_err(|_| RemoteCliError::Unavailable)?,
+                    ));
+                }
+            }
+            let mut documents = self.documents.read_many(&refs).await?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let seq: i64 = row
@@ -1627,6 +1667,13 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 let created_at: DateTime<Utc> = row
                     .try_get("created_at")
                     .map_err(|_| RemoteCliError::Unavailable)?;
+                let doc: Option<Uuid> = row
+                    .try_get("document_id")
+                    .map_err(|_| RemoteCliError::Unavailable)?;
+                let content = match doc {
+                    Some(id) => documents.remove(&id).ok_or(RemoteCliError::Unavailable)?,
+                    None => serde_json::Value::Null,
+                };
                 let payload = build_event_payload(
                     kind,
                     EventPayloadFields {
@@ -1663,15 +1710,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         status: row
                             .try_get("status")
                             .map_err(|_| RemoteCliError::Unavailable)?,
-                        command_catalog: row
-                            .try_get("command_catalog")
-                            .map_err(|_| RemoteCliError::Unavailable)?,
-                        command_result: row
-                            .try_get("command_result")
-                            .map_err(|_| RemoteCliError::Unavailable)?,
-                        progress_details: row
-                            .try_get("progress_details")
-                            .map_err(|_| RemoteCliError::Unavailable)?,
+                        command_catalog: content.get("command_catalog").cloned(),
+                        command_result: content.get("command_result").cloned(),
+                        progress_details: content.get("progress_details").cloned(),
                     },
                 );
                 out.push(RemoteCliEvent {
