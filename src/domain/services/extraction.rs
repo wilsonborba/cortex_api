@@ -3,12 +3,23 @@ use crate::{
         config::{Config, JobLocation},
         process_numbers,
     },
-    dal::{local::documents, remote::file_worker::FileWorker},
+    dal::{
+        local::{documents, office},
+        remote::file_worker::FileWorker,
+    },
     domain::{
         models::{events::StepName, extraction::*},
         services::events::EventSink,
     },
 };
+fn plain_text(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && !bytes
+            .iter()
+            .any(|b| (*b < 32 && !b.is_ascii_whitespace()) || *b == 127)
+        && std::str::from_utf8(bytes).is_ok()
+}
+
 fn finished(
     name: String,
     result: Result<Vec<TextPage>, crate::core::process_numbers::ProcessNumber>,
@@ -103,8 +114,41 @@ impl DocumentExtractor {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
+            let extension = std::path::Path::new(&file.name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(format) = office::format(&file.name, &kind) {
+                documents::progress(&events, StepName::FileReadPage, &file.name, 1, 1);
+                return office::extract(format, &file.bytes);
+            }
             match kind.as_str() {
-                kind if kind.starts_with("text/") => {
+                mime if mime == "application/pdf" || extension == "pdf" => documents::pdf_selected(
+                    &config,
+                    &file.name,
+                    &file.bytes,
+                    &events,
+                    ocr_worker.as_ref(),
+                    selected_pages_for_local.as_deref(),
+                ),
+                mime if mime
+                    == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    || extension == "docx" =>
+                {
+                    documents::progress(&events, StepName::FileReadPage, &file.name, 1, 1);
+                    documents::docx(&file.bytes)
+                }
+                mime if mime.starts_with("text/")
+                    || matches!(
+                        mime,
+                        "application/json"
+                            | "application/xml"
+                            | "application/yaml"
+                            | "application/toml"
+                    )
+                    || plain_text(&file.bytes) =>
+                {
                     documents::progress(&events, StepName::FileReadPage, &file.name, 1, 1);
                     let text = std::str::from_utf8(&file.bytes)
                         .map_err(|_| process_numbers::FILE_EXTRACTION)?;
@@ -113,18 +157,6 @@ impl DocumentExtractor {
                         text: text.strip_prefix('\u{feff}').unwrap_or(text).into(),
                         ocr: false,
                     }])
-                }
-                "application/pdf" => documents::pdf_selected(
-                    &config,
-                    &file.name,
-                    &file.bytes,
-                    &events,
-                    ocr_worker.as_ref(),
-                    selected_pages_for_local.as_deref(),
-                ),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-                    documents::progress(&events, StepName::FileReadPage, &file.name, 1, 1);
-                    documents::docx(&file.bytes)
                 }
                 _ => Err(process_numbers::FILE_TYPE),
             }

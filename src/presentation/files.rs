@@ -80,6 +80,7 @@ async fn upload(
     let mut form = form.map_err(|_| invalid())?;
     let (mut file, mut app_id, mut selection_kind, mut selection_spec, mut temporary) =
         (None, None, None, None, false);
+    let mut require_readable = false;
     while let Some(field) = form.next_field().await.map_err(|e| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
@@ -116,6 +117,14 @@ async fn upload(
             "selection_spec" if selection_spec.is_none() => {
                 selection_spec = Some(field.text().await.map_err(|_| invalid())?)
             }
+            "require_readable" => {
+                require_readable = field
+                    .text()
+                    .await
+                    .map_err(|_| invalid())?
+                    .parse()
+                    .map_err(|_| invalid())?;
+            }
             "temporary" => {
                 temporary = match field.text().await.map_err(|_| invalid())?.as_str() {
                     "true" => true,
@@ -137,6 +146,7 @@ async fn upload(
             &caller,
             file,
             temporary,
+            require_readable,
             selection_kind.as_deref(),
             selection_spec.as_deref(),
         )
