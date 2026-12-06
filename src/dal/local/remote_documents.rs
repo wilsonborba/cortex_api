@@ -1,6 +1,7 @@
 //! Validated, immutable Remote payloads. PostgreSQL owns the event and the
 //! cleanup queue, while CouchDB owns the versioned content.
 use super::super::remote::runs::{RunDatabase, RunStore};
+use super::document_schema::{read_validated_document, validate_and_store_document};
 use crate::domain::services::remote_cli::RemoteCliError;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -12,54 +13,6 @@ const VERSION: i32 = 1;
 #[derive(Clone)]
 pub struct RemoteDocuments {
     couch: RunStore,
-}
-type Fields = HashMap<String, (String, bool, bool)>;
-
-fn check_value(path: &str, value: &Value, fields: &Fields) -> Result<(), Error> {
-    if !path.is_empty() {
-        let (kind, _, nullable) = fields.get(path).ok_or(Error::Unavailable)?;
-        if value.is_null() && *nullable {
-            return Ok(());
-        }
-        let valid = match kind.as_str() {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "uint" => value.is_u64(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            _ => false,
-        };
-        if !valid {
-            return Err(Error::Unavailable);
-        }
-    }
-    if let Some(object) = value.as_object() {
-        let prefix = if path.is_empty() {
-            String::new()
-        } else {
-            format!("{path}.")
-        };
-        for (field, (_, required, _)) in fields {
-            if *required
-                && let Some(key) = field.strip_prefix(&prefix)
-                && !key.contains(['.', '['])
-                && !object.contains_key(key)
-            {
-                return Err(Error::Unavailable);
-            }
-        }
-        for (key, v) in object {
-            if key.contains(['.', '[', ']']) {
-                return Err(Error::Unavailable);
-            }
-            check_value(&format!("{prefix}{key}"), v, fields)?;
-        }
-    } else if let Some(items) = value.as_array() {
-        for item in items {
-            check_value(&format!("{path}[]"), item, fields)?;
-        }
-    }
-    Ok(())
 }
 
 impl RemoteDocuments {
@@ -88,53 +41,22 @@ impl RemoteDocuments {
         id: Uuid,
         payload: &Value,
     ) -> Result<(), Error> {
-        let rows:Vec<(String,String,bool,bool)>=sqlx::query_as("SELECT path,field_type,required,nullable FROM remote_payload_fields WHERE name=$1 AND version=$2")
-            .bind(SCHEMA).bind(VERSION).fetch_all(&mut **tx).await.map_err(|_|Error::Unavailable)?;
-        let fields = rows
-            .into_iter()
-            .map(|(k, t, r, n)| (k, (t, r, n)))
-            .collect();
-        if !payload.as_object().is_some_and(|obj| !obj.is_empty()) {
-            return Err(Error::Unavailable);
-        }
-        check_value("", payload, &fields)?;
-        // Removing this reservation locks it until commit. A rollback keeps it
-        // available to the cleanup worker, including after a lost HTTP response.
-        let claimed = sqlx::query("DELETE FROM remote_document_cleanup WHERE document_id=$1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .rows_affected();
-        if claimed != 1 {
-            return Err(Error::Unavailable);
-        }
-        let doc = json!({"schema_name":SCHEMA,"schema_version":VERSION,"payload":payload});
-        let result = self
-            .couch
-            .request(reqwest::Method::PUT, &[&id.to_string()], Some(&doc))
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if !result.status().is_success() {
-            return Err(Error::Unavailable);
-        }
-        Ok(())
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            SCHEMA,
+            VERSION,
+            id,
+            payload,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
     }
     pub async fn read(&self, id: Uuid, version: i32) -> Result<Value, Error> {
-        let doc = self
-            .couch
-            .document(&[&id.to_string()])
+        read_validated_document(&self.couch, SCHEMA, VERSION, id, version)
             .await
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Unavailable)?;
-        if doc["schema_name"] != SCHEMA
-            || doc["schema_version"] != version
-            || version != VERSION
-            || !doc["payload"].is_object()
-        {
-            return Err(Error::Unavailable);
-        }
-        Ok(doc["payload"].clone())
+            .map_err(|_| Error::Unavailable)
     }
     pub async fn clean(&self, pool: &PgPool) -> Result<(), Error> {
         for _ in 0..64 {

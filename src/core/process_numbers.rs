@@ -272,6 +272,18 @@ pub const REMOTE_COMMAND_EXPIRED: ProcessNumber = ProcessNumber {
     number: 1065,
     message: "The remote command expired before acknowledgement",
 };
+pub const ADMIN_REQUIRED: ProcessNumber = ProcessNumber {
+    number: 1066,
+    message: "Administrator access is required",
+};
+pub const ANDROID_RELEASE_NOT_FOUND: ProcessNumber = ProcessNumber {
+    number: 1067,
+    message: "The Android release was not found",
+};
+pub const ANDROID_RELEASE_CONFLICT: ProcessNumber = ProcessNumber {
+    number: 1068,
+    message: "The Android release version or active state conflicts with an existing release",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -339,6 +351,9 @@ pub const REGISTRY: &[ProcessNumber] = &[
     AUDIO_NO_SPEECH,
     REMOTE_CHAT_BINDING_CONFLICT,
     REMOTE_COMMAND_EXPIRED,
+    ADMIN_REQUIRED,
+    ANDROID_RELEASE_NOT_FOUND,
+    ANDROID_RELEASE_CONFLICT,
 ];
 
 pub fn for_status(status: StatusCode) -> ProcessNumber {
