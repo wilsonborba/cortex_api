@@ -128,7 +128,7 @@ pub fn cli_progress_details(
             if details.step.is_none()
                 && details.progress.is_none()
                 && details.elapsed_ms.is_none()
-                && details.notice_number.is_none() => {}
+                && (details.notice_number.is_none() || payload["status"] == "notice") => {}
         Some("step")
             if details.step.is_some()
                 && details.expected_ms.is_none()
@@ -1158,6 +1158,13 @@ mod local_session_tests {
         assert_eq!(parsed.progress, Some([3, 10]));
         assert_eq!(parsed.elapsed_ms, Some(400));
 
+        let gather = serde_json::json!({"event":"stage","stage":"gather","status":"notice","notice_number":1025});
+        assert_eq!(
+            cli_progress_details_value(RemoteEventKind::Progress, &gather)
+                .unwrap()
+                .unwrap()["notice_number"],
+            1025
+        );
         let notice = serde_json::json!({"event":"notice","notice_number":2089});
         let parsed = cli_progress_details(RemoteEventKind::Progress, &notice)
             .unwrap()
