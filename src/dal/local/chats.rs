@@ -311,119 +311,13 @@ impl Chats {
     }
 }
 
-#[cfg(test)]
-mod agent_child_visibility_tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires the explicitly approved cortex_api_test database"]
-    async fn accepted_agent_child_is_filtered_before_remote_binding_and_survives_session_cleanup() {
-        use crate::{
-            core::config::Config,
-            dal::local::database::{self, Target},
-            domain::{
-                models::{chat_session::NewChat, identity::Caller, storage::ChatOrigin},
-                services::chat_session,
-            },
-        };
-        use sqlx::postgres::PgPoolOptions;
-        use uuid::Uuid;
-
-        dotenvy::dotenv().ok();
-        let admin = database::connect(Target::Test).await.unwrap();
-        let schema = format!("test_agent_child_visibility_{}", Uuid::now_v7().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options = database::options(Target::Test)
-            .unwrap()
-            .options([("search_path", schema.as_str())]);
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(options)
-            .await
-            .unwrap();
-
-        async {
-            sqlx::migrate!().run(&pool).await.unwrap();
-            let caller = Caller {
-                app_id: "cortex".into(),
-                user_id: Some("child-owner".into()),
-                is_admin: false,
-            };
-            let body: NewChat = serde_json::from_value(serde_json::json!({
-                "app_id":"cortex",
-                "chat_origin":"cli",
-                "text":"Internal child task",
-            }))
-            .unwrap();
-            let now = chrono::Utc::now();
-            let mut prepared = chat_session::new_permanent(
-                &Config::default(),
-                &caller,
-                body,
-                &[],
-                now,
-            )
-            .unwrap();
-            // This is the trusted internal bit copied from Turn by the child
-            // runtime before save_accepted begins; no public request field can set it.
-            prepared.is_agent_child = true;
-            let session_id = prepared.input.session_id;
-            let chats = Chats { pool: pool.clone() };
-            chats.save_accepted(&prepared).await.unwrap();
-
-            let marker: bool = sqlx::query_scalar(
-                "SELECT is_agent_child FROM chats WHERE session_id = $1",
-            )
-            .bind(session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert!(marker);
-            assert!(chats
-                .list_chats("child-owner", ChatOrigin::Cli, false, false)
-                .await
-                .unwrap()
-                .iter()
-                .any(|chat| chat.session_id == session_id));
-            assert!(!chats
-                .list_chats("child-owner", ChatOrigin::Cli, true, false)
-                .await
-                .unwrap()
-                .iter()
-                .any(|chat| chat.session_id == session_id));
-
-            let remote_session = Uuid::now_v7();
-            sqlx::query("INSERT INTO remote_cli_sessions(session_id,owner_user,device_name,platform,last_seen_at,created_at) VALUES($1,'child-owner','fixture','test',now(),now())")
-                .bind(remote_session)
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("DELETE FROM remote_cli_sessions WHERE session_id = $1")
-                .bind(remote_session)
-                .execute(&pool)
-                .await
-                .unwrap();
-            let marker_after_unbound_session_cleanup: bool = sqlx::query_scalar(
-                "SELECT is_agent_child FROM chats WHERE session_id = $1",
-            )
-            .bind(session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert!(marker_after_unbound_session_cleanup);
-        }
-        .await;
-
-        pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-            .execute(&admin)
-            .await
-            .unwrap();
-    }
-}
+pub type ChatSettingsOverrideRow = (
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+    Option<String>,
+);
 
 impl Chats {
     pub async fn user_defaults(
@@ -496,8 +390,8 @@ impl Chats {
         &self,
         scope: &AppUser,
         session: Uuid,
-    ) -> Result<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>), StorageError> {
-        let row: Option<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>)> = sqlx::query_as(
+    ) -> Result<ChatSettingsOverrideRow, StorageError> {
+        let row: Option<ChatSettingsOverrideRow> = sqlx::query_as(
             "SELECT effort_override, memory_scope_override, thinking_override, needs_web_override, web_mode_override
              FROM chats
              WHERE session_id = $1 AND app_id = $2 AND user_id = $3",
@@ -662,5 +556,119 @@ impl Chats {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod agent_child_visibility_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the explicitly approved cortex_api_test database"]
+    async fn accepted_agent_child_is_filtered_before_remote_binding_and_survives_session_cleanup() {
+        use crate::{
+            core::config::Config,
+            dal::local::database::{self, Target},
+            domain::{
+                models::{chat_session::NewChat, identity::Caller, storage::ChatOrigin},
+                services::chat_session,
+            },
+        };
+        use sqlx::postgres::PgPoolOptions;
+        use uuid::Uuid;
+
+        dotenvy::dotenv().ok();
+        let admin = database::connect(Target::Test).await.unwrap();
+        let schema = format!("test_agent_child_visibility_{}", Uuid::now_v7().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = database::options(Target::Test)
+            .unwrap()
+            .options([("search_path", schema.as_str())]);
+        let pool = PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        async {
+            sqlx::migrate!().run(&pool).await.unwrap();
+            let caller = Caller {
+                app_id: "cortex".into(),
+                user_id: Some("child-owner".into()),
+                is_admin: false,
+            };
+            let body: NewChat = serde_json::from_value(serde_json::json!({
+                "app_id":"cortex",
+                "chat_origin":"cli",
+                "text":"Internal child task",
+            }))
+            .unwrap();
+            let now = chrono::Utc::now();
+            let mut prepared = chat_session::new_permanent(
+                &Config::default(),
+                &caller,
+                body,
+                &[],
+                now,
+            )
+            .unwrap();
+            // This is the trusted internal bit copied from Turn by the child
+            // runtime before save_accepted begins; no public request field can set it.
+            prepared.is_agent_child = true;
+            let session_id = prepared.input.session_id;
+            let chats = Chats { pool: pool.clone() };
+            chats.save_accepted(&prepared).await.unwrap();
+
+            let marker: bool = sqlx::query_scalar(
+                "SELECT is_agent_child FROM chats WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(marker);
+            assert!(chats
+                .list_chats("child-owner", ChatOrigin::Cli, false, false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|chat| chat.session_id == session_id));
+            assert!(!chats
+                .list_chats("child-owner", ChatOrigin::Cli, true, false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|chat| chat.session_id == session_id));
+
+            let remote_session = Uuid::now_v7();
+            sqlx::query("INSERT INTO remote_cli_sessions(session_id,owner_user,device_name,platform,last_seen_at,created_at) VALUES($1,'child-owner','fixture','test',now(),now())")
+                .bind(remote_session)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM remote_cli_sessions WHERE session_id = $1")
+                .bind(remote_session)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let marker_after_unbound_session_cleanup: bool = sqlx::query_scalar(
+                "SELECT is_agent_child FROM chats WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(marker_after_unbound_session_cleanup);
+        }
+        .await;
+
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }

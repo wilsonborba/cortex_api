@@ -297,23 +297,23 @@ async fn fake_hippocampus_and_runs() -> (Log, String) {
             get({
                 let f_read = f_read.clone();
                 move |Path(node): Path<String>| async move {
-                    if let Some(id) = node.strip_prefix("resource:") {
-                        if let Some((name, text, ct)) = f_read.lock().unwrap().get(id).cloned() {
-                            return (
-                                StatusCode::OK,
-                                Json(json!({
-                                    "data": {
-                                        "truncated": false,
-                                        "node": {"id": node, "label": name, "metadata": {"content_type": ct}},
-                                        "nodes": [
-                                            {"id": format!("mem-{id}"), "node_type": "memory", "label": name, "metadata": {"workspace_id": "cortex", "app_id": "cortex", "user_id": "alice", "content": text}},
-                                            {"id": node, "node_type": "file", "label": name, "metadata": {"content_type": ct}}
-                                        ],
-                                        "edges": [{"source_id": format!("mem-{id}"), "target_id": node, "edge_type": "attachment"}]
-                                    }
-                                })),
-                            );
-                        }
+                    if let Some(id) = node.strip_prefix("resource:")
+                        && let Some((name, text, ct)) = f_read.lock().unwrap().get(id).cloned()
+                    {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "truncated": false,
+                                    "node": {"id": node, "label": name, "metadata": {"content_type": ct}},
+                                    "nodes": [
+                                        {"id": format!("mem-{id}"), "node_type": "memory", "label": name, "metadata": {"workspace_id": "cortex", "app_id": "cortex", "user_id": "alice", "content": text}},
+                                        {"id": node, "node_type": "file", "label": name, "metadata": {"content_type": ct}}
+                                    ],
+                                    "edges": [{"source_id": format!("mem-{id}"), "target_id": node, "edge_type": "attachment"}]
+                                }
+                            })),
+                        );
                     }
                     (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"})))
                 }

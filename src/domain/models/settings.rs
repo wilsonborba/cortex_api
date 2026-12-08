@@ -166,6 +166,7 @@ pub struct EffectiveTurnSettings {
     pub web_mode: WebMode,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_turn_settings(
     defaults: &UserChatDefaults,
     chat_effort_override: Option<&str>,
