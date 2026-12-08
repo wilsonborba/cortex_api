@@ -618,10 +618,16 @@ impl Run {
             && images.is_empty()
             && (effective.effort != crate::domain::models::settings::EffortTier::Low
                 || prompt_references_session_images(text))
-            && let Ok(session_files) = rt.history.files(&prepared.scope, prepared.ids().session_id).await
+            && let Ok(session_files) = rt
+                .history
+                .files(&prepared.scope, prepared.ids().session_id)
+                .await
         {
             use base64::Engine;
-            for f in session_files.into_iter().take(chat_session::MAX_ATTACHMENTS) {
+            for f in session_files
+                .into_iter()
+                .take(chat_session::MAX_ATTACHMENTS)
+            {
                 if let Ok(meta) = rt.files.file(caller, &f.file_id).await
                     && meta.content_type.to_ascii_lowercase().starts_with("image/")
                     && let Ok(content) = rt.files.download(caller, &f.file_id).await
@@ -718,7 +724,10 @@ impl Run {
         if !accepted.temporary_files.is_empty() {
             file_count = file_count.saturating_add(1);
             file_pages = file_pages.saturating_add(accepted.temporary_files.len() as u32);
-            per_file_groups.push(("attached_selection".into(), accepted.temporary_files.clone()));
+            per_file_groups.push((
+                "attached_selection".into(),
+                accepted.temporary_files.clone(),
+            ));
             per_file_chunks.push(accepted.temporary_files.clone());
         }
 
@@ -747,8 +756,10 @@ impl Run {
                                 let chunk_len = raw_chunks.len() as u32;
                                 file_pages = file_pages.saturating_add(chunk_len);
                                 let summary: String = memory.text.chars().take(160).collect();
-                                let is_image =
-                                    memory.content_type.to_ascii_lowercase().starts_with("image/");
+                                let is_image = memory
+                                    .content_type
+                                    .to_ascii_lowercase()
+                                    .starts_with("image/");
                                 manifest_entries.push(
                                     crate::domain::models::harness::FileManifestEntry {
                                         file_id: file.file_id.clone(),
