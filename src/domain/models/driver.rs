@@ -98,6 +98,8 @@ pub struct CallInput {
     pub prefix: Option<String>,
     /// Only the explicitly opted-in CLI answer path receives these tools.
     pub allow_tools: bool,
+    /// Offer request_decision too (tool protocol mapped-v3, Cortex 1.8).
+    pub allow_decisions: bool,
     /// Provider-native assistant tool call and exact CLI result pairs.
     pub tool_history: Vec<ToolExchange>,
 }

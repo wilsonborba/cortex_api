@@ -196,3 +196,49 @@ fn action_reason_is_kept_out_of_the_arguments_and_the_digest() {
         ToolRequest::from_provider("view_file", json!({"path":"a.txt","reason":"why"})).is_err()
     );
 }
+
+#[test]
+fn decision_tool_is_offered_only_on_request_and_validated() {
+    let names = |decisions: bool| {
+        cortex_api::domain::models::tools::provider_definitions(decisions)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(!names(false).contains(&"request_decision".to_owned()));
+    assert!(names(true).contains(&"request_decision".to_owned()));
+    assert_eq!(names(true).len(), names(false).len() + 1);
+
+    let valid = json!({
+        "question":"Which config should change?",
+        "recommended":"settings.rs",
+        "recommended_reason":"Defaults belong in settings.",
+        "alternative":".env"
+    });
+    let request = ToolRequest::from_provider("request_decision", valid.clone()).unwrap();
+    assert_eq!(request.name, ToolName::RequestDecision);
+    assert_eq!(request.arguments, valid);
+    assert_eq!(request.reason, None);
+    for (field, bad) in [
+        ("question", json!("")),
+        ("question", json!("q".repeat(301))),
+        ("recommended", json!("r".repeat(201))),
+        ("recommended_reason", json!("bell\u{7}")),
+        ("alternative", json!(5)),
+    ] {
+        let mut arguments = valid.clone();
+        arguments[field] = bad;
+        assert!(
+            ToolRequest::from_provider("request_decision", arguments).is_err(),
+            "{field}"
+        );
+    }
+    let mut extra = valid.clone();
+    extra["options"] = json!(["a", "b"]);
+    assert!(ToolRequest::from_provider("request_decision", extra).is_err());
+    let mut missing = valid;
+    missing.as_object_mut().unwrap().remove("alternative");
+    assert!(ToolRequest::from_provider("request_decision", missing).is_err());
+}

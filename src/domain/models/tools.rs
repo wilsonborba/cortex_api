@@ -9,15 +9,26 @@ const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_VIEW_FILE_LINES: u32 = 500;
 pub const MAX_RESULT_BYTES: usize = 32 * 1024;
 
-/// Provider-neutral tool schemas shared by every model adapter.
-pub fn provider_definitions() -> Value {
-    serde_json::json!([
+/// Provider-neutral tool schemas shared by every model adapter. The decision
+/// tool is offered only to clients that negotiated tool protocol mapped-v3.
+pub fn provider_definitions(decisions: bool) -> Value {
+    let mut definitions = serde_json::json!([
         {"type":"function","function":{"name":"invoke_subagent","description":"Delegate a bounded task to a mapped child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"view_file","description":"Read a bounded section of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"grep_search","description":"Search selected workspace paths.","parameters":{"type":"object","properties":{"query":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query","paths"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"replace_file_content","description":"Request an exact workspace file edit; the CLI must obtain approval first. Set reason to one short sentence that tells the user why the edit is needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["path","find","replace"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"run_command","description":"Request a workspace command; the CLI must obtain approval first. Set reason to one short sentence that tells the user why the command is needed.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}}
-    ])
+    ]);
+    if decisions && let Some(list) = definitions.as_array_mut() {
+        list.push(decision_definition());
+    }
+    definitions
+}
+
+/// Cortex 1.8: the model asks the user to decide. The user sees the
+/// recommended option with its reason, the alternative and a free text field.
+fn decision_definition() -> Value {
+    serde_json::json!({"type":"function","function":{"name":"request_decision","description":"Ask the user to decide when a requirement is ambiguous or when the choice changes the result in a way the user cares about. Do not ask about minor details that you can decide yourself. Give the option you recommend with a short reason, and one reasonable alternative. The user can also type a different instruction. The result is the user's answer; follow it.","parameters":{"type":"object","properties":{"question":{"type":"string","maxLength":300},"recommended":{"type":"string","maxLength":200},"recommended_reason":{"type":"string","maxLength":300},"alternative":{"type":"string","maxLength":200}},"required":["question","recommended","recommended_reason","alternative"],"additionalProperties":false}}})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +46,7 @@ pub enum ToolName {
     GrepSearch,
     ReplaceFileContent,
     RunCommand,
+    RequestDecision,
 }
 
 impl ToolName {
@@ -45,6 +57,7 @@ impl ToolName {
             Self::GrepSearch => "grep_search",
             Self::ReplaceFileContent => "replace_file_content",
             Self::RunCommand => "run_command",
+            Self::RequestDecision => "request_decision",
         }
     }
 }
@@ -128,6 +141,14 @@ struct ReplaceArgs {
     path: String,
     find: String,
     replace: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionArgs {
+    question: String,
+    recommended: String,
+    recommended_reason: String,
+    alternative: String,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +247,26 @@ impl ToolRequest {
                 }
                 (
                     ToolName::RunCommand,
+                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                )
+            }
+            "request_decision" => {
+                let args: DecisionArgs =
+                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                let short = |text: &str, max: usize| {
+                    !text.trim().is_empty()
+                        && text.chars().count() <= max
+                        && !text.chars().any(|c| c.is_control() && c != '\n')
+                };
+                if !short(&args.question, 300)
+                    || !short(&args.recommended, 200)
+                    || !short(&args.recommended_reason, 300)
+                    || !short(&args.alternative, 200)
+                {
+                    return Err(ToolError::InvalidRequest);
+                }
+                (
+                    ToolName::RequestDecision,
                     serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
                 )
             }
