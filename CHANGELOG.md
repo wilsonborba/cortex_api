@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.8.2 - 2026-12-08
+
+- Request `parallel_tool_calls: false` on Ollama tool calls, select the first valid tool call sequentially when a model emits multiple calls, preserve provider error classification without overwriting it with `1003` (`INVALID_DATA`), and add a single corrective schema retry on invalid model tool-call output.
+
 ## v2.8.1 - 2026-12-08
 
 - Proxy `GET /downloads/android` and `GET/HEAD /downloads/android/apk` through cached GitHub Releases metadata and APK streaming with `SHA256SUMS`/digest verification when FSM storage is unavailable or empty.
