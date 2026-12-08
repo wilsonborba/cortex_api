@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.8.5 - 2026-12-08
+
+- `run_command` and `replace_file_content` take an optional `reason` (one short sentence, at most 300 characters). The API keeps it out of the forwarded arguments and the action digest, so the CLI contract does not change, and adds a `reason:` line to the approval display for the CLI and the phone.
+
 ## v2.8.4 - 2026-12-08
 
 - Read video uploads through speech transcription, read unknown UTF-8 text files as text, and refuse files that no reader can read with an explicit error code.
