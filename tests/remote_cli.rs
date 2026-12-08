@@ -536,6 +536,7 @@ async fn parent_fixture_with_profile(
             call_id: call,
             name: cortex_api::domain::models::tools::ToolName::InvokeSubagent,
             arguments: json!({"role":"researcher","task":"wait for cancellation"}),
+            reason: None,
         })
     );
     let (cancel, cancel_receiver) = watch::channel(false);
@@ -900,6 +901,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: Some("List the project files to find the build script.".into()),
         }));
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
@@ -969,6 +971,13 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(first["data"]["action_digest"], cli_digest);
+        assert!(
+            first["data"]["display"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nreason: List the project files to find the build script."),
+            "the approval display must carry the model's reason (Cortex 1.7)"
+        );
         let action_id = first["data"]["action_id"].as_str().unwrap();
         let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
         let (progress_status, progress) = json_req(
@@ -1140,6 +1149,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: denied_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (denied_create_status, denied_action) = json_req(
             &app,
@@ -1221,6 +1231,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: parallel_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (parallel_create_status, parallel_action) = json_req(
             &app,
@@ -1303,6 +1314,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: expired_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (expired_create_status, expired_action) = json_req(
             &app,
@@ -1361,6 +1373,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: cancelled_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments,
+            reason: None,
         }));
         let (cancelled_create_status, cancelled_action) = json_req(
             &app,
@@ -1880,6 +1893,7 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
                     call_id: command_call,
                     name: cortex_api::domain::models::tools::ToolName::RunCommand,
                     arguments: command_arguments.clone(),
+                    reason: None,
                 })
         );
         let action_path = format!(
