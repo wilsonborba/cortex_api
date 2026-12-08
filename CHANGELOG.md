@@ -1,6 +1,11 @@
 # Changelog
 
 
+## v2.9.3 - 2026-12-09
+
+- A Bonsai turn no longer fails with 1012 ("The local model call failed") when Prism closes a status connection while it stops or starts. The readiness check now retries that request within its limit instead of stopping Prism (#156).
+- The Prism driver logs the reason for each readiness and model-request failure (#156).
+
 ## v2.9.2 - 2026-12-08
 
 - In a chat with attached files, web texts now reach the model. Before, the files of earlier turns took all eight context slots, so a web question got "The texts do not have the answer". When a turn has web texts, they keep up to half of the slots (#155).
