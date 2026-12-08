@@ -473,7 +473,9 @@ impl Thinking {
             .call(input.model, call, tx, signal)
             .await
             .and_then(|outcome| {
-                if let Some(budget) = &input.budget {
+                if outcome.error.is_none()
+                    && let Some(budget) = &input.budget
+                {
                     let actual = outcome
                         .usage
                         .input_tokens
@@ -974,6 +976,7 @@ impl Thinking {
         let mut accumulated_text = String::new();
         let mut accumulated_usage: Option<crate::domain::models::run_record::ModelCall> = None;
         let mut had_tool = false;
+        let mut retried_invalid_tool = false;
         let turn_deadline = tool_control.turn_deadline();
         loop {
             let mut call = self.call_input_using_context(
@@ -1021,6 +1024,17 @@ impl Thinking {
                     outcome?
                 }
             };
+            if outcome.error == Some(DriverError::InvalidInput)
+                && outcome.tool_request.is_none()
+                && !retried_invalid_tool
+                && call.allow_tools
+            {
+                retried_invalid_tool = true;
+                active_context.prompt.push_str(
+                    "\nPrevious tool call did not match the single-call schema. Issue one valid tool call at a time (`run_command` requires `cwd` and non-empty `argv`), or answer directly.",
+                );
+                continue;
+            }
             if let Some(request) = outcome.tool_request {
                 accumulated_text.push_str(&outcome.text);
                 if !input.tools_enabled {
