@@ -1,6 +1,12 @@
 # Changelog
 
 
+## v2.8.4 - 2026-12-08
+
+- Read video uploads through speech transcription, read unknown UTF-8 text files as text, and refuse files that no reader can read with an explicit error code.
+- Return a "not saved" error (503) when the file store fails, instead of an upload that looks successful.
+- Accept `client_runtime` (OS, working directory, home directory) on CLI tool turns. The API checks the values and gives them to the model first, so the model does not guess another working directory.
+
 ## v2.8.3 - 2026-12-08
 
 - Skip automatic `EffortTier::High` web scraping when `needs_web` is off and a tool-enabled CLI query targets local filesystem paths (`/tmp`, `~/`, `.cache`).
