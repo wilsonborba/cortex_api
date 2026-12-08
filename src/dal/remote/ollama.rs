@@ -401,7 +401,8 @@ impl Ollama {
         if input.allow_tools && input.role == "answer" && input.prefix.is_none() {
             // Tool-call argument objects are provider-complete, never streamed fragments.
             body["stream"] = json!(false);
-            body["tools"] = crate::domain::models::tools::provider_definitions();
+            body["tools"] =
+                crate::domain::models::tools::provider_definitions(input.allow_decisions);
             body["parallel_tool_calls"] = json!(false);
             collected.probabilities = false;
         }
@@ -801,6 +802,7 @@ mod tests {
                     context_tokens: 8192,
                     max_tokens: 512,
                     allow_tools: true,
+                    allow_decisions: false,
                     tool_history: vec![],
                 },
                 tx,
