@@ -229,6 +229,7 @@ fn input(images: bool, role: &str) -> CallInput {
         context_tokens: Config::default().model_context_tokens as u32,
         prefix: None,
         allow_tools: false,
+        allow_decisions: false,
         tool_history: vec![],
     }
 }

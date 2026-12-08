@@ -825,6 +825,123 @@ async fn remote_cli_real_app_router_isolation_cursor_sse_approval_and_cancel() {
 
 #[tokio::test]
 #[ignore = "requires the explicitly approved cortex_api_test database"]
+async fn tool_progress_keeps_a_waiting_decision_alive() {
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_decision_progress_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+
+    async {
+        let cache = RedisCache::new(None, Duration::from_millis(25));
+        let config = Config::default();
+        let remote_cli = RemoteCliService::new(
+            Arc::new(PostgresRemoteCliStore::new(pool.clone(), test_documents().await)),
+            cache.clone(),
+            &config,
+        );
+        let agent_runs = cortex_api::domain::services::agent_runs::AgentRunService::new(
+            Arc::new(PostgresAgentRunStore::new(pool.clone())),
+            120_000,
+            4,
+            2,
+            8192,
+        );
+        let (app, runtime) = build_real_app_router_with_agent_runs(
+            pool.clone(),
+            cache,
+            remote_cli.clone(),
+            agent_runs,
+        );
+        let chat = Uuid::now_v7();
+        let input = Uuid::now_v7();
+        let output = Uuid::now_v7();
+        let call = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,created_at,updated_at) VALUES($1,'cortex','owner','decision progress test',$2,$2)")
+            .bind(chat).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_inputs(input_id,session_id,text,needs_web,web_mode,use_memory,thinking,created_at) VALUES($1,$2,'decision fixture',false,'fast',false,false,$3)")
+            .bind(input).bind(chat).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_outputs(output_id,input_id,session_id,status,text,created_at) VALUES($1,$2,$3,'running','',$4)")
+            .bind(output).bind(input).bind(chat).bind(now).execute(&pool).await.unwrap();
+
+        let (tool_result_tx, _tool_results) = tokio::sync::mpsc::unbounded_channel();
+        let tools = cortex_api::domain::models::tools::ToolControl::new(tool_result_tx);
+        assert!(tools.set_pending(cortex_api::domain::models::tools::PendingTool {
+            call_id: call,
+            name: cortex_api::domain::models::tools::ToolName::RequestDecision,
+            arguments: json!({"question":"Which file?","recommended":"a.txt","recommended_reason":"It is newer.","alternative":"b.txt"}),
+            reason: None,
+        }));
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = tokio::sync::broadcast::channel(8);
+        let control = cortex_api::domain::services::output_controls::Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            tools,
+        );
+        control.set_tools_protocol_v2(true);
+        let (event_sink, _events, _event_task) = cortex_api::domain::services::events::channel(
+            &cortex_api::core::config::Config::default(),
+            None,
+        );
+        control.set_event_sink(event_sink);
+        runtime.controls.open(output, control);
+
+        let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
+        let (status, body) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"request_decision"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["state"], "awaiting_decision");
+        assert!(body["data"]["remaining_ms"].as_u64().unwrap() > 0);
+        let (wrong_name, _) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"run_command"})),
+        )
+        .await;
+        assert_eq!(wrong_name, StatusCode::CONFLICT);
+        let (other_owner, _) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("other-owner"),
+            Some(json!({"call_id":call,"name":"request_decision"})),
+        )
+        .await;
+        assert_ne!(other_owner, StatusCode::OK);
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the explicitly approved cortex_api_test database"]
 async fn output_action_route_enforces_one_executor_and_idempotent_registration() {
     dotenvy::dotenv().ok();
     let admin = database::connect(Target::Test).await.unwrap();
@@ -913,6 +1030,12 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             tools,
         );
         control.set_tools_protocol_v2(true);
+        // Tool progress needs open event delivery, like a live turn.
+        let (event_sink, _events, _event_task) = cortex_api::domain::services::events::channel(
+            &cortex_api::core::config::Config::default(),
+            None,
+        );
+        control.set_event_sink(event_sink);
         let test_tools = control.tools.clone();
         runtime.controls.open(output, control);
 

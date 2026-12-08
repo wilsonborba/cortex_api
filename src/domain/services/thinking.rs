@@ -141,8 +141,10 @@ impl Thinking {
         let total_budget = context_tokens.min(remaining);
         let will_send_tools = role == "answer" && input.tools_enabled && input.prefix.is_none();
         let tool_schema_tokens = if will_send_tools {
-            self.config
-                .estimate_tokens(&crate::domain::models::tools::provider_definitions().to_string())
+            self.config.estimate_tokens(
+                &crate::domain::models::tools::provider_definitions(input.decision_tool)
+                    .to_string(),
+            )
         } else {
             0
         };
@@ -445,6 +447,7 @@ impl Thinking {
             context_tokens: total_budget.min(u64::from(u32::MAX)) as u32,
             prefix: input.prefix.clone(),
             allow_tools: will_send_tools,
+            allow_decisions: will_send_tools && input.decision_tool,
             tool_history: packed_history,
         })
     }
@@ -577,6 +580,7 @@ impl Thinking {
             context_tokens: context_limit.min(remaining).min(u64::from(u32::MAX)) as u32,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -585,6 +589,7 @@ impl Thinking {
             images: vec![],
             prefix: None,
             tools_enabled: false,
+            decision_tool: false,
             budget,
         };
         let outcome = self
@@ -678,6 +683,7 @@ impl Thinking {
             context_tokens: context_limit.min(remaining).min(u64::from(u32::MAX)) as u32,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -686,6 +692,7 @@ impl Thinking {
             images: vec![],
             prefix: None,
             tools_enabled: false,
+            decision_tool: false,
             budget,
         };
         let outcome = self
@@ -776,6 +783,7 @@ impl Thinking {
             context_tokens: context_limit.min(remaining).min(u64::from(u32::MAX)) as u32,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -784,6 +792,7 @@ impl Thinking {
             images: vec![],
             prefix: None,
             tools_enabled: false,
+            decision_tool: false,
             budget,
         };
         let outcome = self
@@ -990,6 +999,7 @@ impl Thinking {
             )?;
             call.prefix = input.prefix.clone();
             call.allow_tools = input.tools_enabled && input.prefix.is_none();
+            call.allow_decisions = call.allow_tools && input.decision_tool;
             if *cancel.borrow() {
                 return Err(DriverError::Cancelled);
             }
@@ -1038,6 +1048,12 @@ impl Thinking {
             if let Some(request) = outcome.tool_request {
                 accumulated_text.push_str(&outcome.text);
                 if !input.tools_enabled {
+                    return Err(DriverError::InvalidInput);
+                }
+                // A client on mapped-v2 cannot answer a decision request.
+                if request.name == crate::domain::models::tools::ToolName::RequestDecision
+                    && !input.decision_tool
+                {
                     return Err(DriverError::InvalidInput);
                 }
                 had_tool = true;
@@ -1301,6 +1317,7 @@ mod child_budget_tests {
             images: vec![],
             prefix: None,
             tools_enabled: false,
+            decision_tool: false,
             budget: Some(budget),
         }
     }
@@ -1979,6 +1996,99 @@ mod child_budget_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn decision_tool_is_offered_and_accepted_only_on_mapped_v3() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+
+        let config = Config {
+            model_context_tokens: 4096,
+            thinking_final_instruction: "Answer.".into(),
+            chat_template_token_reserve: 0,
+            thinking_notes_token_reserve: 0,
+            answer_token_reserve: 256,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        for decision_tool in [false, true] {
+            let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+            let context = AssembledContext {
+                question: "Change the config.".into(),
+                system: "System.".into(),
+                prompt: "Question: Change the config.".into(),
+                system_personas: vec![],
+                texts: vec![],
+                workspace_context: None,
+                history: vec![],
+                estimated_input_tokens: 0,
+                reserved_output_tokens: 0,
+                reserved_notes_tokens: 0,
+            };
+            let mut first = outcome(true, 16, 8);
+            first.tool_request = Some(ToolRequest {
+                call_id: uuid::Uuid::now_v7(),
+                name: ToolName::RequestDecision,
+                arguments: serde_json::json!({"question":"Which file?","recommended":"a","recommended_reason":"Newer.","alternative":"b"}),
+                reason: None,
+            });
+            let fake = Arc::new(FakeDriver {
+                outcomes: std::sync::Mutex::new(VecDeque::from([first])),
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            let thinking = Thinking::new(&config, fake.clone());
+            let (events, mut event_rx, forwarder) =
+                crate::domain::services::events::channel(&config, None);
+            let (_cancel_tx, cancel) = watch::channel(false);
+            let (result_tx, mut results) = mpsc::unbounded_channel();
+            let control = ToolControl::new(result_tx);
+            control.set_turn_deadline_after(Duration::from_secs(30));
+            let answer_events = events.clone();
+            let thinking_result = ThinkingResult::default();
+            let answer = tokio::spawn(async move {
+                let mut input =
+                    make_thinking_input(&model, &context, Arc::new(TokenBudget::new(8192)));
+                input.tools_enabled = true;
+                input.decision_tool = decision_tool;
+                thinking
+                    .answer_with_tools(
+                        &input,
+                        &thinking_result,
+                        &answer_events,
+                        cancel,
+                        &control,
+                        &mut results,
+                    )
+                    .await
+            });
+            if decision_tool {
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                        .await
+                        .expect("an offered decision reaches the client")
+                        .unwrap();
+                    if matches!(event.event, NativeEvent::ToolCall(_)) {
+                        break;
+                    }
+                }
+                tokio::time::advance(Duration::from_secs(30)).await;
+                let _ = answer.await.unwrap();
+            } else {
+                assert!(matches!(
+                    answer.await.unwrap(),
+                    Err(DriverError::InvalidInput)
+                ));
+            }
+            drop(events);
+            forwarder.await.unwrap();
+            let calls = fake.calls.lock().unwrap();
+            assert!(calls[0].allow_tools);
+            assert_eq!(calls[0].allow_decisions, decision_tool);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn tool_wait_uses_absolute_turn_deadline_and_reports_stable_timeout() {
         use crate::domain::models::tools::{ToolName, ToolRequest};
 
@@ -2234,22 +2344,21 @@ mod child_budget_tests {
         );
         assert!(continuation.tool_history[0].output.contains("omitted"));
         assert!(continuation.tool_history[0].output.ends_with("TAIL-RESULT"));
-        let estimated =
-            config
-                .estimate_tokens(&continuation.system)
-                .saturating_add(config.estimate_tokens(&continuation.prompt))
-                .saturating_add(config.chat_template_token_reserve)
-                .saturating_add(config.estimate_tokens(
-                    &crate::domain::models::tools::provider_definitions().to_string(),
-                ))
-                .saturating_add(
-                    continuation
-                        .tool_history
-                        .iter()
-                        .map(|exchange| tool_exchange_tokens(&config, exchange))
-                        .sum::<u64>(),
-                )
-                .saturating_add(u64::from(continuation.max_tokens));
+        let estimated = config
+            .estimate_tokens(&continuation.system)
+            .saturating_add(config.estimate_tokens(&continuation.prompt))
+            .saturating_add(config.chat_template_token_reserve)
+            .saturating_add(config.estimate_tokens(
+                &crate::domain::models::tools::provider_definitions(false).to_string(),
+            ))
+            .saturating_add(
+                continuation
+                    .tool_history
+                    .iter()
+                    .map(|exchange| tool_exchange_tokens(&config, exchange))
+                    .sum::<u64>(),
+            )
+            .saturating_add(u64::from(continuation.max_tokens));
         assert!(estimated <= u64::from(continuation.context_tokens));
     }
 
@@ -2444,21 +2553,20 @@ mod child_budget_tests {
                 .contains("1 earlier action observation(s) omitted")
         );
         assert_eq!(call.max_tokens, 128);
-        let estimated =
-            config
-                .estimate_tokens(&call.system)
-                .saturating_add(config.estimate_tokens(&call.prompt))
-                .saturating_add(config.chat_template_token_reserve)
-                .saturating_add(config.estimate_tokens(
-                    &crate::domain::models::tools::provider_definitions().to_string(),
-                ))
-                .saturating_add(
-                    call.tool_history
-                        .iter()
-                        .map(|exchange| tool_exchange_tokens(&config, exchange))
-                        .sum::<u64>(),
-                )
-                .saturating_add(u64::from(call.max_tokens));
+        let estimated = config
+            .estimate_tokens(&call.system)
+            .saturating_add(config.estimate_tokens(&call.prompt))
+            .saturating_add(config.chat_template_token_reserve)
+            .saturating_add(config.estimate_tokens(
+                &crate::domain::models::tools::provider_definitions(false).to_string(),
+            ))
+            .saturating_add(
+                call.tool_history
+                    .iter()
+                    .map(|exchange| tool_exchange_tokens(&config, exchange))
+                    .sum::<u64>(),
+            )
+            .saturating_add(u64::from(call.max_tokens));
         assert!(estimated <= u64::from(call.context_tokens));
     }
 
