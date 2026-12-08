@@ -88,5 +88,8 @@ async fn remove(
             sync.publish(&user, UserSyncEventKind::ChatDeleted { session_id: *id });
         }
     }
-    Ok(Envelope::new("Chat deleted", json!({"session_id": session})))
+    Ok(Envelope::new(
+        "Chat deleted",
+        json!({"session_id": session}),
+    ))
 }

@@ -722,7 +722,10 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut stream).await;
                 let (status, body) = if index == 0 {
-                    ("200 OK", json!({"models": [{"name": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0", "context_length": 8192}]}))
+                    (
+                        "200 OK",
+                        json!({"models": [{"name": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0", "context_length": 8192}]}),
+                    )
                 } else {
                     let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
                     let parsed: Value = serde_json::from_str(&req[body_start..]).unwrap();

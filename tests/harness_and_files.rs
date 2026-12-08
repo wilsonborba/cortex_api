@@ -13,12 +13,8 @@ use cortex_api::{
             database::{self, Target},
         },
         remote::{
-            cache::RedisCache,
-            event_journal::EventJournal,
-            hippocampus::Hippocampus,
-            runs::RunStore,
-            timing::TimingStore,
-            web_page::PageReader,
+            cache::RedisCache, event_journal::EventJournal, hippocampus::Hippocampus,
+            runs::RunStore, timing::TimingStore, web_page::PageReader,
         },
     },
     domain::{
@@ -169,7 +165,11 @@ async fn read_resp_frame<R: tokio::io::AsyncBufRead + Unpin>(
             if reader.read_line(&mut len_line).await.ok()? == 0 {
                 return None;
             }
-            let len: isize = len_line.trim_end_matches(['\r', '\n']).strip_prefix('$')?.parse().ok()?;
+            let len: isize = len_line
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix('$')?
+                .parse()
+                .ok()?;
             if len < 0 {
                 args.push(Vec::new());
                 continue;
@@ -197,8 +197,9 @@ async fn fake_redis() -> String {
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
                 while let Some(args) = read_resp_frame(&mut reader).await {
-                    let cmd = String::from_utf8_lossy(args.first().map(|v| v.as_slice()).unwrap_or(&[]))
-                        .to_ascii_uppercase();
+                    let cmd =
+                        String::from_utf8_lossy(args.first().map(|v| v.as_slice()).unwrap_or(&[]))
+                            .to_ascii_uppercase();
                     let reply: Vec<u8> = match cmd.as_str() {
                         "PING" => b"+PONG\r\n".to_vec(),
                         "HELLO" => b"%0\r\n".to_vec(),
@@ -250,7 +251,10 @@ async fn fake_hippocampus_and_runs() -> (Log, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let log: Log = Default::default();
-    let files_map = Arc::new(Mutex::new(std::collections::HashMap::<String, (String, String, String)>::new()));
+    let files_map = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        (String, String, String),
+    >::new()));
     let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
 
     let f_save = files_map.clone();
@@ -499,7 +503,10 @@ async fn json_call(
     user: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(path).header("x-uuid", user);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-uuid", user);
     let body = if let Some(b) = body {
         req = req.header("content-type", "application/json");
         Body::from(serde_json::to_vec(&b).unwrap())
@@ -541,8 +548,7 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
     let (app, pool) = setup_app(&schema, model.clone(), &remote_addr).await;
 
     // 1. Batch upload enforces MAX_ATTACHMENTS = 10 and saves 4 files cleanly.
-    let mut too_many: Vec<(&str, Option<&str>, &str, &str)> =
-        vec![("app_id", None, "", "cortex")];
+    let mut too_many: Vec<(&str, Option<&str>, &str, &str)> = vec![("app_id", None, "", "cortex")];
     let names: Vec<String> = (0..11).map(|i| format!("f{i}.txt")).collect();
     for name in &names {
         too_many.push(("file", Some(name.as_str()), "text/plain", "hello"));
@@ -564,8 +570,18 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
     let batch_parts = [
         ("app_id", None, "", "cortex"),
         ("file", Some("big_doc.txt"), "text/plain", &big_file1),
-        ("file", Some("notes_two.md"), "text/plain", "Second file summary marker Beta."),
-        ("file", Some("cv_three.md"), "text/plain", "Third file CV marker Gamma."),
+        (
+            "file",
+            Some("notes_two.md"),
+            "text/plain",
+            "Second file summary marker Beta.",
+        ),
+        (
+            "file",
+            Some("cv_three.md"),
+            "text/plain",
+            "Third file CV marker Gamma.",
+        ),
         (
             "file",
             Some("water_bill.txt"),
@@ -644,11 +660,20 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
     let turn2_prompt = model.calls.lock().unwrap().last().unwrap().1.clone();
     assert!(turn2_prompt.contains("480 THB"), "{turn2_prompt}");
 
-    let (status, page) =
-        json_call(&app, Method::GET, &format!("/chats/{session_id}"), "alice", None).await;
+    let (status, page) = json_call(
+        &app,
+        Method::GET,
+        &format!("/chats/{session_id}"),
+        "alice",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let attachments = page["data"]["input_attachments"].as_object().unwrap();
-    assert!(!attachments.is_empty(), "Web chat must hydrate input_attachments");
+    assert!(
+        !attachments.is_empty(),
+        "Web chat must hydrate input_attachments"
+    );
 
     // 4. Self-contained Thai translation skips global memory search!
     log.lock().unwrap().clear();
@@ -731,7 +756,9 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
         Method::POST,
         "/remote/sessions",
         "alice",
-        Some(json!({"device_name": "msi", "platform": "linux", "workspace_path": "/home/dev/proj"})),
+        Some(
+            json!({"device_name": "msi", "platform": "linux", "workspace_path": "/home/dev/proj"}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
