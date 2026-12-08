@@ -98,6 +98,8 @@ pub struct ThinkingInput<'a> {
     /// Continuation prefix for the answer call only.
     pub prefix: Option<String>,
     pub tools_enabled: bool,
+    /// The client negotiated tool protocol mapped-v3 (Cortex 1.8).
+    pub decision_tool: bool,
     pub budget: Option<Arc<TokenBudget>>,
 }
 #[derive(Default)]

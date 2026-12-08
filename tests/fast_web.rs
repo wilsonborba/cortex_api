@@ -237,6 +237,7 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
                 context_tokens: Config::default().model_context_tokens as u32,
                 prefix: None,
                 allow_tools: false,
+                allow_decisions: false,
                 tool_history: vec![],
             },
             tx,

@@ -221,6 +221,7 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
         context_tokens: config.model_context_tokens as u32,
         prefix: None,
         allow_tools: false,
+        allow_decisions: false,
         tool_history: vec![],
     };
     let outcome = driver.call(&model, input, tx, cancel).await.unwrap();
