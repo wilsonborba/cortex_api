@@ -47,8 +47,10 @@ async fn every_table_scope_constraints_and_reversible_migrations() {
         session_id: Uuid::now_v7(),
         app_id: actor.app_id.clone(),
         user_id: actor.user_id.clone(),
+        chat_origin: ChatOrigin::Web,
         title: "Fixture".into(),
         persona_id: None,
+        model_id: "cortex-t0".into(),
         is_pinned: false,
         created_at: clock,
         updated_at: clock,
@@ -71,6 +73,7 @@ async fn every_table_scope_constraints_and_reversible_migrations() {
         use_memory: true,
         memory_topic: Some("fixture".into()),
         thinking: true,
+        model_id: "cortex-t0".into(),
         created_at: clock,
     };
     repo.insert_input(&actor, &input).await.unwrap();

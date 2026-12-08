@@ -17,6 +17,7 @@ pub struct Hippocampus {
     client: reqwest::Client,
     base: reqwest::Url,
     workspace: String,
+    file_timeout: std::time::Duration,
     /// The memory overview cache: a saved or deleted memory removes the key
     /// of that user (#121).
     overview_cache: Option<RedisCache>,
@@ -121,6 +122,7 @@ impl Hippocampus {
             return Err(HippoUnavailable);
         }
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(config.hippocampus_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -129,6 +131,7 @@ impl Hippocampus {
             client,
             base,
             workspace: config.memory_workspace.into(),
+            file_timeout: config.hippocampus_file_timeout,
             overview_cache: None,
         })
     }
@@ -284,23 +287,58 @@ impl Hippocampus {
             .base
             .join("api/v1/files")
             .map_err(|_| HippoUnavailable)?;
+        let started = std::time::Instant::now();
         let response = self
             .client
             .post(url)
+            // Saving a file includes the downstream FSM upload (up to 30s)
+            // and its database transaction. Keep ordinary memory reads short.
+            .timeout(self.file_timeout)
             .multipart(form)
             .send()
             .await
-            .map_err(|_| HippoUnavailable)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    phase = "file_save_transport",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    timeout = error.is_timeout(),
+                    connect = error.is_connect(),
+                    "Attachment save failed"
+                );
+                HippoUnavailable
+            })?;
         if !response.status().is_success() {
+            tracing::warn!(
+                phase = "file_save_status",
+                status = response.status().as_u16(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Attachment save failed"
+            );
             return Err(HippoUnavailable);
         }
-        self.forget_overview(scope).await;
-        let value: serde_json::Value = response.json().await.map_err(|_| HippoUnavailable)?;
+        let value: serde_json::Value = response.json().await.map_err(|error| {
+            tracing::warn!(
+                phase = "file_save_body",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                timeout = error.is_timeout(),
+                "Attachment save failed"
+            );
+            HippoUnavailable
+        })?;
         let present = |key: &str| value["data"][key].as_str().filter(|id| !id.is_empty());
-        present("memory_id")
+        let id = present("memory_id")
             .and(present("resource_id"))
             .map(str::to_owned)
-            .ok_or(HippoUnavailable)
+            .ok_or_else(|| {
+                tracing::warn!(
+                    phase = "file_save_contract",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Attachment save failed"
+                );
+                HippoUnavailable
+            })?;
+        self.forget_overview(scope).await;
+        Ok(id)
     }
     /// The file memory comes from the scoped graph node `resource:{file_id}`.
     /// Its content is the text extracted once at upload (8.5).

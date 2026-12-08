@@ -1,6 +1,7 @@
 use crate::domain::models::{
+    model_profile::ModelProfile,
     run_record::WebMode,
-    storage::{AppUser, Chat, ChatInput, ChatOutput, InputFile},
+    storage::{AppUser, Chat, ChatInput, ChatOrigin, ChatOutput, InputFile},
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -12,10 +13,17 @@ fn fast() -> WebMode {
 #[serde(deny_unknown_fields)]
 pub struct NewChat {
     pub app_id: String,
+    /// History partition only; normal clients omit this and remain `web`.
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
+    #[serde(default)]
+    pub model_id: Option<ModelProfile>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub workspace_context_file_id: Option<String>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -39,7 +47,11 @@ pub struct NextInput {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
+    pub model_id: Option<ModelProfile>,
+    #[serde(default)]
     pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub workspace_context_file_id: Option<String>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -63,7 +75,9 @@ impl NewChat {
     pub fn input(&self) -> NextInput {
         NextInput {
             text: self.text.clone(),
+            model_id: self.model_id,
             file_ids: self.file_ids.clone(),
+            workspace_context_file_id: self.workspace_context_file_id.clone(),
             stream: self.stream,
             needs_web: self.needs_web,
             web_mode: self.web_mode,
@@ -87,6 +101,8 @@ pub struct SessionFile {
 #[derive(Clone)]
 pub struct PreparedInput {
     pub new_chat: Option<Chat>,
+    /// Trusted internal classification. Never populated from request JSON.
+    pub(crate) is_agent_child: bool,
     pub scope: AppUser,
     pub input: ChatInput,
     pub output: ChatOutput,

@@ -29,6 +29,7 @@ impl RunStore {
         }
         Ok(Self {
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .timeout(config.document_timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -59,12 +60,78 @@ impl RunStore {
             std::env::var("CORTEX_COUCHDB_PASSWORD").map_err(|_| RunStoreError::Unavailable)?,
         )
     }
+    pub(crate) fn remote_payload_database(database: RunDatabase) -> Result<Self, RunStoreError> {
+        Self::named_database(
+            database,
+            "cortex_remote_payloads",
+            "cortex_remote_payloads_test",
+        )
+    }
+    pub(crate) fn android_release_database(database: RunDatabase) -> Result<Self, RunStoreError> {
+        Self::named_database(
+            database,
+            "cortex_android_releases",
+            "cortex_android_releases_test",
+        )
+    }
+    fn named_database(
+        database: RunDatabase,
+        primary: &str,
+        test: &str,
+    ) -> Result<Self, RunStoreError> {
+        let mut store = Self::from_environment(database)?;
+        let name = match database {
+            RunDatabase::Primary => primary,
+            RunDatabase::Test => test,
+        };
+        store
+            .base
+            .path_segments_mut()
+            .map_err(|_| RunStoreError::Unavailable)?
+            .pop()
+            .push(name);
+        Ok(store)
+    }
+    pub(crate) async fn ensure_private_database(&self) -> Result<(), RunStoreError> {
+        let existing = self.request(reqwest::Method::GET, &[], None).await?;
+        if existing.status() == reqwest::StatusCode::NOT_FOUND {
+            let result = self.request(reqwest::Method::PUT, &[], None).await?;
+            if !result.status().is_success()
+                && result.status() != reqwest::StatusCode::PRECONDITION_FAILED
+            {
+                return Err(RunStoreError::Unavailable);
+            }
+        } else if !existing.status().is_success() {
+            return Err(RunStoreError::Unavailable);
+        }
+        let security = self
+            .document(&["_security"])
+            .await?
+            .ok_or(RunStoreError::Unavailable)?;
+        let members = &security["members"];
+        let restricted = ["names", "roles"]
+            .iter()
+            .any(|key| members[key].as_array().is_some_and(|a| !a.is_empty()));
+        if !restricted {
+            let mut policy = security;
+            policy["members"] = json!({"names":[self.user],"roles":[]});
+            if !self
+                .request(reqwest::Method::PUT, &["_security"], Some(&policy))
+                .await?
+                .status()
+                .is_success()
+            {
+                return Err(RunStoreError::Unavailable);
+            }
+        }
+        Ok(())
+    }
     fn url(&self, path: &[&str]) -> reqwest::Url {
         let mut url = self.base.clone();
         url.path_segments_mut().expect("database URL").extend(path);
         url
     }
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: reqwest::Method,
         path: &[&str],
@@ -79,7 +146,7 @@ impl RunStore {
         }
         request.send().await.map_err(|_| RunStoreError::Unavailable)
     }
-    async fn document(&self, path: &[&str]) -> Result<Option<Value>, RunStoreError> {
+    pub(crate) async fn document(&self, path: &[&str]) -> Result<Option<Value>, RunStoreError> {
         let response = self.request(reqwest::Method::GET, path, None).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -160,6 +227,51 @@ impl RunStore {
         Ok(Some(
             serde_json::from_value(value).map_err(|_| RunStoreError::InvalidRecord)?,
         ))
+    }
+    /// Read at most one history page of run records in one CouchDB request.
+    /// Missing documents and malformed documents are omitted independently.
+    pub async fn get_many(&self, ids: &[uuid::Uuid]) -> Result<Vec<RunRecord>, RunStoreError> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        if ids.len() > 100 {
+            return Err(RunStoreError::InvalidRecord);
+        }
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &["_all_docs"],
+                Some(&json!({
+                    "keys": ids.iter().map(uuid::Uuid::to_string).collect::<Vec<_>>(),
+                    "include_docs": true
+                })),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(RunStoreError::Unavailable);
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| RunStoreError::Unavailable)?;
+        let rows = body["rows"]
+            .as_array()
+            .ok_or(RunStoreError::InvalidRecord)?;
+        let mut records = Vec::with_capacity(rows.len().min(ids.len()));
+        for row in rows {
+            let Some(mut value) = row.get("doc").cloned().filter(Value::is_object) else {
+                continue;
+            };
+            let Some(object) = value.as_object_mut() else {
+                continue;
+            };
+            object.remove("_id");
+            object.remove("_rev");
+            if let Ok(record) = serde_json::from_value::<RunRecord>(value) {
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
     pub async fn stats(&self) -> Result<Value, RunStoreError> {
         let mut url = self.url(&["_design", "cortex_runs", "_view", "stats"]);

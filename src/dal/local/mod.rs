@@ -8,4 +8,11 @@ pub mod whisper;
 pub mod documents;
 pub mod exchange_memory;
 
+pub mod agent_runs;
+pub mod android_releases;
+pub mod document_schema;
+pub mod office;
 pub mod output_inspection;
+pub mod remote_cli;
+pub mod remote_documents;
+pub mod research_sources;

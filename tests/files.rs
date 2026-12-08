@@ -9,6 +9,7 @@ use axum::{
 use cortex_api::{
     core::config::Config,
     dal::remote::{cache::RedisCache, hippocampus::Hippocampus},
+    domain::models::extraction::AudioRange,
     domain::services::{
         extraction::DocumentExtractor, files::FileProxy, temporary::TemporaryChats,
     },
@@ -114,6 +115,10 @@ async fn server() -> (Double, Config) {
 }
 /// Transcriber double: "spoken text" when the audio bytes start with "ok", failure otherwise.
 struct Speech;
+static SELECTED_INTERVALS: std::sync::OnceLock<Mutex<Vec<(u64, u64)>>> = std::sync::OnceLock::new();
+fn selected_intervals() -> &'static Mutex<Vec<(u64, u64)>> {
+    SELECTED_INTERVALS.get_or_init(|| Mutex::new(Vec::new()))
+}
 impl cortex_api::domain::services::transcription::AudioTranscriber for Speech {
     fn transcribe<'a>(
         &'a self,
@@ -128,17 +133,43 @@ impl cortex_api::domain::services::transcription::AudioTranscriber for Speech {
         Box::pin(async move {
             if bytes.starts_with(b"ok") {
                 Ok("spoken text".into())
+            } else if bytes.starts_with(b"silent") {
+                Ok(String::new())
             } else {
                 Err(cortex_api::core::process_numbers::AUDIO_FAILED)
             }
         })
     }
+    fn transcribe_selected<'a>(
+        &'a self,
+        _: &'a cortex_api::domain::models::identity::Caller,
+        _: &'a str,
+        _: Arc<Vec<u8>>,
+        intervals: Vec<AudioRange>,
+        _: &'a cortex_api::domain::services::events::EventSink,
+    ) -> cortex_api::domain::models::usage::Pending<
+        'a,
+        Result<String, cortex_api::core::process_numbers::ProcessNumber>,
+    > {
+        *selected_intervals().lock().unwrap() = intervals
+            .into_iter()
+            .map(|range| (range.start_ms, range.end_ms))
+            .collect();
+        Box::pin(async { Ok("selected spoken text".into()) })
+    }
 }
 fn app(config: &Config, cache: RedisCache) -> Router {
+    app_with_transcriber(config, cache, Arc::new(Speech))
+}
+fn app_with_transcriber(
+    config: &Config,
+    cache: RedisCache,
+    transcriber: Arc<dyn cortex_api::domain::services::transcription::AudioTranscriber>,
+) -> Router {
     with_response_contract(router(FileProxy {
         hippocampus: Hippocampus::new(config).unwrap(),
         extractor: DocumentExtractor::new(config),
-        transcriber: Arc::new(Speech),
+        transcriber,
         temporary: TemporaryChats::new(config, cache),
         config: config.clone(),
     }))
@@ -200,6 +231,176 @@ async fn upload(
     .await;
     (status, serde_json::from_slice(&body).unwrap())
 }
+async fn transcribe(
+    app: Router,
+    user: Option<&str>,
+    config: &Config,
+    parts: &[(&str, Option<&str>, &str)],
+) -> (StatusCode, Value) {
+    let (status, body) = send(
+        app,
+        Request::post("/voice/transcriptions")
+            .header("content-type", "multipart/form-data; boundary=XB"),
+        user,
+        form(parts),
+    )
+    .await;
+    assert!(body.len() <= config.file_bytes + config.file_form_overhead);
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn voice_transcription_returns_text_without_creating_a_file() {
+    let (double, config) = server().await;
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["text"], "spoken text");
+    assert!(double.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn voice_transcription_rejects_invalid_audio_and_empty_speech_explicitly() {
+    let (_, config) = server().await;
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "silent audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["data"]["error_number"], 1063);
+
+    let (status, _) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("text/plain"), "not audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (status, body) = transcribe(
+        app(&config, no_redis()),
+        Some("alice"),
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "broken"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["data"]["error_number"], 1049);
+
+    let (status, _) = transcribe(
+        app(&config, no_redis()),
+        None,
+        &config,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut small = config.clone();
+    small.file_bytes = 4;
+    let (status, body) = transcribe(
+        app(&small, no_redis()),
+        Some("alice"),
+        &small,
+        &[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "12345"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["data"]["error_number"], 1031);
+}
+
+struct PendingSpeech {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+    finished: tokio::sync::mpsc::UnboundedSender<()>,
+}
+impl cortex_api::domain::services::transcription::AudioTranscriber for PendingSpeech {
+    fn transcribe<'a>(
+        &'a self,
+        _: &'a cortex_api::domain::models::identity::Caller,
+        _: &'a str,
+        _: Arc<Vec<u8>>,
+        _: &'a cortex_api::domain::services::events::EventSink,
+    ) -> cortex_api::domain::models::usage::Pending<
+        'a,
+        Result<String, cortex_api::core::process_numbers::ProcessNumber>,
+    > {
+        let started = self.started.clone();
+        let release = self.release.clone();
+        let finished = self.finished.clone();
+        Box::pin(async move {
+            let _ = started.send(());
+            let permit = release.acquire().await.unwrap();
+            permit.forget();
+            let _ = finished.send(());
+            Ok("finished after HTTP close".into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn voice_transcription_keeps_owned_work_alive_after_http_future_is_dropped() {
+    let (_, config) = server().await;
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let worker = PendingSpeech {
+        started: started_tx,
+        release: release.clone(),
+        finished: finished_tx,
+    };
+    let app = app_with_transcriber(&config, no_redis(), Arc::new(worker));
+    let request = Request::post("/voice/transcriptions")
+        .header("content-type", "multipart/form-data; boundary=XB")
+        .header("x-uuid", "alice")
+        .extension(axum::extract::ConnectInfo(
+            "203.0.113.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(form(&[
+            ("app_id", None, "cortex"),
+            ("file", Some("audio/wav"), "ok audio"),
+        ]))
+        .unwrap();
+    let request_task = tokio::spawn(async move { app.oneshot(request).await });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request_task.abort();
+    let _ = request_task.await;
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), finished_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+}
 #[tokio::test]
 async fn upload_sends_file_scope_and_text_in_one_call() {
     let (double, config) = server().await;
@@ -224,6 +425,80 @@ async fn upload_sends_file_scope_and_text_in_one_call() {
     assert_eq!(f["extracted_text"], "hello world");
     assert_eq!(f["file"], "hello world");
     assert_eq!(f["file_name"], "a.txt");
+}
+#[tokio::test]
+async fn selected_upload_is_temporary_only_and_keeps_existing_unselected_contract() {
+    let (double, config) = server().await;
+    let (status, _) = upload(
+        app(&config, no_redis()),
+        Some("alice"),
+        &[
+            ("app_id", None, "cortex"),
+            ("selection_kind", None, "passages"),
+            ("selection_spec", None, "p1:1-3"),
+            ("file", Some("text/plain"), "A😀\r\nB"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(double.calls.lock().unwrap().is_empty());
+
+    let (status, _) = upload(
+        app(&config, no_redis()),
+        Some("alice"),
+        &[
+            ("app_id", None, "cortex"),
+            ("temporary", None, "true"),
+            ("selection_kind", None, "passages"),
+            ("selection_spec", None, "p1:1-3"),
+            ("file", Some("text/plain"), "A😀\r\nB"),
+        ],
+    )
+    .await;
+    // No Redis means no temporary save; selected content never falls back to
+    // the permanent Hippocampus file writer.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(double.calls.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn selected_audio_passes_only_requested_intervals_to_transcriber() {
+    let (double, config) = server().await;
+    selected_intervals().lock().unwrap().clear();
+    let (status, _) = upload(
+        app(&config, no_redis()),
+        Some("alice"),
+        &[
+            ("app_id", None, "cortex"),
+            ("temporary", None, "true"),
+            ("selection_kind", None, "intervals"),
+            ("selection_spec", None, "ms:0-500,1000-1500"),
+            ("file", Some("audio/ogg"), "synthetic audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        *selected_intervals().lock().unwrap(),
+        [(0, 500), (1000, 1500)]
+    );
+    assert!(double.calls.lock().unwrap().is_empty());
+
+    selected_intervals().lock().unwrap().clear();
+    let (status, _) = upload(
+        app(&config, no_redis()),
+        Some("alice"),
+        &[
+            ("app_id", None, "cortex"),
+            ("temporary", None, "true"),
+            ("selection_kind", None, "intervals"),
+            ("selection_spec", None, "ms:0-500,ms:1000-1500"),
+            ("file", Some("audio/ogg"), "synthetic audio"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(selected_intervals().lock().unwrap().is_empty());
+    assert!(double.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn extraction_failure_still_saves_with_empty_text() {
@@ -347,13 +622,17 @@ async fn temporary_upload_with_redis_down_is_refused_and_not_sent_to_hippocampus
     assert!(double.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
-#[ignore = "requires approved Valkey; only one unique cortex:temp UUID key is written"]
+#[ignore = "requires CORTEX_TEST_REDIS_URL; only one unique cortex:temp UUID key is written"]
 async fn temporary_upload_stays_in_redis() {
+    dotenvy::dotenv().ok();
+    let Some((url, cache)) = RedisCache::from_test_environment() else {
+        eprintln!("Skipping temporary_upload_stays_in_redis: CORTEX_TEST_REDIS_URL is not set");
+        return;
+    };
     let (double, config) = server().await;
-    let url = std::env::var("CORTEX_REDIS_URL").unwrap();
     let user = format!("test-{}", uuid::Uuid::new_v4());
     let (status, body) = upload(
-        app(&config, RedisCache::new(Some(&url), Duration::from_secs(2))),
+        app(&config, cache),
         Some(&user),
         &[
             ("app_id", None, "cortex"),
@@ -366,7 +645,7 @@ async fn temporary_upload_stays_in_redis() {
     let id = body["data"]["file_id"].as_str().unwrap().to_owned();
     assert!(uuid::Uuid::parse_str(&id).is_ok());
     assert!(double.calls.lock().unwrap().is_empty());
-    let mut redis = redis::Client::open(url)
+    let mut redis = redis::Client::open(url.clone())
         .unwrap()
         .get_multiplexed_async_connection()
         .await
@@ -388,6 +667,38 @@ async fn temporary_upload_stays_in_redis() {
     assert!((3_590_000..=3_600_000).contains(&ttl));
     let _: () = redis::cmd("DEL")
         .arg(&key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+
+    let selected_user = format!("test-selected-{}", uuid::Uuid::new_v4());
+    let (status, body) = upload(
+        app(&config, RedisCache::new(Some(&url), Duration::from_secs(2))),
+        Some(&selected_user),
+        &[
+            ("app_id", None, "cortex"),
+            ("temporary", None, "true"),
+            ("selection_kind", None, "passages"),
+            ("selection_spec", None, "p1:0-6"),
+            ("file", Some("text/plain"), "KEEP😀\r\nPRIVATE"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let selected_id = body["data"]["file_id"].as_str().unwrap().to_owned();
+    let selected_key =
+        cortex_api::domain::models::cache::CacheKey::TemporaryChat(selected_id).name();
+    let raw: String = redis::cmd("GET")
+        .arg(&selected_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw["file"]["pages"][0]["text"], "KEEP😀");
+    assert!(!raw.to_string().contains("PRIVATE"));
+    assert!(double.calls.lock().unwrap().is_empty());
+    let _: () = redis::cmd("DEL")
+        .arg(&selected_key)
         .query_async(&mut redis)
         .await
         .unwrap();

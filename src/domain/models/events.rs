@@ -91,6 +91,12 @@ pub struct StageProgress {
     /// Present on the first stage event. Null means no completed runs exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_ms: Option<Option<u64>>,
+    /// Present on the first stage event once the input is accepted and saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Present on the first stage event once the input is accepted and saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<Uuid>,
 }
 impl StageProgress {
     pub fn start(stage: StageName) -> Self {
@@ -101,6 +107,8 @@ impl StageProgress {
             error_number: None,
             notice_number: None,
             expected_ms: None,
+            session_id: None,
+            output_id: None,
         }
     }
     pub fn end(stage: StageName, record: StageRecord) -> Self {
@@ -111,6 +119,8 @@ impl StageProgress {
             error_number: record.error_number,
             notice_number: record.notice_number,
             expected_ms: None,
+            session_id: None,
+            output_id: None,
         }
     }
 }
@@ -148,6 +158,21 @@ pub enum NativeEvent {
         round: u8,
         text: String,
     },
+    ToolCall(crate::domain::models::tools::ToolRequest),
+    ToolResultAccepted {
+        session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+    },
+    ToolContextAccepted {
+        session_id: Uuid,
+        output_id: Uuid,
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+        action_digest: String,
+        context_digest: String,
+    },
     Token(String),
     Notice(ProcessNumber),
     Error(ProcessNumber),
@@ -166,6 +191,9 @@ impl NativeEvent {
             Self::Sources(_) => "sources",
             Self::Memories(_) => "memories",
             Self::Thinking { .. } => "thinking",
+            Self::ToolCall(_) => "tool_call",
+            Self::ToolResultAccepted { .. } => "tool_result_accepted",
+            Self::ToolContextAccepted { .. } => "tool_context_accepted",
             Self::Token(_) => "token",
             Self::Notice(_) => "notice",
             Self::Error(_) => "error",
@@ -185,6 +213,9 @@ impl NativeEvent {
             Self::Sources(_) => "Sources found",
             Self::Memories(_) => "Memories used",
             Self::Thinking { .. } => "Thinking",
+            Self::ToolCall(_) => "Tool requested",
+            Self::ToolResultAccepted { .. } => "Tool result accepted",
+            Self::ToolContextAccepted { .. } => "Workspace context accepted; tool deferred",
             Self::Token(_) => "Answer text",
             Self::Notice(p) | Self::Error(p) => p.message,
             Self::Done { .. } => "Output complete",
@@ -198,6 +229,25 @@ impl NativeEvent {
             Self::Sources(s) => json!({"sources":s}),
             Self::Memories(m) => json!({"memories":m}),
             Self::Thinking { role, round, text } => json!({"role":role,"round":round,"text":text}),
+            Self::ToolCall(request) => to_value(request).expect("tool request serializes"),
+            Self::ToolResultAccepted {
+                session_id,
+                output_id,
+                call_id,
+                name,
+            } => {
+                json!({"protocol_version":1,"session_id":session_id,"output_id":output_id,"call_id":call_id,"name":name.as_str()})
+            }
+            Self::ToolContextAccepted {
+                session_id,
+                output_id,
+                call_id,
+                name,
+                action_digest,
+                context_digest,
+            } => {
+                json!({"protocol_version":1,"session_id":session_id,"output_id":output_id,"call_id":call_id,"name":name.as_str(),"action_digest":action_digest,"context_digest":context_digest})
+            }
             Self::Token(text) => json!({"text":text}),
             Self::Notice(p) => json!({"notice_number":p.number}),
             Self::Error(p) => json!({"error_number":p.number}),

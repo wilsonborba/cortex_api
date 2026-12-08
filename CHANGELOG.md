@@ -1,6 +1,340 @@
 # Changelog
 
 
+## v2.7.6
+
+Delete bound Remote CLI sessions, commands, events, and child agent chat trees completely when deleting a conversation.
+
+## v2.7.5
+
+Replace static Android APK release environment variables with admin-only CRUD routes backed by normalized PostgreSQL rows, schema-validated CouchDB release metadata, and FSM binary storage.
+
+## v2.7.4
+
+Retain the sending client type across command-stream reconnects. Move Remote catalogs, results and progress details to schema-validated CouchDB documents. Backfill and read back existing payloads before retiring the three JSONB columns.
+
+## v2.7.3
+
+Read legacy and modern Office documents and include scoped attachment references for each remote chat input.
+
+## v2.7.2 - 2026-12-06
+
+- Deliver stage notices to Remote and bound vision encoder memory on the production GPU.
+
+## v2.7.1 - 2026-12-06
+
+- Pass temporary phone and terminal images to the vision model in saved chats.
+- Accept command receipts from the released CLI and reject delivery of expired prompts.
+
+## v2.7.0 - 2026-12-06
+
+
+### Features
+
+- Bind Remote sessions to canonical CLI chat history
+- Persist Remote transcript progress and sharing state
+
+## v2.6.1 - 2026-12-05
+
+
+### Features
+
+- Isolate CLI conversations by origin
+
+## v2.6.0 - 2026-12-05
+
+
+### Features
+
+- Add transient voice transcription endpoint
+
+- Persist typed command progress
+
+- Persist typed command output
+
+
+### Tests
+
+- Add isolated CPU smoke
+
+
+## v2.5.1 - 2026-12-05
+
+
+### Bug Fixes
+
+- Give permanent attachment saves a dedicated deadline
+
+
+### Chores
+
+- Synchronize Cortex API 2.5.0 release
+
+
+## v2.5.0 - 2026-12-05
+
+
+### Bug Fixes
+
+- Make agent acceptance output-owned
+
+- Close acceptance and phone SSE races
+
+- Release event channel after pipeline
+
+- Drain acceptance events before closing
+
+- Retain output call effect bindings
+
+- Advance binding on approval routes
+
+- Bound tool observations to model context
+
+- Fence progress lookup by call binding
+
+- Forward cancellation to active model calls
+
+- Request serial tool calls from the runtime
+
+
+### Chores
+
+- Prepare 2.5.0 release
+
+
+### Features
+
+- Support local agent harness protocol
+
+- Defer actions for workspace context
+
+- Track bounded agent tool progress
+
+
+## v2.4.0 - 2026-12-04
+
+
+### Bug Fixes
+
+- Align source selection range grammar (#136)
+
+- Wire remote CLI router and persist state in PostgreSQL and Valkey (#132)
+
+- Wire Valkey limits, robots rules, conditional cache, and politeness into web research (#128)
+
+- Wire catalog router, OpenAlex, and Reddit into runtime
+
+- Pin rustls for non-Reddit clients (#130)
+
+- Reject invalid inclusive read ranges
+
+- Rebudget tool continuations and gate child cancellation
+
+- Wait for owned Prism process group teardown
+
+- Keep Prism transitions serialized through cleanup
+
+- Retain process ownership during cancelled teardown
+
+- Canonicalize output action digest
+
+- Preserve approval action description
+
+- Unify phone and local action decisions
+
+- Wait for Ollama unload before Prism transition
+
+- Authenticate owned Prism requests
+
+- Restore persisted run metadata after reload
+
+- Remove internal API key authentication
+
+- Integrate owner-requested unauthenticated local inference (#138)
+
+- Resolve supervisor lifecycle quiescence, failure cleanup, and path alignment (#138)
+
+- Preserve T0 on absent unit, add kill_on_drop, and refine polkit template (#138)
+
+- Map scoped temporary misses to not found
+
+- Harden installer staging, parent permissions, and activation rollback
+
+- Align systemctl stop timeout and add idle unload
+
+- Resolve PRISM-R1..R3 activation rollback, zero keep-alive, and accounting error cleanup
+
+- Resolve PRISM-R4..R6 startup fence, identity binding, symlink type check, and docs
+
+- Close R1b/R1c/R3b/R4b/R4c/R6b tracked stop, cgroup subtree, fence tokens, and rollback
+
+- Close R1d/R3c/R4d recovery journal, unused field, and Cortex stop quiescence
+
+- Close R1e pre-journal signal windows and write-ahead account/dir state
+
+- Close R1f pending vs confirmed account ownership
+
+- Preserve plus in APK download filename
+
+
+### Chores
+
+- Refresh unreleased changelog
+
+- Merge v2.3.0 back to feature/main
+
+- Record persisted history run metadata
+
+- Record bounded temporary source selections
+
+- Record reviewed temporary context and image content (#140)
+
+- Fold approved prism fab6dfe recovery preflight fix onto backend13 cohort
+
+- Prepare v2.4.0
+
+- Merge v2.3.0 back to development
+
+- Integrate reviewed Cortex v2.4.0
+
+- Include development integration for v2.4.0
+
+- Release v2.4.0
+
+
+### Documentation
+
+- Record reviewed child runs and shared approvals
+
+- Record internal Prism authentication removal
+
+- Record staged Prism service infrastructure
+
+- Normalize generated ending
+
+- Document host resource budget, fallback ladder, and rollback
+
+
+### Features
+
+- Apply bounded selections to temporary uploads
+
+- Add normalized 200-site source catalog and cached configuration (#126)
+
+- Route research by subject, purpose, language, coverage, budget, and evidence stages (#127)
+
+- Add shared limits, per-host politeness, Retry-After cooldown, and clean stop (#128)
+
+- Add OpenAlex adapter and metadata-vs-read evidence service (#129)
+
+- Add Reddit OAuth adapter and Thai community-source rules (#130)
+
+- Add remote CLI sessions, SSE command/event streams, approvals, and cancel (#132)
+
+- Emit session_id and output_id in first SSE stage event (#134)
+
+- Add child run and action approval lifecycle
+
+- Relay typed local tool requests and results
+
+- Bind approvals to pending chat output actions
+
+- Bind and meter provider child runs
+
+- Add gated Bonsai model profiles and Prism adapter
+
+- Supervise serialized Bonsai runtime transitions
+
+- Route T1 image inputs through T0 vision prepass
+
+- Integrate reviewed child runs and action decisions
+
+- Consume selected temporary sources per turn
+
+- Stage systemd service units launcher and supervisor control
+
+- Stage the managed Prism infrastructure service (#138)
+
+- Serve owner-scoped temporary image bytes
+
+- Integrate grouped memory pagination cohort onto prism base
+
+- Integrate Prism, APK delivery and temporary sources (#140)
+
+
+### Tests
+
+- Isolate cache integration tests to CORTEX_TEST_REDIS_URL (#133)
+
+- Cover bound child cancellation lifecycle
+
+- Stabilize bound child cancellation fixture
+
+- Use loopback peer in LAN fixture
+
+- Assert rejected child authority has no effect
+
+- Use Cortex context for Bonsai matrix
+
+- Defer quality failures through matrix
+
+- Assert profile persistence rows precisely
+
+- Accept normalized synthetic view file args
+
+- Stage Bonsai cancellation and Whisper transitions
+
+- Require active T1 for queued cancellation case
+
+- Preload T0 before Official queue regression
+
+- Guard whisper transition GPU evaluation
+
+- Observe whisper transition while inflight
+
+- Prepare isolated Prism auth smoke
+
+- Isolate Prism auth smoke from Ollama
+
+- Initialize configs directly in fixtures
+
+- Cover public T1 Prism parity paths
+
+- Verify T1 profile inheritance and input bounds
+
+- Pass config to legacy continuation fixture
+
+- Cover restored run token totals
+
+- Cover selection count boundaries
+
+- Strengthen scheduler blocking and T0 absent-unit provider fixtures (#138)
+
+- Expect success status for streamed chat fixture
+
+- Fold approved prism d7f9139 fixture fixes onto backend13 cohort
+
+- Avoid Debug bounds in APK Prism outcomes
+
+
+### merge
+
+- Accept tested Bonsai T1 runtime and managed authentication
+
+- Verify public Bonsai T1 contracts (#138)
+
+- Review history run metadata on accepted backend base
+
+- Restore persisted run metadata in chat history (#119)
+
+- Restrict temporary file context to approved source selections (#136)
+
+
+### style
+
+- Format scoped temporary miss mapping
+
+
 ## v2.3.0 - 2026-11-16
 
 
@@ -20,6 +354,10 @@
 - Update for #125
 
 - Prepare development for v2.3.0
+
+- Prepare v2.3.0
+
+- Release v2.3.0
 
 
 ### Features

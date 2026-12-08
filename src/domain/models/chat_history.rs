@@ -1,6 +1,6 @@
 use crate::domain::models::{
     events::{Memory, Source},
-    storage::{Chat, ChatInput, ChatOutput},
+    storage::{Chat, ChatInput, ChatOrigin, ChatOutput},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -9,11 +9,19 @@ use uuid::Uuid;
 pub struct PageQuery {
     pub before: Option<Uuid>,
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListQuery {
     pub status: Option<ListStatus>,
+    #[serde(default)]
+    pub chat_origin: ChatOrigin,
+    #[serde(default)]
+    pub top_level_only: bool,
+    #[serde(default)]
+    pub remote_controlled_only: bool,
 }
 /// `GET /chats?status=running`: chats with a running output (10.4.4).
 #[derive(Deserialize, Clone, Copy)]
@@ -33,9 +41,26 @@ pub struct OutputDetails {
     pub output: ChatOutput,
     pub sources: Vec<Source>,
     pub memories: Vec<Memory>,
+    /// Bounded scalar metadata recovered from a fully matched persisted run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<OutputRunMetadata>,
     /// Source answer when this answer continues a saved answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continued_from: Option<crate::domain::models::inspection::ContinuedFrom>,
+}
+#[derive(Serialize)]
+pub struct OutputRunMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_number: Option<u16>,
+    pub total_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<OutputTokenCounts>,
+}
+#[derive(Serialize)]
+pub struct OutputTokenCounts {
+    pub input: u64,
+    pub output: u64,
+    pub total: u64,
 }
 #[derive(Serialize)]
 pub struct ChatWithMemory {
@@ -44,8 +69,15 @@ pub struct ChatWithMemory {
     pub memory_node_id: Option<String>,
 }
 #[derive(Serialize)]
+pub struct AttachmentRef {
+    pub file_id: String,
+    pub name: Option<String>,
+}
+#[derive(Serialize)]
 pub struct ChatPage {
     pub chat: ChatWithMemory,
     pub inputs: Vec<ChatInput>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub input_attachments: std::collections::HashMap<Uuid, Vec<AttachmentRef>>,
     pub outputs: Vec<OutputDetails>,
 }
