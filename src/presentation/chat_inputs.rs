@@ -151,6 +151,8 @@ fn requested_tool_protocol(
         Some("") => Ok(None),
         Some("mapped-v1") => Ok(Some("mapped-v1")),
         Some("mapped-v2") => Ok(Some("mapped-v2")),
+        // mapped-v2 plus request_decision (Cortex 1.8).
+        Some("mapped-v3") => Ok(Some("mapped-v3")),
         _ => Err(InvalidToolProtocol),
     }
 }
@@ -182,7 +184,8 @@ async fn create(
     }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
     turn.tools_enabled = tools_requested;
-    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
+    turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
+    turn.decision_tool = accepted_tools == Some("mapped-v3");
     Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
 }
 async fn next(
@@ -247,7 +250,8 @@ async fn next(
     }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
     turn.tools_enabled = tools_requested;
-    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
+    turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
+    turn.decision_tool = accepted_tools == Some("mapped-v3");
     Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
 }
 
@@ -657,47 +661,20 @@ async fn tool_progress(
         .pending()
         .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let action = runtime
-        .agent_runs
-        .store
-        .output_action_for_call(&user, session, output, body.call_id)
-        .await
-        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    if action.tool_name != body.name.as_str()
-        || action.chat_session_id != session
-        || action.output_id != output
-        || action.call_id != body.call_id
-        || action.action_digest
-            != crate::domain::models::tools::action_digest(
-                body.call_id,
-                body.name,
-                &pending.arguments,
-            )
-    {
-        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
-    }
-    let now = chrono::Utc::now();
-    let action_state = action.status(now);
-    let state = match action_state {
-        "pending" => "awaiting_approval",
-        "approved" | "claimed" => "running",
-        _ => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
-    };
-    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
-    if remaining_ms == 0 {
-        return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
-    }
-    if state == "awaiting_approval" {
-        let approval_ms = (action.expires_at - now)
-            .to_std()
-            .unwrap_or_default()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        remaining_ms = remaining_ms.min(approval_ms);
-        if remaining_ms == 0 {
-            return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
-        }
-    }
+    // A question to the user has no output action: it waits for an answer,
+    // and the turn deadline still applies (Cortex 1.8).
+    let (state, remaining_ms) =
+        if pending.name == crate::domain::models::tools::ToolName::RequestDecision {
+            let remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+            if remaining_ms == 0 {
+                return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
+            }
+            ("awaiting_decision", remaining_ms)
+        } else {
+            action_progress(&runtime, &control, &user, session, output, &body, &pending)
+                .await
+                .map_err(failure)?
+        };
     if !control.mark_tool_progress(body.call_id) {
         return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
     }
@@ -717,6 +694,59 @@ async fn tool_progress(
         ),
     )
         .into_response())
+}
+
+/// The approval state of an action call and the time it may still wait.
+async fn action_progress(
+    runtime: &ChatRuntime,
+    control: &crate::domain::services::output_controls::Control,
+    user: &str,
+    session: Uuid,
+    output: Uuid,
+    body: &ToolProgressBody,
+    pending: &crate::domain::models::tools::PendingTool,
+) -> Result<(&'static str, u64), ProcessNumber> {
+    let action = runtime
+        .agent_runs
+        .store
+        .output_action_for_call(user, session, output, body.call_id)
+        .await
+        .map_err(|_| process_numbers::OUTPUT_NOT_RUNNING)?;
+    if action.tool_name != body.name.as_str()
+        || action.chat_session_id != session
+        || action.output_id != output
+        || action.call_id != body.call_id
+        || action.action_digest
+            != crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            )
+    {
+        return Err(process_numbers::OUTPUT_NOT_RUNNING);
+    }
+    let now = chrono::Utc::now();
+    let state = match action.status(now) {
+        "pending" => "awaiting_approval",
+        "approved" | "claimed" => "running",
+        _ => return Err(process_numbers::OUTPUT_NOT_RUNNING),
+    };
+    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+    if remaining_ms == 0 {
+        return Err(process_numbers::TOOL_TURN_TIMEOUT);
+    }
+    if state == "awaiting_approval" {
+        let approval_ms = (action.expires_at - now)
+            .to_std()
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        remaining_ms = remaining_ms.min(approval_ms);
+        if remaining_ms == 0 {
+            return Err(process_numbers::OUTPUT_NOT_RUNNING);
+        }
+    }
+    Ok((state, remaining_ms))
 }
 
 #[cfg(test)]
@@ -740,7 +770,13 @@ mod tool_protocol_tests {
             requested_tool_protocol(&headers).unwrap(),
             Some("mapped-v2")
         );
+        // mapped-v3 adds request_decision (Cortex 1.8).
         headers.insert("x-cortex-tools", "mapped-v3".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v3")
+        );
+        headers.insert("x-cortex-tools", "mapped-v4".parse().unwrap());
         assert!(requested_tool_protocol(&headers).is_err());
     }
 
