@@ -382,7 +382,16 @@ impl ChatHistory {
         user: &str,
         session: Uuid,
         patch: &crate::domain::models::settings::ChatSettingsOverrides,
-    ) -> Result<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>), ProcessNumber> {
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+            Option<bool>,
+            Option<String>,
+        ),
+        ProcessNumber,
+    > {
         let (_, scope) = self.owned(user, session).await?;
         self.repo
             .patch_chat_settings(&scope, session, patch)
