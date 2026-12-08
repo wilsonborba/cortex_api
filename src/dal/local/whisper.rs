@@ -7,25 +7,29 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 pub const RATE: usize = 16_000;
 
-/// Any audio format to 16 kHz mono f32 samples with ffmpeg (7.6.4; reads Opus too).
+/// The media bytes in a temporary file (mode 600, removed on drop). FFmpeg
+/// needs a seekable input: an MP4 from a phone or a camera has its index
+/// (`moov`) after the media data, and FFmpeg cannot read that from a pipe.
+fn input_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, ProcessNumber> {
+    let mut file = tempfile::NamedTempFile::new().map_err(|_| process_numbers::AUDIO_FAILED)?;
+    file.write_all(bytes)
+        .and_then(|_| file.flush())
+        .map_err(|_| process_numbers::AUDIO_FAILED)?;
+    Ok(file)
+}
+
+/// Any audio or video format to 16 kHz mono f32 samples with ffmpeg (7.6.4; reads Opus too).
 pub fn decode(config: &Config, bytes: &[u8]) -> Result<Vec<f32>, ProcessNumber> {
-    let mut child = std::process::Command::new(&config.ffmpeg_path)
-        .args([
-            "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1",
-        ])
-        .stdin(Stdio::piped())
+    let input = input_file(bytes)?;
+    let output = std::process::Command::new(&config.ffmpeg_path)
+        .args(["-v", "error", "-i"])
+        .arg(input.path())
+        .args(["-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .output()
         .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let mut stdin = child.stdin.take().ok_or(process_numbers::AUDIO_FAILED)?;
-    let input = bytes.to_vec();
-    // Write in another thread so a full stdout pipe cannot block the write.
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
-        .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let _ = writer.join();
     if !output.status.success() || output.stdout.len() % 4 != 0 {
         return Err(process_numbers::AUDIO_FAILED);
     }
@@ -65,12 +69,11 @@ pub fn decode_intervals(
         .collect::<String>();
     filters.push(format!("{inputs}concat=n={}:v=0:a=1[out]", intervals.len()));
     let filter = filters.join(";");
-    let mut child = std::process::Command::new(&config.ffmpeg_path)
+    let input = input_file(bytes)?;
+    let output = std::process::Command::new(&config.ffmpeg_path)
+        .args(["-v", "error", "-i"])
+        .arg(input.path())
         .args([
-            "-v",
-            "error",
-            "-i",
-            "pipe:0",
             "-filter_complex",
             &filter,
             "-map",
@@ -83,18 +86,11 @@ pub fn decode_intervals(
             "16000",
             "pipe:1",
         ])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .output()
         .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let mut stdin = child.stdin.take().ok_or(process_numbers::AUDIO_FAILED)?;
-    let input = bytes.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
-        .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let _ = writer.join();
     if !output.status.success() || output.stdout.len() % 4 != 0 {
         return Err(process_numbers::AUDIO_FAILED);
     }
@@ -112,7 +108,8 @@ pub fn decode_intervals(
 fn probe_duration_seconds(config: &Config, bytes: &[u8]) -> Result<f64, ProcessNumber> {
     let mut executable = config.ffmpeg_path.clone();
     executable.set_file_name("ffprobe");
-    let mut child = std::process::Command::new(executable)
+    let input = input_file(bytes)?;
+    let output = std::process::Command::new(executable)
         .args([
             "-v",
             "error",
@@ -120,20 +117,13 @@ fn probe_duration_seconds(config: &Config, bytes: &[u8]) -> Result<f64, ProcessN
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            "pipe:0",
         ])
-        .stdin(Stdio::piped())
+        .arg(input.path())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .output()
         .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let mut stdin = child.stdin.take().ok_or(process_numbers::AUDIO_FAILED)?;
-    let input = bytes.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
-        .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let _ = writer.join();
     if !output.status.success() {
         return Err(process_numbers::AUDIO_FAILED);
     }
@@ -150,6 +140,7 @@ fn probe_duration_seconds(config: &Config, bytes: &[u8]) -> Result<f64, ProcessN
 fn probe_last_packet_end_seconds(config: &Config, bytes: &[u8]) -> Result<f64, ProcessNumber> {
     let mut executable = config.ffmpeg_path.clone();
     executable.set_file_name("ffprobe");
+    let input = input_file(bytes)?;
     let mut child = std::process::Command::new(executable)
         .args([
             "-v",
@@ -161,16 +152,13 @@ fn probe_last_packet_end_seconds(config: &Config, bytes: &[u8]) -> Result<f64, P
             "packet=pts_time,duration_time",
             "-of",
             "csv=p=0",
-            "pipe:0",
         ])
-        .stdin(Stdio::piped())
+        .arg(input.path())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let mut stdin = child.stdin.take().ok_or(process_numbers::AUDIO_FAILED)?;
-    let input = bytes.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
     let stdout = child.stdout.take().ok_or(process_numbers::AUDIO_FAILED)?;
     let reader = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
@@ -193,7 +181,6 @@ fn probe_last_packet_end_seconds(config: &Config, bytes: &[u8]) -> Result<f64, P
         end
     });
     let status = child.wait().map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let _ = writer.join();
     if !status.success() {
         return Err(process_numbers::AUDIO_FAILED);
     }
