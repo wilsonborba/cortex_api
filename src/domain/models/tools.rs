@@ -15,8 +15,8 @@ pub fn provider_definitions() -> Value {
         {"type":"function","function":{"name":"invoke_subagent","description":"Delegate a bounded task to a mapped child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"view_file","description":"Read a bounded section of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"grep_search","description":"Search selected workspace paths.","parameters":{"type":"object","properties":{"query":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query","paths"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"replace_file_content","description":"Request an exact workspace file edit; the CLI must obtain approval first.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"run_command","description":"Request a workspace command; the CLI must obtain approval first.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64}},"required":["cwd","argv"],"additionalProperties":false}}}
+        {"type":"function","function":{"name":"replace_file_content","description":"Request an exact workspace file edit; the CLI must obtain approval first. Set reason to one short sentence that tells the user why the edit is needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["path","find","replace"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"run_command","description":"Request a workspace command; the CLI must obtain approval first. Set reason to one short sentence that tells the user why the command is needed.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}}
     ])
 }
 
@@ -73,6 +73,32 @@ pub struct ToolRequest {
     pub call_id: Uuid,
     pub name: ToolName,
     pub arguments: Value,
+    /// Why the model asks for this action (Cortex 1.7). It is not part of the
+    /// arguments, so the CLI contract and the action digest do not change.
+    #[serde(skip)]
+    pub reason: Option<String>,
+}
+
+/// Longest reason the approval card shows.
+pub const MAX_ACTION_REASON_CHARS: usize = 300;
+
+/// Takes the optional `reason` out of an action's arguments. `Ok(None)` when
+/// there is no reason or it is blank; an error when it is not a short string.
+fn take_reason(arguments: &mut Value) -> Result<Option<String>, ToolError> {
+    let Some(raw) = arguments
+        .as_object_mut()
+        .and_then(|map| map.remove("reason"))
+    else {
+        return Ok(None);
+    };
+    let Value::String(text) = raw else {
+        return Err(ToolError::InvalidRequest);
+    };
+    let text = text.trim();
+    if text.chars().count() > MAX_ACTION_REASON_CHARS || text.chars().any(char::is_control) {
+        return Err(ToolError::InvalidRequest);
+    }
+    Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,10 +141,14 @@ fn bounded_string(value: &str, max: usize) -> bool {
 }
 
 impl ToolRequest {
-    pub fn from_provider(name: &str, arguments: Value) -> Result<Self, ToolError> {
+    pub fn from_provider(name: &str, mut arguments: Value) -> Result<Self, ToolError> {
         if arguments.to_string().len() > MAX_ARGUMENT_BYTES {
             return Err(ToolError::InvalidRequest);
         }
+        let reason = match name {
+            "run_command" | "replace_file_content" => take_reason(&mut arguments)?,
+            _ => None,
+        };
         let (name, arguments) = match name {
             "invoke_subagent" => {
                 let args: SubagentArgs =
@@ -205,6 +235,7 @@ impl ToolRequest {
             call_id: Uuid::now_v7(),
             name,
             arguments,
+            reason,
         })
     }
 }
@@ -267,6 +298,7 @@ pub struct PendingTool {
     pub call_id: Uuid,
     pub name: ToolName,
     pub arguments: Value,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone)]

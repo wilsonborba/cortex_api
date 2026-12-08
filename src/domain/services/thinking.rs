@@ -1059,6 +1059,7 @@ impl Thinking {
                     call_id: request.call_id,
                     name: request.name,
                     arguments: request.arguments.clone(),
+                    reason: request.reason.clone(),
                 }) {
                     return Err(DriverError::InvalidInput);
                 }
@@ -1624,6 +1625,7 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: crate::domain::models::tools::ToolName::ViewFile,
             arguments: serde_json::json!({"path":"safe.txt","start_line":1,"end_line":2}),
+            reason: None,
         };
         let mut first = outcome(true, 3500, 500);
         first.tool_request = Some(request.clone());
@@ -1703,6 +1705,7 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::ViewFile,
             arguments: serde_json::json!({"path":"src/main.rs","start_line":1,"end_line":20}),
+            reason: None,
         };
         let history = vec![ToolExchange {
             request: recent_request.clone(),
@@ -1779,11 +1782,13 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::RunCommand,
             arguments: serde_json::json!({"command":"cat src/lib.rs"}),
+            reason: None,
         };
         let retry_request = ToolRequest {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::RunCommand,
             arguments: first_request.arguments.clone(),
+            reason: None,
         };
         let mut first = outcome(true, 16, 8);
         first.tool_request = Some(first_request.clone());
@@ -1901,6 +1906,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ViewFile,
                 arguments: serde_json::json!({"path":"src/lib.rs","start_line":1,"end_line":4}),
+                reason: None,
             })
             .collect::<Vec<_>>();
         let mut outcomes = VecDeque::new();
@@ -2006,6 +2012,7 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::RunCommand,
             arguments: serde_json::json!({"command":"sleep 1"}),
+            reason: None,
         };
         let mut first = outcome(true, 16, 8);
         first.tool_request = Some(request);
@@ -2091,6 +2098,7 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::RunCommand,
             arguments: serde_json::json!({"command":"sleep 1"}),
+            reason: None,
         });
         let fake = Arc::new(FakeDriver {
             outcomes: std::sync::Mutex::new(VecDeque::from([first])),
@@ -2176,6 +2184,7 @@ mod child_budget_tests {
             call_id: uuid::Uuid::now_v7(),
             name: ToolName::ViewFile,
             arguments: serde_json::json!({"path":"src/main.rs","start_line":1,"end_line":20}),
+            reason: None,
         };
         let mut first = outcome(true, 16, 8);
         first.tool_request = Some(request.clone());
@@ -2279,6 +2288,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ViewFile,
                 arguments: serde_json::json!({"path":"src/lib.rs"}),
+                reason: None,
             },
             output: "exact short result".into(),
         };
@@ -2336,6 +2346,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::RunCommand,
                 arguments: serde_json::json!({"cwd":"workspace","argv":["git","status"]}),
+                reason: None,
             },
             output: String::new(),
         };
@@ -2344,6 +2355,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ViewFile,
                 arguments: serde_json::json!({"path":"src/lib.rs"}),
+                reason: None,
             },
             output: "latest result".into(),
         };
@@ -2405,6 +2417,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ReplaceFileContent,
                 arguments: serde_json::json!({"path":"src/lib.rs","find":"q".repeat(12_000),"replace":""}),
+                reason: None,
             },
             output: String::new(),
         };
@@ -2413,6 +2426,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ViewFile,
                 arguments: serde_json::json!({"path":"src/lib.rs","start_line":1,"end_line":20}),
+                reason: None,
             },
             output: "r".repeat(8_000),
         };
@@ -2494,6 +2508,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::RunCommand,
                 arguments: serde_json::json!({"cwd":"workspace","argv":["cargo","test"]}),
+                reason: None,
             },
             output: "tool output ".repeat(8_000),
         };
@@ -2552,6 +2567,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::GrepSearch,
                 arguments: serde_json::json!({"query":"TODO","paths":["src/"],"max_results":12}),
+                reason: None,
             },
             output: "found TODO at src/a.rs:4".into(),
         };
@@ -2560,6 +2576,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::ViewFile,
                 arguments: serde_json::json!({"path":"src/a.rs","start_line":1,"end_line":8}),
+                reason: None,
             },
             output: "file bytes from src/a.rs".into(),
         };
@@ -2568,6 +2585,7 @@ mod child_budget_tests {
                 call_id: uuid::Uuid::now_v7(),
                 name: ToolName::RunCommand,
                 arguments: serde_json::json!({"cwd":"workspace","argv":["git","status"]}),
+                reason: None,
             },
             output: "working tree clean".into(),
         };
