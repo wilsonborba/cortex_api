@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.9.1 - 2026-12-08
+
+- Transcribe MP4 videos that have the index after the media data, as phones and cameras write them. FFmpeg now reads the upload from a temporary file instead of a pipe; before, these videos failed with 1049 (#154).
+
 ## v2.9.0 - 2026-12-08
 
 - New tool `request_decision` on tool protocol `mapped-v3` (`mapped-v2` plus this tool). The model can ask the user to choose between a recommended option (with its reason) and one alternative, or to give a different instruction. The answer comes back as the tool result; nothing runs.
