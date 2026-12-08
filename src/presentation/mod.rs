@@ -71,6 +71,7 @@ pub mod memory_graph;
 pub mod personas;
 pub mod remote_cli;
 pub mod telemetry_reads;
+pub mod user_sync;
 
 pub struct AppServices {
     pub config: crate::core::config::Config,
@@ -90,6 +91,11 @@ pub struct AppServices {
 /// Application router used by the live server binary and end-to-end router tests.
 pub fn app_router(services: AppServices) -> Router {
     let files = services.runtime.files.clone();
+    let cache = services.runtime.history.cache().clone();
+    let sync = crate::domain::services::user_sync::UserSyncHub::new(
+        services.chats.clone(),
+        Some(cache.clone()),
+    );
     let output_action_runtime = services.runtime.clone();
     let output_action_service = services.agent_runs.clone();
     let output_action_remote_cli = services.remote_cli.clone();
@@ -102,16 +108,22 @@ pub fn app_router(services: AppServices) -> Router {
         .merge(android_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
-        .merge(chat_delete::router(services.chat_delete))
+        .merge(chat_delete::router_with_sync(
+            services.chat_delete,
+            Some(cache),
+            Some(sync.clone()),
+        ))
+        .merge(user_sync::router(sync.clone()))
         .merge(telemetry_reads::router(services.telemetry_reads))
         .merge(memory_graph::router(services.memory_graph))
         .merge(files::router(files))
         .merge(logs::router(services.logs))
         .merge(telemetry::router(services.ledger, &services.config))
-        .merge(chats::router_with_runs(
+        .merge(chats::router_with_runs_and_sync(
             services.chats,
             services.config,
             Some(runs),
+            Some(sync),
         ))
         .merge(remote_cli::routes(services.remote_cli.clone()));
     let routes = routes.merge(agent_runs::router_with_remote_cli(

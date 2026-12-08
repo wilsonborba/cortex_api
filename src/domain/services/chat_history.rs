@@ -270,8 +270,7 @@ impl ChatHistory {
             }
         }
         let mut input_attachments = std::collections::HashMap::<Uuid, Vec<AttachmentRef>>::new();
-        if chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli && !inputs.is_empty()
-        {
+        if !inputs.is_empty() {
             use futures_util::{StreamExt, stream};
             let ids = inputs
                 .iter()
@@ -315,10 +314,26 @@ impl ChatHistory {
                     });
             }
         }
+        let (
+            effort_override,
+            memory_scope_override,
+            thinking_override,
+            needs_web_override,
+            web_mode_override,
+        ) = self
+            .repo
+            .chat_settings_overrides(&scope, session)
+            .await
+            .unwrap_or((None, None, None, None, None));
         Ok(ChatPage {
             chat: ChatWithMemory {
                 chat,
                 memory_node_id,
+                effort_override,
+                memory_scope_override,
+                thinking_override,
+                needs_web_override,
+                web_mode_override,
             },
             inputs,
             input_attachments,
@@ -358,6 +373,23 @@ impl ChatHistory {
         let (_, scope) = self.owned(user, session).await?;
         self.repo
             .patch_chat(&scope, session, &patch)
+            .await
+            .map_err(error)
+    }
+
+    pub async fn patch_settings(
+        &self,
+        user: &str,
+        session: Uuid,
+        patch: &crate::domain::models::settings::ChatSettingsOverrides,
+    ) -> Result<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>), ProcessNumber> {
+        let (_, scope) = self.owned(user, session).await?;
+        self.repo
+            .patch_chat_settings(&scope, session, patch)
+            .await
+            .map_err(error)?;
+        self.repo
+            .chat_settings_overrides(&scope, session)
             .await
             .map_err(error)
     }

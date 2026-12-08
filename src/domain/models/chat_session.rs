@@ -1,6 +1,7 @@
 use crate::domain::models::{
     model_profile::ModelProfile,
     run_record::WebMode,
+    settings::{EffortTier, MemoryScope},
     storage::{AppUser, Chat, ChatInput, ChatOrigin, ChatOutput, InputFile},
 };
 use serde::Deserialize;
@@ -37,6 +38,10 @@ pub struct NewChat {
     #[serde(default)]
     pub thinking: bool,
     #[serde(default)]
+    pub effort: Option<EffortTier>,
+    #[serde(default)]
+    pub memory_scope: Option<MemoryScope>,
+    #[serde(default)]
     pub persona_id: Option<String>,
     #[serde(default)]
     pub temporary: bool,
@@ -64,6 +69,10 @@ pub struct NextInput {
     pub memory_topic: Option<String>,
     #[serde(default)]
     pub thinking: bool,
+    #[serde(default)]
+    pub effort: Option<EffortTier>,
+    #[serde(default)]
+    pub memory_scope: Option<MemoryScope>,
     /// Continue a saved answer with a recorded alternative (cortex_api#125).
     #[serde(default)]
     pub continue_from: Option<crate::domain::models::inspection::ContinueFrom>,
@@ -84,6 +93,8 @@ impl NewChat {
             use_memory: self.use_memory,
             memory_topic: self.memory_topic.clone(),
             thinking: self.thinking,
+            effort: self.effort,
+            memory_scope: self.memory_scope,
             continue_from: None,
             continuation: None,
         }

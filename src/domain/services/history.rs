@@ -86,4 +86,37 @@ impl History {
         let _ = self.recent(scope, output.session_id).await;
         Ok(())
     }
+
+    pub fn cache(&self) -> &RedisCache {
+        &self.cache
+    }
+
+    pub async fn load_file_manifest(
+        &self,
+        session: Uuid,
+    ) -> Option<crate::domain::models::harness::SessionFileManifest> {
+        let key = CacheKey::ChatFilesManifest(session.to_string());
+        let value = self.cache.get(&key).await.ok().flatten()?;
+        serde_json::from_value(value)
+            .ok()
+            .filter(|m: &crate::domain::models::harness::SessionFileManifest| m.session_id == session)
+    }
+
+    pub async fn save_file_manifest(
+        &self,
+        manifest: &crate::domain::models::harness::SessionFileManifest,
+    ) {
+        let key = CacheKey::ChatFilesManifest(manifest.session_id.to_string());
+        if let Ok(value) = serde_json::to_value(manifest) {
+            let _ = self.cache.put(&key, &value, self.lifetime).await;
+        }
+    }
+
+    pub async fn clear_chat_caches(&self, sessions: &[Uuid]) {
+        for session in sessions {
+            let id = session.to_string();
+            let _ = self.cache.remove(&CacheKey::History(id.clone())).await;
+            let _ = self.cache.remove(&CacheKey::ChatFilesManifest(id)).await;
+        }
+    }
 }

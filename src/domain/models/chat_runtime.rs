@@ -24,6 +24,9 @@ pub struct AcceptedTurn {
     pub needs_web: bool,
     pub web_mode: WebMode,
     pub use_memory: bool,
+    pub memory_scope: crate::domain::models::settings::MemoryScope,
+    pub explicit_global_memory: bool,
+    pub effort: crate::domain::models::settings::EffortTier,
     pub memory_topic: Option<String>,
     pub thinking: bool,
     /// The chat bot persona (23.5). Temporary chats use it but never change it.
@@ -73,6 +76,9 @@ pub struct Turn {
     pub web: Vec<ContextText>,
     pub sources: Vec<Source>,
     pub pages_read: u32,
+    pub file_count: u32,
+    pub file_pages: u32,
+    pub harness_plan_id: Option<Uuid>,
     pub context: Option<Arc<AssembledContext>>,
     pub used_memories: Vec<Memory>,
     pub thinking: Option<Arc<ThinkingResult>>,
@@ -97,6 +103,9 @@ impl Turn {
             web: vec![],
             sources: vec![],
             pages_read: 0,
+            file_count: 0,
+            file_pages: 0,
+            harness_plan_id: None,
             context: None,
             used_memories: vec![],
             thinking: None,
@@ -122,9 +131,19 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
     fn merge_gather(previous: &Self, files: Self, memory: Self, web: Self) -> Self {
         let mut data = previous.clone();
         // Files first, because the user sent them (7.2). Recalled file memories
-        // are file chunks too (8.5).
+        // are appended without duplicating or overwriting attached files (#147).
         data.files = files.files;
-        data.files.extend(memory.files);
+        data.file_count = files.file_count;
+        data.file_pages = files.file_pages;
+        for recalled in memory.files {
+            if !data
+                .files
+                .iter()
+                .any(|existing| existing.label == recalled.label && existing.source == recalled.source)
+            {
+                data.files.push(recalled);
+            }
+        }
         data.memories = memory.memories;
         data.personas = memory.personas;
         data.references = memory.references;

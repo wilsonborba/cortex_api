@@ -49,6 +49,8 @@ struct Search<'a> {
     user_id: Option<&'a str>,
     text: &'a str,
     tags: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
     expand: u8,
     limit: usize,
 }
@@ -68,6 +70,17 @@ impl Hippocampus {
         topic: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RecalledMemory>, HippoUnavailable> {
+        self.search_scoped(scope, text, topic, None, limit).await
+    }
+
+    pub async fn search_scoped(
+        &self,
+        scope: &AppUser,
+        text: &str,
+        topic: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecalledMemory>, HippoUnavailable> {
         let body = Search {
             workspace_id: &self.workspace,
             app_id: &scope.app_id,
@@ -78,6 +91,7 @@ impl Hippocampus {
             },
             text,
             tags: topic.into_iter().collect(),
+            session_id: session_id.filter(|s| !s.trim().is_empty()),
             expand: 0,
             limit,
         };
