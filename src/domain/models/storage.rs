@@ -1,6 +1,15 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, sqlx::Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "chat_origin", rename_all = "snake_case")]
+pub enum ChatOrigin {
+    #[default]
+    Web,
+    Cli,
+}
 #[derive(Debug, Clone)]
 pub struct AppUser {
     pub app_id: String,
@@ -11,8 +20,10 @@ pub struct Chat {
     pub session_id: Uuid,
     pub app_id: String,
     pub user_id: String,
+    pub chat_origin: ChatOrigin,
     pub title: String,
     pub persona_id: Option<String>,
+    pub model_id: String,
     pub is_pinned: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -27,7 +38,12 @@ pub struct ChatInput {
     pub use_memory: bool,
     pub memory_topic: Option<String>,
     pub thinking: bool,
+    #[serde(default = "legacy_model_id")]
+    pub model_id: String,
     pub created_at: DateTime<Utc>,
+}
+fn legacy_model_id() -> String {
+    "cortex-t0".into()
 }
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq, Eq)]
 pub struct InputFile {

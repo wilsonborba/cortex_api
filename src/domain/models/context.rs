@@ -1,10 +1,23 @@
 use serde::{Deserialize, Serialize};
 /// Only the context encoder serializes this text. Never log it.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextText {
     pub label: String,
     pub source: Option<String>,
     pub text: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceContextSource {
+    pub path: String,
+    pub scope: String,
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceContextSnapshot {
+    pub sources: Vec<WorkspaceContextSource>,
+    pub context: ContextText,
+    /// Digest of the normalized schema-1 source list, not a temporary file ID.
+    pub digest: String,
 }
 #[derive(Clone)]
 pub struct Exchange {
@@ -15,6 +28,8 @@ pub struct Exchange {
 /// fields marked in_context. History has only input and final answer text.
 #[derive(Default)]
 pub struct ContextInput {
+    pub context_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub question: String,
     pub thinking: bool,
     pub history: Vec<Exchange>, // newest first
@@ -22,15 +37,20 @@ pub struct ContextInput {
     pub bot_persona: Option<ContextText>,
     pub named_personas: Vec<ContextText>,
     pub files: Vec<ContextText>,
+    /// Required caller-selected project instructions, inserted before ranked files.
+    pub workspace_context: Option<ContextText>,
     pub memories: Vec<ContextText>,
     pub web: Vec<ContextText>,
 }
+#[derive(Clone)]
 pub struct AssembledContext {
     pub question: String,
     pub system: String,
     pub prompt: String,
     pub system_personas: Vec<ContextText>,
     pub texts: Vec<ContextText>,
+    /// Required caller selected workspace context retained for later tool turns.
+    pub workspace_context: Option<ContextText>,
     pub history: Vec<Exchange>,
     pub estimated_input_tokens: u64,
     pub reserved_output_tokens: u64,

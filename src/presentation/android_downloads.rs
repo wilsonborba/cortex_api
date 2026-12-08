@@ -1,0 +1,569 @@
+use crate::{
+    core::{config::Config, process_numbers},
+    dal::{
+        local::android_releases::{AndroidReleaseRecord, UpdateAndroidRelease},
+        remote::fsm::{
+            AndroidApkReleaseConfig, AndroidReleaseState, FsmApkClient, FsmApkMetadata,
+            FsmReadError, sanitize_apk_filename,
+        },
+    },
+    domain::services::android_releases::{
+        AndroidReleaseService, AndroidReleaseServiceError, CreateAndroidReleaseInput,
+    },
+    presentation::{
+        identity::AdminCaller,
+        response::{self, Envelope},
+    },
+};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, Path, State, multipart::MultipartRejection},
+    handler::Handler,
+    http::{HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
+
+const ANDROID_APK_CONTENT_TYPE: &str = "application/vnd.android.package-archive";
+const PUBLIC_APK_DOWNLOAD_PATH: &str = "/apps/cortex/v1/downloads/android/apk";
+const MAX_APK_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
+const MAX_APK_FORM_OVERHEAD: usize = 256 * 1024;
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct AndroidAvailabilityData {
+    pub available: bool,
+    pub version: Option<String>,
+    pub filename: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub download_path: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_code: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_sdk: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AndroidReleaseAdminView {
+    pub release_id: Uuid,
+    pub version: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub fsm_key: String,
+    pub is_active: bool,
+    pub version_code: Option<u64>,
+    pub min_sdk: Option<u64>,
+    pub release_notes: Option<String>,
+    pub channel: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub download_path: &'static str,
+}
+
+impl From<AndroidReleaseRecord> for AndroidReleaseAdminView {
+    fn from(r: AndroidReleaseRecord) -> Self {
+        Self {
+            release_id: r.release_id,
+            version: r.version,
+            filename: r.filename,
+            size_bytes: r.size_bytes,
+            sha256: r.sha256,
+            fsm_key: r.fsm_key,
+            is_active: r.is_active,
+            version_code: r.version_code,
+            min_sdk: r.min_sdk,
+            release_notes: r.release_notes,
+            channel: r.channel,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            download_path: PUBLIC_APK_DOWNLOAD_PATH,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchAndroidReleaseRequest {
+    pub version: Option<String>,
+    pub filename: Option<String>,
+    pub is_active: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub version_code: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub min_sdk: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub release_notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub channel: Option<Option<String>>,
+}
+
+fn deserialize_nullable_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+#[derive(Clone)]
+enum DownloadState {
+    Unconfigured,
+    Misconfigured,
+    Configured(Box<FsmApkClient>),
+}
+
+impl From<AndroidReleaseState> for DownloadState {
+    fn from(value: AndroidReleaseState) -> Self {
+        match value {
+            AndroidReleaseState::Unconfigured => Self::Unconfigured,
+            AndroidReleaseState::Misconfigured => Self::Misconfigured,
+            AndroidReleaseState::Configured(cfg) => {
+                Self::Configured(Box::new(FsmApkClient::new(cfg)))
+            }
+        }
+    }
+}
+
+pub fn router(config: Config) -> Router {
+    router_for_state(config.android_apk)
+}
+
+pub fn router_for_release(release: Option<AndroidApkReleaseConfig>) -> Router {
+    let state = match release {
+        Some(cfg) => AndroidReleaseState::Configured(cfg),
+        None => AndroidReleaseState::Unconfigured,
+    };
+    router_for_state(state)
+}
+
+pub fn router_for_state(release_state: AndroidReleaseState) -> Router {
+    Router::new()
+        .route("/downloads/android", get(availability_legacy))
+        .route("/downloads/android/apk", get(download_apk_legacy))
+        .with_state(DownloadState::from(release_state))
+}
+
+pub fn router_with_service(service: AndroidReleaseService) -> Router {
+    Router::new()
+        .route("/downloads/android", get(availability_service))
+        .route("/downloads/android/apk", get(download_apk_service))
+        .route(
+            "/admin/downloads/android",
+            get(admin_list_releases).post(admin_create_release.layer(DefaultBodyLimit::max(
+                MAX_APK_UPLOAD_BYTES + MAX_APK_FORM_OVERHEAD,
+            ))),
+        )
+        .route(
+            "/admin/downloads/android/{release_id}",
+            get(admin_get_release)
+                .patch(admin_update_release)
+                .delete(admin_delete_release),
+        )
+        .with_state(service)
+}
+
+fn unavailable_envelope() -> Envelope<AndroidAvailabilityData> {
+    Envelope::new(
+        "Android APK availability",
+        AndroidAvailabilityData {
+            available: false,
+            version: None,
+            filename: None,
+            size_bytes: None,
+            sha256: None,
+            download_path: PUBLIC_APK_DOWNLOAD_PATH,
+            version_code: None,
+            min_sdk: None,
+            release_notes: None,
+            channel: None,
+        },
+    )
+}
+
+async fn availability_legacy(State(state): State<DownloadState>) -> Response {
+    match &state {
+        DownloadState::Unconfigured => unavailable_envelope().into_response(),
+        DownloadState::Misconfigured => response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::TEMPORARY_UNAVAILABLE,
+        ),
+        DownloadState::Configured(client) => match client.probe().await {
+            Ok(meta) => {
+                let cfg = client.release_config();
+                Envelope::new(
+                    "Android APK availability",
+                    AndroidAvailabilityData {
+                        available: true,
+                        version: Some(cfg.version.clone()),
+                        filename: Some(meta.filename),
+                        size_bytes: Some(meta.size_bytes),
+                        sha256: Some(meta.etag),
+                        download_path: PUBLIC_APK_DOWNLOAD_PATH,
+                        version_code: None,
+                        min_sdk: None,
+                        release_notes: None,
+                        channel: None,
+                    },
+                )
+                .into_response()
+            }
+            Err(FsmReadError::NotFound) => unavailable_envelope().into_response(),
+            Err(FsmReadError::Unavailable) => response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::TEMPORARY_UNAVAILABLE,
+            ),
+        },
+    }
+}
+
+async fn availability_service(State(service): State<AndroidReleaseService>) -> Response {
+    match service.active_availability().await {
+        Ok(Some((record, meta))) => Envelope::new(
+            "Android APK availability",
+            AndroidAvailabilityData {
+                available: true,
+                version: Some(record.version),
+                filename: Some(meta.filename),
+                size_bytes: Some(meta.size_bytes),
+                sha256: Some(meta.etag),
+                download_path: PUBLIC_APK_DOWNLOAD_PATH,
+                version_code: record.version_code,
+                min_sdk: record.min_sdk,
+                release_notes: record.release_notes,
+                channel: record.channel,
+            },
+        )
+        .into_response(),
+        Ok(None) => unavailable_envelope().into_response(),
+        Err(err) => service_error(err),
+    }
+}
+
+fn error_response(error: FsmReadError) -> Response {
+    match error {
+        FsmReadError::NotFound => {
+            response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND)
+        }
+        FsmReadError::Unavailable => response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::TEMPORARY_UNAVAILABLE,
+        ),
+    }
+}
+
+fn service_error(error: AndroidReleaseServiceError) -> Response {
+    match error {
+        AndroidReleaseServiceError::InvalidData => {
+            response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA)
+        }
+        AndroidReleaseServiceError::NotFound => response::error(
+            StatusCode::NOT_FOUND,
+            process_numbers::ANDROID_RELEASE_NOT_FOUND,
+        ),
+        AndroidReleaseServiceError::Conflict => response::error(
+            StatusCode::CONFLICT,
+            process_numbers::ANDROID_RELEASE_CONFLICT,
+        ),
+        AndroidReleaseServiceError::Unavailable => response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::TEMPORARY_UNAVAILABLE,
+        ),
+    }
+}
+
+fn build_binary_response(meta: FsmApkMetadata, body: Body) -> Response {
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    let content_type = HeaderValue::from_str(&meta.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static(ANDROID_APK_CONTENT_TYPE));
+    headers.insert(header::CONTENT_TYPE, content_type);
+    let safe_name = sanitize_apk_filename(&meta.filename);
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    if let Ok(val) = HeaderValue::from_str(&format!("\"{}\"", meta.etag)) {
+        headers.insert(header::ETAG, val);
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.size_bytes));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn download_apk_legacy(State(state): State<DownloadState>, method: Method) -> Response {
+    let client = match &state {
+        DownloadState::Unconfigured => {
+            return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND);
+        }
+        DownloadState::Misconfigured => {
+            return response::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                process_numbers::TEMPORARY_UNAVAILABLE,
+            );
+        }
+        DownloadState::Configured(client) => client,
+    };
+    if method == Method::HEAD {
+        return match client.probe().await {
+            Ok(meta) => build_binary_response(meta, Body::empty()),
+            Err(err) => error_response(err),
+        };
+    }
+    match client.stream().await {
+        Ok(stream) => build_binary_response(stream.metadata, stream.body),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn download_apk_service(
+    State(service): State<AndroidReleaseService>,
+    method: Method,
+) -> Response {
+    if method == Method::HEAD {
+        return match service.active_availability().await {
+            Ok(Some((_, meta))) => build_binary_response(meta, Body::empty()),
+            Ok(None) => response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND),
+            Err(err) => service_error(err),
+        };
+    }
+    match service.active_stream().await {
+        Ok(stream) => build_binary_response(stream.metadata, stream.body),
+        Err(AndroidReleaseServiceError::NotFound) => {
+            response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND)
+        }
+        Err(err) => service_error(err),
+    }
+}
+
+fn invalid_data() -> Response {
+    response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA)
+}
+
+async fn admin_list_releases(
+    AdminCaller(_): AdminCaller,
+    State(service): State<AndroidReleaseService>,
+) -> Response {
+    match service.list().await {
+        Ok(items) => {
+            let views: Vec<AndroidReleaseAdminView> = items.into_iter().map(Into::into).collect();
+            Envelope::new("Android releases loaded", views).into_response()
+        }
+        Err(err) => service_error(err),
+    }
+}
+
+async fn admin_get_release(
+    AdminCaller(_): AdminCaller,
+    State(service): State<AndroidReleaseService>,
+    Path(release_id): Path<Uuid>,
+) -> Response {
+    match service.get(release_id).await {
+        Ok(record) => Envelope::new(
+            "Android release loaded",
+            AndroidReleaseAdminView::from(record),
+        )
+        .into_response(),
+        Err(err) => service_error(err),
+    }
+}
+
+async fn admin_create_release(
+    AdminCaller(context): AdminCaller,
+    State(service): State<AndroidReleaseService>,
+    form: Result<Multipart, MultipartRejection>,
+) -> Response {
+    let mut form = match form {
+        Ok(f) => f,
+        Err(_) => return invalid_data(),
+    };
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_upload_name: Option<String> = None;
+    let mut filename_override: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut version_code: Option<u64> = None;
+    let mut min_sdk: Option<u64> = None;
+    let mut release_notes: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut activate = true;
+
+    loop {
+        let field = match form.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE);
+            }
+            Err(_) => return invalid_data(),
+        };
+        match field.name().unwrap_or_default() {
+            "file" if file_bytes.is_none() => {
+                file_upload_name = field.file_name().map(str::to_owned);
+                let bytes = match field.bytes().await {
+                    Ok(b) => b,
+                    Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                        return response::error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            process_numbers::FILE_SIZE,
+                        );
+                    }
+                    Err(_) => return invalid_data(),
+                };
+                if bytes.len() > MAX_APK_UPLOAD_BYTES {
+                    return response::error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        process_numbers::FILE_SIZE,
+                    );
+                }
+                file_bytes = Some(bytes.to_vec());
+            }
+            "version" if version.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                version = Some(v);
+            }
+            "filename" if filename_override.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                filename_override = Some(v);
+            }
+            "version_code" if version_code.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    let Ok(parsed) = trimmed.parse::<u64>() else {
+                        return invalid_data();
+                    };
+                    version_code = Some(parsed);
+                }
+            }
+            "min_sdk" if min_sdk.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    let Ok(parsed) = trimmed.parse::<u64>() else {
+                        return invalid_data();
+                    };
+                    min_sdk = Some(parsed);
+                }
+            }
+            "release_notes" if release_notes.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                release_notes = Some(v);
+            }
+            "channel" if channel.is_none() => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                channel = Some(v);
+            }
+            "activate" => {
+                let Ok(v) = field.text().await else {
+                    return invalid_data();
+                };
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => activate = true,
+                    "false" | "0" | "no" => activate = false,
+                    _ => return invalid_data(),
+                }
+            }
+            _ => return invalid_data(),
+        }
+    }
+
+    let (Some(bytes), Some(version)) = (file_bytes, version) else {
+        return invalid_data();
+    };
+    let filename = filename_override
+        .filter(|s| !s.trim().is_empty())
+        .or(file_upload_name);
+    match service
+        .create(CreateAndroidReleaseInput {
+            version,
+            filename,
+            bytes,
+            activate,
+            version_code,
+            min_sdk,
+            release_notes,
+            channel,
+            created_by: context.user_opt().map(str::to_owned),
+        })
+        .await
+    {
+        Ok(record) => (
+            StatusCode::CREATED,
+            Envelope::new(
+                "Android release created",
+                AndroidReleaseAdminView::from(record),
+            ),
+        )
+            .into_response(),
+        Err(err) => service_error(err),
+    }
+}
+
+async fn admin_update_release(
+    AdminCaller(_): AdminCaller,
+    State(service): State<AndroidReleaseService>,
+    Path(release_id): Path<Uuid>,
+    Json(body): Json<PatchAndroidReleaseRequest>,
+) -> Response {
+    let patch = UpdateAndroidRelease {
+        version: body.version,
+        filename: body.filename,
+        is_active: body.is_active,
+        version_code: body.version_code,
+        min_sdk: body.min_sdk,
+        release_notes: body.release_notes,
+        channel: body.channel,
+    };
+    match service.update(release_id, patch).await {
+        Ok(record) => Envelope::new(
+            "Android release updated",
+            AndroidReleaseAdminView::from(record),
+        )
+        .into_response(),
+        Err(err) => service_error(err),
+    }
+}
+
+async fn admin_delete_release(
+    AdminCaller(_): AdminCaller,
+    State(service): State<AndroidReleaseService>,
+    Path(release_id): Path<Uuid>,
+) -> Response {
+    match service.delete(release_id).await {
+        Ok(()) => Envelope::new(
+            "Android release deleted",
+            serde_json::json!({ "release_id": release_id }),
+        )
+        .into_response(),
+        Err(err) => service_error(err),
+    }
+}

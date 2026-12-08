@@ -1,19 +1,22 @@
 [package]
 name = "cortex-api"
 default-run = "cortex-api"
-version = "2.3.0"
+version = "2.8.0"
 edition = "2024"
 
 [dependencies]
+tempfile = "3"
 futures-util = "0.3"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "native-tls", "json", "stream", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "chrono", "uuid"] }
+sha2 = "=0.10.9"
+libc = "=0.2.191"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "chrono", "uuid", "json"] }
 tokio = { version = "1", features = ["full"] }
 whisper-rs = { version = "0.16", features = ["cuda"] }
 base64 = "0.22"
