@@ -85,7 +85,6 @@ async fn upload(
     let mut form = form.map_err(|_| invalid())?;
     let (mut file, mut app_id, mut selection_kind, mut selection_spec, mut temporary) =
         (None, None, None, None, false);
-    let mut require_readable = false;
     while let Some(field) = form.next_field().await.map_err(|e| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
@@ -122,12 +121,13 @@ async fn upload(
             "selection_spec" if selection_spec.is_none() => {
                 selection_spec = Some(field.text().await.map_err(|_| invalid())?)
             }
+            // Kept for older clients: every stored upload must now be readable.
             "require_readable" => {
-                require_readable = field
+                field
                     .text()
                     .await
                     .map_err(|_| invalid())?
-                    .parse()
+                    .parse::<bool>()
                     .map_err(|_| invalid())?;
             }
             "temporary" => {
@@ -151,7 +151,6 @@ async fn upload(
             &caller,
             file,
             temporary,
-            require_readable,
             selection_kind.as_deref(),
             selection_spec.as_deref(),
         )
@@ -162,9 +161,10 @@ async fn upload(
             Envelope::new("File saved", json!({"file_id": file_id})),
         )
             .into_response()),
-        Ok(Upload::NotSaved) => {
-            Ok(Envelope::notice(process_numbers::FILE_NOT_SAVED, json!({})).into_response())
-        }
+        Ok(Upload::NotSaved) => Err(response::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            process_numbers::FILE_NOT_SAVED,
+        )),
         Err(process) => Err(response::error(status(process), process)),
     }
 }
@@ -219,6 +219,14 @@ async fn upload_batch(
                     _ => return Err(invalid()),
                 }
             }
+            "require_readable" => {
+                field
+                    .text()
+                    .await
+                    .map_err(|_| invalid())?
+                    .parse::<bool>()
+                    .map_err(|_| invalid())?;
+            }
             _ => return Err(invalid()),
         }
     }
@@ -233,10 +241,7 @@ async fn upload_batch(
         .map_err(IntoResponse::into_response)?;
     let mut file_ids = Vec::with_capacity(files.len());
     for file in files {
-        match state
-            .upload(&caller, file, temporary, false, None, None)
-            .await
-        {
+        match state.upload(&caller, file, temporary, None, None).await {
             Ok(Upload::Saved(file_id)) => file_ids.push(file_id),
             Ok(Upload::NotSaved) => {
                 return Err(response::error(

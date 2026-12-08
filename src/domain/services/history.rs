@@ -97,9 +97,9 @@ impl History {
     ) -> Option<crate::domain::models::harness::SessionFileManifest> {
         let key = CacheKey::ChatFilesManifest(session.to_string());
         let value = self.cache.get(&key).await.ok().flatten()?;
-        serde_json::from_value(value)
-            .ok()
-            .filter(|m: &crate::domain::models::harness::SessionFileManifest| m.session_id == session)
+        serde_json::from_value(value).ok().filter(
+            |m: &crate::domain::models::harness::SessionFileManifest| m.session_id == session,
+        )
     }
 
     pub async fn save_file_manifest(

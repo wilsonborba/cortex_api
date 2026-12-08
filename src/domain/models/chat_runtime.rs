@@ -136,11 +136,9 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
         data.file_count = files.file_count;
         data.file_pages = files.file_pages;
         for recalled in memory.files {
-            if !data
-                .files
-                .iter()
-                .any(|existing| existing.label == recalled.label && existing.source == recalled.source)
-            {
+            if !data.files.iter().any(|existing| {
+                existing.label == recalled.label && existing.source == recalled.source
+            }) {
                 data.files.push(recalled);
             }
         }
