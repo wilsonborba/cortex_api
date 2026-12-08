@@ -410,7 +410,8 @@ impl Prism {
                 "add_generation_prompt": input.prefix.is_none(),
             });
             if input.allow_tools {
-                body["tools"] = crate::domain::models::tools::provider_definitions();
+                body["tools"] =
+                    crate::domain::models::tools::provider_definitions(input.allow_decisions);
                 // The output journal and CLI authorize one exact pending call at a time.
                 body["parallel_tool_calls"] = json!(false);
             }
@@ -1134,6 +1135,7 @@ mod tests {
             context_tokens: 8192,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         }
     }

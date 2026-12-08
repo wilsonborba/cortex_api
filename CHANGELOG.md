@@ -1,6 +1,12 @@
 # Changelog
 
 
+## v2.9.0 - 2026-12-08
+
+- New tool `request_decision` on tool protocol `mapped-v3` (`mapped-v2` plus this tool). The model can ask the user to choose between a recommended option (with its reason) and one alternative, or to give a different instruction. The answer comes back as the tool result; nothing runs.
+- Only clients that send `x-cortex-tools: mapped-v3` get the tool, so `mapped-v2` and `mapped-v1` clients do not change. A decision call on a turn that did not ask for it is invalid input.
+- Tool progress keeps a waiting decision alive with state `awaiting_decision`.
+
 ## v2.8.5 - 2026-12-08
 
 - `run_command` and `replace_file_content` take an optional `reason` (one short sentence, at most 300 characters). The API keeps it out of the forwarded arguments and the action digest, so the CLI contract does not change, and adds a `reason:` line to the approval display for the CLI and the phone.

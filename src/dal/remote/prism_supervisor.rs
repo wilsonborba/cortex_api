@@ -601,6 +601,7 @@ mod tests {
             context_tokens: 8192,
             prefix,
             allow_tools,
+            allow_decisions: false,
             tool_history: vec![],
         }
     }
@@ -646,6 +647,7 @@ mod tests {
             images: vec![],
             prefix,
             tools_enabled: false,
+            decision_tool: false,
             budget: None,
         };
         let (events, receiver, event_task) = crate::domain::services::events::channel(config, None);
@@ -692,6 +694,7 @@ mod tests {
             images: vec![],
             prefix: None,
             tools_enabled: true,
+            decision_tool: false,
             budget: None,
         };
         let (events, receiver, event_task) = crate::domain::services::events::channel(config, None);
