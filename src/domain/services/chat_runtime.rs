@@ -1146,7 +1146,11 @@ impl StageServices<Turn> for Run {
                     && !crate::domain::services::recall::is_self_contained_transform(
                         &accepted.question,
                         0,
-                    ));
+                    )
+                    && !(accepted.tools_enabled
+                        && crate::domain::services::recall::is_local_filesystem_query(
+                            &accepted.question,
+                        )));
             let result = self
                 .runtime
                 .web
@@ -1262,8 +1266,48 @@ impl StageServices<Turn> for Run {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
             let context = turn.context.clone().expect("assembled");
-            let empty = ThinkingResult::default();
-            let thinking = turn.thinking.clone();
+            let mut thinking_result = ThinkingResult::default();
+            if let Some(existing) = turn.thinking.as_deref() {
+                thinking_result.notes = existing.notes.clone();
+                thinking_result.text = existing.text.clone();
+                thinking_result.calls = existing.calls.clone();
+                thinking_result.notice = existing.notice;
+                thinking_result.error = existing.error;
+            }
+            if accepted.tools_enabled
+                && let Some(remote_cli) = self.runtime.agent_runs.remote_cli()
+                && let Some(user_id) = turn.caller.user_id.as_deref()
+                && let Ok(sessions) = remote_cli
+                    .list_sessions(user_id, Utc::now().timestamp_millis().max(0) as u64)
+                    .await
+            {
+                let target_chat = accepted.ids.session_id.to_string();
+                let cli_session = sessions
+                    .iter()
+                    .find(|s| s.chat_session_id.as_deref() == Some(target_chat.as_str()))
+                    .or_else(|| {
+                        sessions
+                            .iter()
+                            .filter(|s| s.online)
+                            .max_by_key(|s| s.last_seen_ms)
+                    });
+                if let Some(session) = cli_session
+                    && !session.workspace_path.trim().is_empty()
+                {
+                    thinking_result.notes.insert(
+                        0,
+                        ContextText {
+                            label: "Client runtime".into(),
+                            source: None,
+                            text: format!(
+                                "Client OS: {}. Current working directory: {}. Use paths valid on this OS instead of guessing another home directory.",
+                                session.platform,
+                                session.workspace_path.trim(),
+                            ),
+                        },
+                    );
+                }
+            }
             let continuation = accepted.continuation.clone();
             if let Some(c) = &continuation {
                 // Clients show the saved prefix first, then the new tokens.
@@ -1286,7 +1330,7 @@ impl StageServices<Turn> for Run {
                         tools_enabled: accepted.tools_enabled,
                         budget: turn.token_budget.clone(),
                     },
-                    thinking.as_deref().unwrap_or(&empty),
+                    &thinking_result,
                     &self.events,
                     self.cancel.clone(),
                     &self.control.tools,

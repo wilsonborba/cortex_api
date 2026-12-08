@@ -1,6 +1,19 @@
 # Changelog
 
 
+## v2.8.3 - 2026-12-08
+
+- Skip automatic `EffortTier::High` web scraping when `needs_web` is off and a tool-enabled CLI query targets local filesystem paths (`/tmp`, `~/`, `.cache`).
+- Provide the active CLI client's verified OS platform and workspace path as a concise `Client runtime` note in `answer_with_tools` so models do not guess wrong home directories (such as `/home/ubuntu` on macOS).
+
+## v2.8.2 - 2026-12-08
+
+- Request `parallel_tool_calls: false` on Ollama tool calls, select the first valid tool call sequentially when a model emits multiple calls, preserve provider error classification without overwriting it with `1003` (`INVALID_DATA`), and add a single corrective schema retry on invalid model tool-call output.
+
+## v2.8.1 - 2026-12-08
+
+- Proxy `GET /downloads/android` and `GET/HEAD /downloads/android/apk` through cached GitHub Releases metadata and APK streaming with `SHA256SUMS`/digest verification when FSM storage is unavailable or empty.
+
 ## v2.8.0 - 2026-12-08
 
 - Add batch file upload (`POST /files/batch`, up to 10 attachments), fair round-robin multi-file chunk selection, Redis session file manifest, schema-validated CouchDB file artifacts, Turn 2+ FSM image reload, and accurate `RunCounts` file metrics (#147).

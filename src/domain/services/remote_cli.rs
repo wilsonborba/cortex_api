@@ -477,6 +477,7 @@ pub trait RemoteCliStore: Send + Sync {
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
 
+    #[allow(clippy::too_many_arguments)]
     fn register_with_workspace<'a>(
         &'a self,
         owner_user: &'a str,
@@ -699,6 +700,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_with_workspace<'a>(
         &'a self,
         owner_user: &'a str,

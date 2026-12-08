@@ -54,6 +54,34 @@ pub fn is_self_contained_transform(question: &str, session_file_count: usize) ->
     transform_cue && !memory_cue
 }
 
+/// Returns true when a CLI tool-enabled question asks about local paths,
+/// directories, or files (e.g. `/tmp`, `~/.cache`) without requesting web search.
+pub fn is_local_filesystem_query(question: &str) -> bool {
+    let lower = question.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let explicit_web = ["search online", "search the web", "internet", "google", "http://", "https://"]
+        .iter()
+        .any(|cue| lower.contains(cue));
+    if explicit_web {
+        return false;
+    }
+    let path_markers = [
+        "/tmp",
+        "~/",
+        "./",
+        "../",
+        "/users/",
+        "/home/",
+        "/var/",
+        "/etc/",
+        "/opt/",
+        ".cache",
+    ];
+    path_markers.iter().any(|marker| lower.contains(marker))
+}
+
 #[derive(Clone)]
 pub struct MemoryRecall {
     client: Hippocampus,
@@ -243,5 +271,24 @@ impl Recalled {
             .collect();
         events.send(NativeEvent::Memories(used.clone()));
         used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_filesystem_query;
+
+    #[test]
+    fn identifies_local_filesystem_queries_without_explicit_web_request() {
+        assert!(is_local_filesystem_query(
+            "pls read /tmp check if has big files, and in ~/.cache/ too"
+        ));
+        assert!(is_local_filesystem_query("check files in ~/Documents"));
+        assert!(!is_local_filesystem_query(
+            "what is the weather in Tokyo today?"
+        ));
+        assert!(!is_local_filesystem_query(
+            "search online how /tmp cleanup works on macOS"
+        ));
     }
 }

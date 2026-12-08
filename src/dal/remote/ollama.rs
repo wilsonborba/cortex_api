@@ -282,24 +282,44 @@ impl Ollama {
                 collected.text.is_empty() && probability_option_error(&error);
             return Err(DriverError::Ollama);
         }
+        if let Some(prompt) = frame.prompt_eval_count {
+            collected.prompt = Some(prompt);
+        }
+        if let Some(tokens) = frame.eval_count {
+            collected.tokens = Some(tokens);
+        }
+        if let Some(eval_ns) = frame.eval_duration {
+            collected.eval_ns = Some(eval_ns);
+        }
         let content = if let Some(message) = frame.message {
             if !message.tool_calls.is_empty() {
-                if !allow_tools || message.tool_calls.len() != 1 || collected.tool_request.is_some()
-                {
+                if !allow_tools || collected.tool_request.is_some() {
                     return Err(DriverError::InvalidInput);
                 }
-                let call = message
-                    .tool_calls
-                    .into_iter()
-                    .next()
-                    .expect("one tool call");
-                collected.tool_request = Some(
-                    crate::domain::models::tools::ToolRequest::from_provider(
-                        &call.function.name,
+                let count = message.tool_calls.len();
+                if count > 1 {
+                    tracing::warn!(
+                        tool_calls = count,
+                        "ollama emitted multiple tool calls; selecting the first valid call"
+                    );
+                }
+                let mut selected = None;
+                for call in message.tool_calls {
+                    let name = call.function.name;
+                    match crate::domain::models::tools::ToolRequest::from_provider(
+                        &name,
                         call.function.arguments,
-                    )
-                    .map_err(|_| DriverError::InvalidInput)?,
-                );
+                    ) {
+                        Ok(req) => {
+                            selected = Some(req);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!(tool_name = %name, "ignoring invalid tool call from ollama");
+                        }
+                    }
+                }
+                collected.tool_request = Some(selected.ok_or(DriverError::InvalidInput)?);
             }
             Some(message.content)
         } else {
@@ -316,15 +336,6 @@ impl Ollama {
                 role: role.into(),
                 text: content,
             });
-        }
-        if frame.prompt_eval_count.is_some() {
-            collected.prompt = frame.prompt_eval_count;
-        }
-        if frame.eval_count.is_some() {
-            collected.tokens = frame.eval_count;
-        }
-        if frame.eval_duration.is_some() {
-            collected.eval_ns = frame.eval_duration;
         }
         Ok(frame.done)
     }
@@ -391,6 +402,7 @@ impl Ollama {
             // Tool-call argument objects are provider-complete, never streamed fragments.
             body["stream"] = json!(false);
             body["tools"] = crate::domain::models::tools::provider_definitions();
+            body["parallel_tool_calls"] = json!(false);
             collected.probabilities = false;
         }
         if input.role == "answer" && collected.probabilities {
@@ -629,5 +641,177 @@ impl ModelDriver for Ollama {
                 usage_measured,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::{
+        identity::Caller,
+        model_profile::ModelProfile,
+        tools::ToolName,
+        usage::{CallUsage, LedgerUnavailable, Share, WaitingCall},
+    };
+    use chrono::DateTime;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct EmptyLedger;
+    impl crate::domain::models::usage::UsageLedger for EmptyLedger {
+        fn share<'a>(
+            &'a self,
+            _: &'a str,
+            _: DateTime<Utc>,
+        ) -> Pending<'a, Result<Share, LedgerUnavailable>> {
+            Box::pin(async {
+                Ok(Share {
+                    usage: Usage::default(),
+                    weight: 1.0,
+                    loyalty: None,
+                })
+            })
+        }
+        fn record<'a>(&'a self, _: CallUsage) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn waiting<'a>(
+            &'a self,
+            _: Vec<WaitingCall>,
+        ) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF before headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF before body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[tokio::test]
+    async fn selects_first_valid_tool_call_and_preserves_usage_when_ollama_returns_multiple() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                let (status, body) = if index == 0 {
+                    ("200 OK", json!({"models": [{"name": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0", "context_length": 8192}]}))
+                } else {
+                    let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                    let parsed: Value = serde_json::from_str(&req[body_start..]).unwrap();
+                    assert_eq!(parsed["parallel_tool_calls"], false);
+                    assert_eq!(parsed["stream"], false);
+                    (
+                        "200 OK",
+                        json!({
+                            "model": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0",
+                            "done": true,
+                            "prompt_eval_count": 42,
+                            "eval_count": 19,
+                            "eval_duration": 1000000000u64,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": {"cwd": "/Users/admin", "argv": ["find", "/tmp", "-size", "+100M"]}
+                                        }
+                                    },
+                                    {
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": {"cwd": "/Users/admin", "argv": ["find", "/Users/admin/.cache", "-size", "+100M"]}
+                                        }
+                                    }
+                                ]
+                            }
+                        }),
+                    )
+                };
+                let body_bytes = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_bytes.len(),
+                    body_bytes
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = Config {
+            ollama_url: format!("http://{addr}"),
+            ..Config::default()
+        };
+        let queue = Scheduler::new(Arc::new(EmptyLedger));
+        let driver = Ollama::new(config.clone(), queue);
+        let output = OutputModel::for_profile(
+            &Caller {
+                app_id: "test".into(),
+                user_id: Some("user".into()),
+                is_admin: false,
+            },
+            uuid::Uuid::now_v7(),
+            ModelProfile::CortexT0,
+            false,
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let outcome = driver
+            .call(
+                &output,
+                CallInput {
+                    role: "answer".into(),
+                    system: "sys".into(),
+                    prompt: "check /tmp and ~/.cache".into(),
+                    prefix: None,
+                    images: vec![],
+                    temperature: 0.2,
+                    context_tokens: 8192,
+                    max_tokens: 512,
+                    allow_tools: true,
+                    tool_history: vec![],
+                },
+                tx,
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.error, None);
+        assert!(outcome.usage_measured);
+        assert_eq!(outcome.usage.input_tokens, 42);
+        assert_eq!(outcome.usage.output_tokens, 19);
+        let req = outcome.tool_request.expect("first valid tool call");
+        assert_eq!(req.name, ToolName::RunCommand);
+        assert_eq!(req.arguments["argv"][1], "/tmp");
+        server.await.unwrap();
     }
 }

@@ -58,6 +58,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hippocampus = cortex_api::dal::remote::hippocampus::Hippocampus::new(&config)
         .map_err(|_| "The Hippocampus URL is not valid")?
         .with_overview_cache(cortex_api::dal::remote::cache::RedisCache::from_environment());
+    let db_target = if production {
+        RunDatabase::Primary
+    } else {
+        RunDatabase::Test
+    };
+    let remote_documents =
+        cortex_api::dal::local::remote_documents::RemoteDocuments::new(db_target)
+            .map_err(|_| "Remote payload store configuration failed")?;
+    remote_documents
+        .initialize()
+        .await
+        .map_err(|_| "Remote payload store unavailable")?;
+    let remote_cli = cortex_api::domain::services::remote_cli::RemoteCliService::new(
+        std::sync::Arc::new(
+            cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(
+                chat_pool.clone(),
+                remote_documents,
+            ),
+        ),
+        cortex_api::dal::remote::cache::RedisCache::from_environment(),
+        &config,
+    );
     let (runtime, personas, agent_runs) = {
         use cortex_api::{
             dal::{
@@ -144,7 +166,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             4,
             2,
             8192,
-        );
+        )
+        .with_remote_cli(remote_cli.clone());
         let runtime = std::sync::Arc::new(ChatRuntime {
             history: History::new(chats.clone(), RedisCache::from_environment(), &config)
                 .map_err(|_| "The history cache config is not valid")?,
@@ -236,18 +259,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         (runtime, personas, agent_runs)
     };
-    let db_target = if production {
-        RunDatabase::Primary
-    } else {
-        RunDatabase::Test
-    };
-    let remote_documents =
-        cortex_api::dal::local::remote_documents::RemoteDocuments::new(db_target)
-            .map_err(|_| "Remote payload store configuration failed")?;
-    remote_documents
-        .initialize()
-        .await
-        .map_err(|_| "Remote payload store unavailable")?;
     let android_release_store = cortex_api::dal::local::android_releases::AndroidReleaseStore::new(
         chat_pool.clone(),
         db_target,
@@ -258,21 +269,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| "Android release store unavailable")?;
     let _ = android_release_store.clean().await;
+    let github_release_api_url = std::env::var("CORTEX_GITHUB_RELEASE_API_URL").unwrap_or_else(|_| {
+        "https://api.github.com/repos/wilsonborba/cortex/releases/latest".to_owned()
+    });
     let android_releases =
         cortex_api::domain::services::android_releases::AndroidReleaseService::new(
             android_release_store,
             config.fsm_service.clone(),
-        );
-    let remote_cli = cortex_api::domain::services::remote_cli::RemoteCliService::new(
-        std::sync::Arc::new(
-            cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(
-                chat_pool.clone(),
-                remote_documents,
-            ),
-        ),
-        cortex_api::dal::remote::cache::RedisCache::from_environment(),
-        &config,
-    );
+        )
+        .with_github_release_api_url(github_release_api_url);
     let _remote_cli_cleanup = {
         let remote_cli = remote_cli.clone();
         let command_ttl = config.remote_cli_command_ttl;

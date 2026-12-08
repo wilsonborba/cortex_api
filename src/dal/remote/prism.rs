@@ -726,22 +726,31 @@ impl Prism {
                 }
                 let (tool_request, tool_error) = if stream_error.is_some() || calls.is_empty() {
                     (None, None)
-                } else if !input.allow_tools || calls.len() != 1 {
+                } else if !input.allow_tools {
                     (None, Some(DriverError::InvalidInput))
                 } else {
-                    let (_, (id, name, arguments)) = calls.into_iter().next().expect("one call");
-                    let _provider_call_id = id;
-                    match serde_json::from_str::<Value>(&arguments)
-                        .map_err(|_| DriverError::InvalidInput)
-                        .and_then(|arguments| {
-                            crate::domain::models::tools::ToolRequest::from_provider(
-                                &name, arguments,
+                    if calls.len() > 1 {
+                        tracing::warn!(
+                            tool_calls = calls.len(),
+                            "prism emitted multiple tool calls; selecting the first valid call"
+                        );
+                    }
+                    let mut selected = None;
+                    for (_, (id, name, arguments)) in calls {
+                        let _provider_call_id = id;
+                        if let Ok(args) = serde_json::from_str::<Value>(&arguments)
+                            && let Ok(req) = crate::domain::models::tools::ToolRequest::from_provider(
+                                &name, args,
                             )
-                            .map_err(|_| DriverError::InvalidInput)
-                        })
-                    {
-                        Ok(request) => (Some(request), None),
-                        Err(error) => (None, Some(error)),
+                        {
+                            selected = Some(req);
+                            break;
+                        }
+                        tracing::warn!(tool_name = %name, "ignoring invalid tool call from prism");
+                    }
+                    match selected {
+                        Some(request) => (Some(request), None),
+                        None => (None, Some(DriverError::InvalidInput)),
                     }
                 };
                 Ok(GeneratedAnswer {
