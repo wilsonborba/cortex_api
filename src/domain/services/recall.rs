@@ -61,23 +61,21 @@ pub fn is_local_filesystem_query(question: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
-    let explicit_web = ["search online", "search the web", "internet", "google", "http://", "https://"]
-        .iter()
-        .any(|cue| lower.contains(cue));
+    let explicit_web = [
+        "search online",
+        "search the web",
+        "internet",
+        "google",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
     if explicit_web {
         return false;
     }
     let path_markers = [
-        "/tmp",
-        "~/",
-        "./",
-        "../",
-        "/users/",
-        "/home/",
-        "/var/",
-        "/etc/",
-        "/opt/",
-        ".cache",
+        "/tmp", "~/", "./", "../", "/users/", "/home/", "/var/", "/etc/", "/opt/", ".cache",
     ];
     path_markers.iter().any(|marker| lower.contains(marker))
 }

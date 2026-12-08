@@ -70,9 +70,7 @@ async fn patch_settings(
 
 fn to_sse_event(event: UserSyncEvent) -> Event {
     let name = match &event.kind {
-        crate::domain::services::user_sync::UserSyncEventKind::ChatDeleted { .. } => {
-            "chat_deleted"
-        }
+        crate::domain::services::user_sync::UserSyncEventKind::ChatDeleted { .. } => "chat_deleted",
         crate::domain::services::user_sync::UserSyncEventKind::SettingsUpdated { .. } => {
             "settings_updated"
         }

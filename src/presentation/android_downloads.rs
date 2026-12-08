@@ -177,8 +177,7 @@ async fn stream_github_apk(
     if !upstream.status().is_success() {
         return Err(AndroidReleaseServiceError::Unavailable);
     }
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::OK);
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
     let content_length = upstream
         .content_length()
         .or_else(|| (status == StatusCode::OK).then_some(gh.size_bytes));
@@ -435,7 +434,8 @@ async fn availability_service(State(service): State<AndroidReleaseService>) -> R
             },
         )
         .into_response(),
-        Ok(None) | Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable) => {
+        Ok(None)
+        | Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable) => {
             if let Some(api_url) = service.github_release_api_url() {
                 match github_apk_asset(api_url).await {
                     Ok(Some(gh)) => Envelope::new(
@@ -560,7 +560,9 @@ async fn download_apk_service(
             Ok(None)
             | Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable)
                 if service.github_release_api_url().is_some() => {}
-            Ok(None) => return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND),
+            Ok(None) => {
+                return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND);
+            }
             Err(err) => return service_error(err),
         }
     } else {
