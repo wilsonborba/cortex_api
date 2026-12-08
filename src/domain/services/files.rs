@@ -431,6 +431,57 @@ impl FileProxy {
             },
         )
     }
+    /// Promotes a temporary upload into permanent Hippocampus/FSM storage when attached to a permanent chat (#147).
+    pub async fn promote_temporary(
+        &self,
+        caller: &Caller,
+        temp: &TemporaryFile,
+    ) -> Result<(crate::domain::models::chat_session::SessionFile, String, String), ProcessNumber> {
+        let joined_text = temp
+            .pages
+            .iter()
+            .map(|p| p.text.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (bytes, content_type) = if let Some(encoded) = &temp.image {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| process_numbers::TEMPORARY_UNAVAILABLE)?;
+            let mime = if temp.content_type.starts_with("image/") {
+                temp.content_type.clone()
+            } else {
+                "image/png".into()
+            };
+            (decoded, mime)
+        } else {
+            let mime = if temp.content_type.is_empty()
+                || temp.content_type == "application/octet-stream"
+            {
+                "text/plain".to_owned()
+            } else {
+                temp.content_type.clone()
+            };
+            (joined_text.as_bytes().to_vec(), mime)
+        };
+        let doc = DocumentFile {
+            name: temp.name.clone(),
+            content_type: content_type.clone(),
+            bytes: std::sync::Arc::new(bytes),
+        };
+        let file_id = self
+            .hippocampus
+            .save_file(&caller.storage_scope(), &doc, &joined_text)
+            .await
+            .map_err(|_| process_numbers::FILE_NOT_SAVED)?;
+        let memory = self.file(caller, &file_id).await?;
+        let session_file = crate::domain::models::chat_session::SessionFile {
+            file_id,
+            memory_id: memory.memory_id,
+            name: temp.name.clone(),
+        };
+        Ok((session_file, joined_text, content_type))
+    }
     /// The Hippocampus file memory of a file inside the caller's scope.
     pub async fn file(&self, caller: &Caller, file_id: &str) -> Result<FileMemory, ProcessNumber> {
         self.hippocampus

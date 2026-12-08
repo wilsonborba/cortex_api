@@ -1,6 +1,14 @@
 # Changelog
 
 
+## v2.8.0 - 2026-12-08
+
+- Add batch file upload (`POST /files/batch`, up to 10 attachments), fair round-robin multi-file chunk selection, Redis session file manifest, schema-validated CouchDB file artifacts, Turn 2+ FSM image reload, and accurate `RunCounts` file metrics (#147).
+- Hydrate `input_attachments` in `GET /chats/{session_id}` for both Web and CLI chats (#147).
+- Add memory scope (`off`, `local`, `global`), self-contained transform skip heuristic, normalized `user_chat_defaults` (`GET/PATCH /me/settings`), per-chat settings overrides (`PATCH /chats/{session_id}/settings`), and `/me/events` real-time deletion/settings SSE sync (#147, #148).
+- Add deterministic effort tiers (`low`, `medium`, `high`) with bounded multi-file map-reduce, automatic quarantined web escalation, clean-window independent critic verification, normalized `harness_plans` and `harness_subtasks` tables, and `workspace_path` tracking on Remote CLI sessions (#148).
+
+
 ## v2.7.6
 
 Delete bound Remote CLI sessions, commands, events, and child agent chat trees completely when deleting a conversation.

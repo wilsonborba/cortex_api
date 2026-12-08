@@ -424,3 +424,243 @@ mod agent_child_visibility_tests {
             .unwrap();
     }
 }
+
+impl Chats {
+    pub async fn user_defaults(
+        &self,
+        user: &str,
+    ) -> Result<crate::domain::models::settings::UserChatDefaults, StorageError> {
+        let row: Option<crate::domain::models::settings::UserChatDefaults> = sqlx::query_as(
+            "SELECT user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at
+             FROM user_chat_defaults
+             WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or_else(|| {
+            crate::domain::models::settings::UserChatDefaults::with_default_values(user)
+        }))
+    }
+
+    pub async fn upsert_user_defaults(
+        &self,
+        user: &str,
+        patch: &crate::domain::models::settings::UserChatDefaultsPatch,
+    ) -> Result<crate::domain::models::settings::UserChatDefaults, StorageError> {
+        let current = self.user_defaults(user).await?;
+        let effort = patch
+            .effort
+            .map(|v| v.as_str().to_owned())
+            .unwrap_or(current.effort);
+        let memory_scope = patch
+            .memory_scope
+            .map(|v| v.as_str().to_owned())
+            .unwrap_or(current.memory_scope);
+        let thinking = patch.thinking.unwrap_or(current.thinking);
+        let needs_web = patch.needs_web.unwrap_or(current.needs_web);
+        let web_mode = patch
+            .web_mode
+            .map(|v| match v {
+                crate::domain::models::run_record::WebMode::Fast => "fast".to_owned(),
+                crate::domain::models::run_record::WebMode::Medium => "medium".to_owned(),
+                crate::domain::models::run_record::WebMode::Deep => "deep".to_owned(),
+            })
+            .unwrap_or(current.web_mode);
+        let cli_auto_update = patch.cli_auto_update.unwrap_or(current.cli_auto_update);
+        Ok(sqlx::query_as(
+            "INSERT INTO user_chat_defaults (user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+             ON CONFLICT (user_id) DO UPDATE SET
+                effort = EXCLUDED.effort,
+                memory_scope = EXCLUDED.memory_scope,
+                thinking = EXCLUDED.thinking,
+                needs_web = EXCLUDED.needs_web,
+                web_mode = EXCLUDED.web_mode,
+                cli_auto_update = EXCLUDED.cli_auto_update,
+                updated_at = now()
+             RETURNING user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at",
+        )
+        .bind(user)
+        .bind(&effort)
+        .bind(&memory_scope)
+        .bind(thinking)
+        .bind(needs_web)
+        .bind(&web_mode)
+        .bind(cli_auto_update)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn chat_settings_overrides(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+    ) -> Result<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>), StorageError> {
+        let row: Option<(Option<String>, Option<String>, Option<bool>, Option<bool>, Option<String>)> = sqlx::query_as(
+            "SELECT effort_override, memory_scope_override, thinking_override, needs_web_override, web_mode_override
+             FROM chats
+             WHERE session_id = $1 AND app_id = $2 AND user_id = $3",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or(StorageError::NotFound)
+    }
+
+    pub async fn patch_chat_settings(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        patch: &crate::domain::models::settings::ChatSettingsOverrides,
+    ) -> Result<(), StorageError> {
+        let current = self.chat_settings_overrides(scope, session).await?;
+        let effort = match patch.effort_override {
+            Some(Some(v)) => Some(v.as_str().to_owned()),
+            Some(None) => None,
+            None => current.0,
+        };
+        let memory_scope = match patch.memory_scope_override {
+            Some(Some(v)) => Some(v.as_str().to_owned()),
+            Some(None) => None,
+            None => current.1,
+        };
+        let thinking = patch.thinking_override.unwrap_or(current.2);
+        let needs_web = patch.needs_web_override.unwrap_or(current.3);
+        let web_mode = match patch.web_mode_override {
+            Some(Some(v)) => Some(match v {
+                crate::domain::models::run_record::WebMode::Fast => "fast".to_owned(),
+                crate::domain::models::run_record::WebMode::Medium => "medium".to_owned(),
+                crate::domain::models::run_record::WebMode::Deep => "deep".to_owned(),
+            }),
+            Some(None) => None,
+            None => current.4,
+        };
+        let rows = sqlx::query(
+            "UPDATE chats SET
+                effort_override = $4,
+                memory_scope_override = $5,
+                thinking_override = $6,
+                needs_web_override = $7,
+                web_mode_override = $8,
+                updated_at = now()
+             WHERE session_id = $1 AND app_id = $2 AND user_id = $3",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .bind(effort)
+        .bind(memory_scope)
+        .bind(thinking)
+        .bind(needs_web)
+        .bind(web_mode)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        inserted(rows)
+    }
+
+    pub async fn set_input_effort_and_scope(
+        &self,
+        input_id: Uuid,
+        effort: &str,
+        memory_scope: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chat_inputs SET effort = $2, memory_scope = $3 WHERE input_id = $1")
+            .bind(input_id)
+            .bind(effort)
+            .bind(memory_scope)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn tree_session_and_remote_ids(
+        &self,
+        session: Uuid,
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), StorageError> {
+        let tree_ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE tree AS (
+                SELECT $1::uuid AS session_id
+                UNION
+                SELECT ch.child_chat_session_id
+                FROM remote_cli_children ch
+                JOIN tree t ON ch.parent_chat_session_id = t.session_id
+                WHERE ch.child_chat_session_id IS NOT NULL
+            )
+            SELECT session_id FROM tree",
+        )
+        .bind(session)
+        .fetch_all(&self.pool)
+        .await?;
+        let remote_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT session_id FROM remote_cli_sessions WHERE chat_session_id = ANY($1)",
+        )
+        .bind(&tree_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((tree_ids, remote_ids))
+    }
+
+    pub async fn upsert_harness_plan(
+        &self,
+        plan: &crate::domain::models::harness::HarnessPlanRecord,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO harness_plans (plan_id, session_id, user_id, effort, status, goal, current_stage, verification_status, critic_status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (plan_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                current_stage = EXCLUDED.current_stage,
+                verification_status = EXCLUDED.verification_status,
+                critic_status = EXCLUDED.critic_status,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(plan.plan_id)
+        .bind(plan.session_id)
+        .bind(&plan.user_id)
+        .bind(&plan.effort)
+        .bind(&plan.status)
+        .bind(&plan.goal)
+        .bind(&plan.current_stage)
+        .bind(&plan.verification_status)
+        .bind(&plan.critic_status)
+        .bind(plan.created_at)
+        .bind(plan.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_harness_subtask(
+        &self,
+        subtask: &crate::domain::models::harness::HarnessSubtaskRecord,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO harness_subtasks (subtask_id, plan_id, step_order, kind, status, target_ref, summary, attempts, last_error, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (subtask_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                summary = EXCLUDED.summary,
+                attempts = EXCLUDED.attempts,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(subtask.subtask_id)
+        .bind(subtask.plan_id)
+        .bind(subtask.step_order)
+        .bind(&subtask.kind)
+        .bind(&subtask.status)
+        .bind(&subtask.target_ref)
+        .bind(&subtask.summary)
+        .bind(subtask.attempts)
+        .bind(&subtask.last_error)
+        .bind(subtask.created_at)
+        .bind(subtask.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

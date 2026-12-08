@@ -426,6 +426,8 @@ pub struct RemoteCliSessionView {
     pub session_id: String,
     pub device_name: String,
     pub platform: String,
+    #[serde(default)]
+    pub workspace_path: String,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
     pub phone_control: bool,
@@ -445,6 +447,7 @@ pub struct RemoteCliSessionRecord {
     pub session_id: String,
     pub device_name: String,
     pub platform: String,
+    pub workspace_path: String,
     pub last_seen_ms: u64,
     pub phone_control: bool,
     pub cli_connected: bool,
@@ -473,6 +476,28 @@ pub trait RemoteCliStore: Send + Sync {
         now_ms: u64,
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
+
+    fn register_with_workspace<'a>(
+        &'a self,
+        owner_user: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        workspace_path: &'a str,
+        phone_control: bool,
+        now_ms: u64,
+        session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        let _ = workspace_path;
+        self.register(
+            owner_user,
+            device_name,
+            platform,
+            phone_control,
+            now_ms,
+            session_ttl_ms,
+        )
+    }
 
     fn heartbeat<'a>(
         &'a self,
@@ -621,6 +646,7 @@ struct MemSession {
     owner_user: String,
     device_name: String,
     platform: String,
+    workspace_path: String,
     phone_control: bool,
     last_seen_ms: u64,
     cli_connected: bool,
@@ -662,6 +688,28 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
     {
+        self.register_with_workspace(
+            owner_user,
+            device_name,
+            platform,
+            "",
+            phone_control,
+            now_ms,
+            session_ttl_ms,
+        )
+    }
+
+    fn register_with_workspace<'a>(
+        &'a self,
+        owner_user: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        workspace_path: &'a str,
+        phone_control: bool,
+        now_ms: u64,
+        session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let sid = Uuid::now_v7().to_string();
             let rec = MemSession {
@@ -669,6 +717,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 owner_user: owner_user.to_string(),
                 device_name: device_name.to_string(),
                 platform: platform.to_string(),
+                workspace_path: workspace_path.to_string(),
                 phone_control,
                 last_seen_ms: now_ms,
                 cli_connected: phone_control,
@@ -686,6 +735,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: rec.session_id.clone(),
                 device_name: rec.device_name.clone(),
                 platform: rec.platform.clone(),
+                workspace_path: rec.workspace_path.clone(),
                 last_seen_ms: rec.last_seen_ms,
                 phone_control: rec.phone_control,
                 cli_connected: rec.cli_connected,
@@ -715,6 +765,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: s.session_id.clone(),
                 device_name: s.device_name.clone(),
                 platform: s.platform.clone(),
+                workspace_path: s.workspace_path.clone(),
                 last_seen_ms: s.last_seen_ms,
                 phone_control: s.phone_control,
                 cli_connected: s.cli_connected,
@@ -758,6 +809,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                     session_id: s.session_id.clone(),
                     device_name: s.device_name.clone(),
                     platform: s.platform.clone(),
+                    workspace_path: s.workspace_path.clone(),
                     last_seen_ms: s.last_seen_ms,
                     phone_control: s.phone_control,
                     cli_connected: s.cli_connected,
@@ -792,6 +844,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: session.session_id.clone(),
                 device_name: session.device_name.clone(),
                 platform: session.platform.clone(),
+                workspace_path: session.workspace_path.clone(),
                 last_seen_ms: session.last_seen_ms,
                 phone_control: session.phone_control,
                 cli_connected: session.cli_connected,
@@ -1758,6 +1811,26 @@ impl RemoteCliService {
         phone_control: bool,
         now_ms: u64,
     ) -> Result<RemoteCliSessionView, RemoteCliError> {
+        self.register_with_workspace(
+            owner_user,
+            device_name,
+            platform,
+            "",
+            phone_control,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn register_with_workspace(
+        &self,
+        owner_user: &str,
+        device_name: &str,
+        platform: &str,
+        workspace_path: &str,
+        phone_control: bool,
+        now_ms: u64,
+    ) -> Result<RemoteCliSessionView, RemoteCliError> {
         if device_name.trim().is_empty() || platform.trim().is_empty() {
             return Err(RemoteCliError::BadRequest(
                 "device_name and platform are required".into(),
@@ -1765,10 +1838,11 @@ impl RemoteCliService {
         }
         let rec = self
             .store
-            .register(
+            .register_with_workspace(
                 owner_user,
                 device_name.trim(),
                 platform.trim(),
+                workspace_path.trim(),
                 phone_control,
                 now_ms,
                 self.session_ttl_ms,
@@ -1781,6 +1855,7 @@ impl RemoteCliService {
             session_id: rec.session_id,
             device_name: rec.device_name,
             platform: rec.platform,
+            workspace_path: rec.workspace_path,
             last_seen_ms: rec.last_seen_ms,
             expires_at_ms: now_ms.saturating_add(self.session_ttl_ms),
             phone_control,
@@ -1824,6 +1899,7 @@ impl RemoteCliService {
             session_id: rec.session_id,
             device_name: rec.device_name,
             platform: rec.platform,
+            workspace_path: rec.workspace_path,
             last_seen_ms: rec.last_seen_ms,
             expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
             phone_control: rec.phone_control,
@@ -1900,6 +1976,7 @@ impl RemoteCliService {
                     session_id: rec.session_id,
                     device_name: rec.device_name,
                     platform: rec.platform,
+                    workspace_path: rec.workspace_path,
                     last_seen_ms: rec.last_seen_ms,
                     expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
                     phone_control: rec.phone_control,

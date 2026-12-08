@@ -202,6 +202,75 @@ fn web_mode(name: &str) -> WebMode {
         _ => WebMode::Fast,
     }
 }
+
+fn prompt_references_session_images(question: &str) -> bool {
+    let lower = question.to_ascii_lowercase();
+    [
+        "image",
+        "photo",
+        "picture",
+        "screenshot",
+        "diagram",
+        "chart",
+        "receipt",
+        "scan",
+        "attached",
+        "attachment",
+        "look at",
+        "what does it say",
+        "what is in",
+        "what's in",
+        "imagem",
+        "foto",
+        "anexo",
+        "รูป",
+        "ภาพ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn round_robin_file_chunks(
+    question: &str,
+    per_file: Vec<Vec<ContextText>>,
+    limit: usize,
+) -> Vec<ContextText> {
+    if per_file.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let ranked_per_file: Vec<Vec<ContextText>> = per_file
+        .into_iter()
+        .filter(|list| !list.is_empty())
+        .map(|list| {
+            chunks::rank(question, list)
+                .into_iter()
+                .map(|r| r.chunk)
+                .collect()
+        })
+        .collect();
+    let max_len = ranked_per_file.iter().map(|v| v.len()).max().unwrap_or(0);
+    let mut selected = Vec::with_capacity(limit);
+    for round in 0..max_len {
+        for group in &ranked_per_file {
+            if selected.len() >= limit {
+                return selected;
+            }
+            if let Some(chunk) = group.get(round) {
+                selected.push(chunk.clone());
+            }
+        }
+    }
+    selected
+}
+
+struct FileChunksResult {
+    chunks: Vec<ContextText>,
+    per_file_groups: Vec<(String, Vec<ContextText>)>,
+    manifest: Option<ContextText>,
+    file_count: u32,
+    file_pages: u32,
+    notices: Vec<SourceNotice>,
+}
 struct Run {
     runtime: Arc<ChatRuntime>,
     events: EventSink,
@@ -221,6 +290,70 @@ impl Run {
             TurnRequest::New(body) => (&body.text, &body.file_ids),
             TurnRequest::Next(_, body) => (&body.text, &body.file_ids),
         };
+        if file_ids.len() > chat_session::MAX_ATTACHMENTS {
+            return Err(process_numbers::INVALID_DATA);
+        }
+        let (
+            req_effort,
+            req_memory_scope,
+            req_use_memory,
+            req_thinking,
+            req_needs_web,
+            req_web_mode,
+        ) = match turn.request.as_ref() {
+            TurnRequest::New(body) => (
+                body.effort,
+                body.memory_scope,
+                body.use_memory,
+                body.thinking,
+                body.needs_web,
+                body.web_mode,
+            ),
+            TurnRequest::Next(_, body) => (
+                body.effort,
+                body.memory_scope,
+                body.use_memory,
+                body.thinking,
+                body.needs_web,
+                body.web_mode,
+            ),
+        };
+        let scope = caller.storage_scope();
+        let defaults = rt
+            .chats
+            .user_defaults(&scope.user_id)
+            .await
+            .unwrap_or_else(|_| {
+                crate::domain::models::settings::UserChatDefaults::with_default_values(
+                    &scope.user_id,
+                )
+            });
+        let chat_overrides = match turn.request.as_ref() {
+            TurnRequest::Next(session, _) => rt
+                .chats
+                .chat_settings_overrides(&scope, *session)
+                .await
+                .unwrap_or((None, None, None, None, None)),
+            TurnRequest::New(_) => (None, None, None, None, None),
+        };
+        let effective = crate::domain::models::settings::resolve_turn_settings(
+            &defaults,
+            chat_overrides.0.as_deref(),
+            chat_overrides.1.as_deref(),
+            chat_overrides.2,
+            chat_overrides.3,
+            chat_overrides.4.as_deref(),
+            req_effort,
+            req_memory_scope,
+            req_use_memory,
+            if req_thinking { Some(true) } else { None },
+            if req_needs_web { Some(true) } else { None },
+            if req_web_mode != WebMode::Fast {
+                Some(req_web_mode)
+            } else {
+                None
+            },
+        );
         let workspace_context_id = match turn.request.as_ref() {
             TurnRequest::New(body) => body.workspace_context_file_id.as_deref(),
             TurnRequest::Next(_, body) => body.workspace_context_file_id.as_deref(),
@@ -346,6 +479,12 @@ impl Run {
                     caller,
                     chat.files.iter().filter_map(|f| f.image.clone()).collect(),
                 );
+            accepted.effort = effective.effort;
+            accepted.memory_scope = effective.memory_scope;
+            accepted.explicit_global_memory = effective.explicit_global_memory;
+            accepted.thinking = effective.thinking;
+            accepted.needs_web = effective.needs_web;
+            accepted.web_mode = effective.web_mode;
             accepted.workspace_context = workspace_context;
             accepted.workspace_context_snapshot = workspace_context_snapshot;
             return Ok(accepted);
@@ -465,6 +604,32 @@ impl Run {
             .save_accepted(&prepared)
             .await
             .map_err(|_| process_numbers::HISTORY_FAILED)?;
+        let _ = rt
+            .chats
+            .set_input_effort_and_scope(
+                prepared.ids().input_id,
+                effective.effort.as_str(),
+                effective.memory_scope.as_str(),
+            )
+            .await;
+        // Turn 2+ multi-turn image retention: fetch prior session image bytes
+        // on demand from FSM when effort > low or user asks about visuals (#147).
+        if matches!(turn.request.as_ref(), TurnRequest::Next(_, _))
+            && images.is_empty()
+            && (effective.effort != crate::domain::models::settings::EffortTier::Low
+                || prompt_references_session_images(text))
+            && let Ok(session_files) = rt.history.files(&prepared.scope, prepared.ids().session_id).await
+        {
+            use base64::Engine;
+            for f in session_files.into_iter().take(chat_session::MAX_ATTACHMENTS) {
+                if let Ok(meta) = rt.files.file(caller, &f.file_id).await
+                    && meta.content_type.to_ascii_lowercase().starts_with("image/")
+                    && let Ok(content) = rt.files.download(caller, &f.file_id).await
+                {
+                    images.push(base64::engine::general_purpose::STANDARD.encode(content.bytes));
+                }
+            }
+        }
         if let Some(c) = &continuation {
             let link = crate::domain::models::inspection::ContinuedFrom {
                 output_id: c.source.output_id,
@@ -488,6 +653,12 @@ impl Run {
             )?
             .with_persona(persona_id)
             .with_images(caller, images);
+        accepted.effort = effective.effort;
+        accepted.memory_scope = effective.memory_scope;
+        accepted.explicit_global_memory = effective.explicit_global_memory;
+        accepted.thinking = effective.thinking;
+        accepted.needs_web = effective.needs_web;
+        accepted.web_mode = effective.web_mode;
         accepted.continuation = continuation;
         accepted.workspace_context = workspace_context;
         accepted.workspace_context_snapshot = workspace_context_snapshot;
@@ -514,6 +685,13 @@ impl Run {
             needs_web: input.needs_web,
             web_mode: web_mode(&input.web_mode),
             use_memory: input.use_memory,
+            memory_scope: if input.use_memory {
+                crate::domain::models::settings::MemoryScope::Global
+            } else {
+                crate::domain::models::settings::MemoryScope::Local
+            },
+            explicit_global_memory: input.use_memory,
+            effort: crate::domain::models::settings::EffortTier::Low,
             memory_topic: input.memory_topic.clone(),
             thinking: input.thinking,
             persona_id: None,
@@ -525,37 +703,85 @@ impl Run {
             continuation: None,
         })
     }
-    /// All files of the chat are candidates, ranked by BM25 (14.3, 7.2).
-    async fn file_chunks(
-        &self,
-        turn: &Turn,
-    ) -> Result<(Vec<ContextText>, Vec<SourceNotice>), ProcessNumber> {
+    /// All files of the chat (up to MAX_ATTACHMENTS=10) are ranked fairly
+    /// per file with round-robin allocation and persisted to Redis manifest (#147).
+    async fn file_chunks(&self, turn: &Turn) -> Result<FileChunksResult, ProcessNumber> {
         let rt = &self.runtime;
         let accepted = turn.accepted();
-        let mut candidates = accepted.temporary_files.clone();
+        let mut per_file_chunks: Vec<Vec<ContextText>> = Vec::new();
+        let mut per_file_groups: Vec<(String, Vec<ContextText>)> = Vec::new();
         let mut notices = vec![];
+        let mut manifest_entries = Vec::new();
+        let mut file_count: u32 = 0;
+        let mut file_pages: u32 = 0;
+
+        if !accepted.temporary_files.is_empty() {
+            file_count = file_count.saturating_add(1);
+            file_pages = file_pages.saturating_add(accepted.temporary_files.len() as u32);
+            per_file_groups.push(("attached_selection".into(), accepted.temporary_files.clone()));
+            per_file_chunks.push(accepted.temporary_files.clone());
+        }
+
         if !accepted.temporary {
             let scope = turn.caller.storage_scope();
             match rt.history.files(&scope, accepted.ids.session_id).await {
                 Ok(files) => {
-                    for file in files {
+                    for file in files.into_iter().take(chat_session::MAX_ATTACHMENTS) {
                         match rt.files.file(&turn.caller, &file.file_id).await {
-                            Ok(memory) => candidates.extend(
-                                chunks::split(&rt.config, &memory.text)
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, text)| ContextText {
-                                        label: memory.name.clone(),
-                                        source: Some(format!("{}#chunk={}", file.file_id, i + 1)),
-                                        text,
-                                    }),
-                            ),
+                            Ok(memory) => {
+                                file_count = file_count.saturating_add(1);
+                                let raw_chunks: Vec<ContextText> =
+                                    chunks::split(&rt.config, &memory.text)
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, text)| ContextText {
+                                            label: memory.name.clone(),
+                                            source: Some(format!(
+                                                "{}#chunk={}",
+                                                file.file_id,
+                                                i + 1
+                                            )),
+                                            text,
+                                        })
+                                        .collect();
+                                let chunk_len = raw_chunks.len() as u32;
+                                file_pages = file_pages.saturating_add(chunk_len);
+                                let summary: String = memory.text.chars().take(160).collect();
+                                let is_image =
+                                    memory.content_type.to_ascii_lowercase().starts_with("image/");
+                                manifest_entries.push(
+                                    crate::domain::models::harness::FileManifestEntry {
+                                        file_id: file.file_id.clone(),
+                                        memory_id: file.memory_id.clone(),
+                                        filename: memory.name.clone(),
+                                        content_type: memory.content_type.clone(),
+                                        summary,
+                                        chunk_count: chunk_len,
+                                        has_image: is_image,
+                                    },
+                                );
+                                if !raw_chunks.is_empty() {
+                                    per_file_groups.push((memory.name.clone(), raw_chunks.clone()));
+                                    per_file_chunks.push(raw_chunks);
+                                }
+                            }
                             Err(process) => notices.push(SourceNotice {
                                 process,
                                 label: "files".into(),
                                 source: None,
                             }),
                         }
+                    }
+                    if !manifest_entries.is_empty() {
+                        rt.history
+                            .save_file_manifest(
+                                &crate::domain::models::harness::SessionFileManifest {
+                                    session_id: accepted.ids.session_id,
+                                    files: manifest_entries.clone(),
+                                    updated_at: Utc::now(),
+                                },
+                            )
+                            .await;
                     }
                 }
                 Err(_) => notices.push(SourceNotice {
@@ -565,6 +791,29 @@ impl Run {
                 }),
             }
         }
+        let manifest_text = if manifest_entries.is_empty() {
+            None
+        } else {
+            let listing = manifest_entries
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| {
+                    format!(
+                        "{}. {} ({}, {} chunks)",
+                        idx + 1,
+                        entry.filename,
+                        entry.content_type,
+                        entry.chunk_count
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(ContextText {
+                label: "Session files manifest".into(),
+                source: Some(format!("manifest:{}", accepted.ids.session_id)),
+                text: listing,
+            })
+        };
         let workspace = accepted.workspace_context.clone();
         if let Some(workspace) = &workspace {
             let (safe, flagged) = rt.shield.filter_chunks(vec![workspace.clone()]).await;
@@ -575,15 +824,11 @@ impl Run {
                     .unwrap_or(process_numbers::SECURITY_BLOCK));
             }
         }
-        let ranked: Vec<_> = chunks::rank(&accepted.question, candidates)
-            .into_iter()
-            .take(
-                rt.config
-                    .context_chunk_count
-                    .saturating_sub(usize::from(workspace.is_some())),
-            )
-            .map(|r| r.chunk)
-            .collect();
+        let budget = rt
+            .config
+            .context_chunk_count
+            .saturating_sub(usize::from(workspace.is_some()));
+        let ranked = round_robin_file_chunks(&accepted.question, per_file_chunks, budget);
         // A flagged file chunk is dropped; the request continues (9.5).
         let (safe, flagged) = rt.shield.filter_chunks(ranked).await;
         notices.extend(
@@ -596,7 +841,14 @@ impl Run {
                     source: None,
                 }),
         );
-        Ok((safe, notices))
+        Ok(FileChunksResult {
+            chunks: safe,
+            per_file_groups,
+            manifest: manifest_text,
+            file_count,
+            file_pages,
+            notices,
+        })
     }
     fn finish(&self, turn: &Turn, status: FinishedStatus) -> FinishedOutput {
         FinishedOutput {
@@ -644,13 +896,133 @@ impl StageServices<Turn> for Run {
     fn files<'a>(&'a self, previous: &'a StageResult<Turn>) -> Pending<'a, StageValue<Turn>> {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
-            let (files, notices) = match self.file_chunks(&turn).await {
+            let result = match self.file_chunks(&turn).await {
                 Ok(result) => result,
                 Err(process) => return failed(turn, process),
             };
-            turn.files = files;
+            let accepted = turn.accepted.clone().expect("accepted");
+            turn.file_count = result.file_count;
+            turn.file_pages = result.file_pages;
+            let mut assembled_files = Vec::new();
+            if let Some(manifest) = result.manifest {
+                assembled_files.push(manifest);
+            }
+            let mut map_calls = Vec::new();
+            if accepted.effort != crate::domain::models::settings::EffortTier::Low
+                && result.per_file_groups.len() > 1
+            {
+                let plan_id = if !accepted.temporary {
+                    let pid = Uuid::now_v7();
+                    let _ = self
+                        .runtime
+                        .chats
+                        .upsert_harness_plan(&crate::domain::models::harness::HarnessPlanRecord {
+                            plan_id: pid,
+                            session_id: accepted.ids.session_id,
+                            user_id: turn.caller.storage_scope().user_id,
+                            effort: accepted.effort.as_str().into(),
+                            status: "running".into(),
+                            goal: accepted.question.chars().take(240).collect(),
+                            current_stage: "file_map_reduce".into(),
+                            verification_status: "pending".into(),
+                            critic_status: "pending".into(),
+                            created_at: Utc::now(),
+                            updated_at: Utc::now(),
+                        })
+                        .await;
+                    Some(pid)
+                } else {
+                    None
+                };
+                turn.harness_plan_id = plan_id;
+                for (step_idx, (filename, group_chunks)) in
+                    result.per_file_groups.iter().enumerate()
+                {
+                    if *self.cancel.borrow() {
+                        break;
+                    }
+                    let ranked_group: Vec<ContextText> =
+                        chunks::rank(&accepted.question, group_chunks.clone())
+                            .into_iter()
+                            .take(4)
+                            .map(|r| r.chunk)
+                            .collect();
+                    match self
+                        .runtime
+                        .thinking
+                        .summarize_file_chunk_batch(
+                            &accepted.model,
+                            &accepted.question,
+                            filename,
+                            &ranked_group,
+                            turn.token_budget.clone(),
+                            &self.events,
+                            self.cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok((summary, call)) => {
+                            map_calls.push(call);
+                            if !summary.trim().is_empty() {
+                                assembled_files.push(ContextText {
+                                    label: format!("File digest: {filename}"),
+                                    source: None,
+                                    text: summary.clone(),
+                                });
+                            }
+                            if let Some(pid) = plan_id {
+                                let _ = self
+                                    .runtime
+                                    .chats
+                                    .upsert_harness_subtask(
+                                        &crate::domain::models::harness::HarnessSubtaskRecord {
+                                            subtask_id: Uuid::now_v7(),
+                                            plan_id: pid,
+                                            step_order: step_idx as i32,
+                                            kind: "file_map".into(),
+                                            status: "completed".into(),
+                                            target_ref: filename.clone(),
+                                            summary: summary.chars().take(500).collect(),
+                                            attempts: 1,
+                                            last_error: None,
+                                            created_at: Utc::now(),
+                                            updated_at: Utc::now(),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(pid) = plan_id {
+                                let _ = self
+                                    .runtime
+                                    .chats
+                                    .upsert_harness_subtask(
+                                        &crate::domain::models::harness::HarnessSubtaskRecord {
+                                            subtask_id: Uuid::now_v7(),
+                                            plan_id: pid,
+                                            step_order: step_idx as i32,
+                                            kind: "file_map".into(),
+                                            status: "failed".into(),
+                                            target_ref: filename.clone(),
+                                            summary: String::new(),
+                                            attempts: 1,
+                                            last_error: Some(format!("{err:?}")),
+                                            created_at: Utc::now(),
+                                            updated_at: Utc::now(),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            assembled_files.extend(result.chunks);
+            turn.files = assembled_files;
             let mut value = StageValue::ok(turn);
-            value.output.notices = notices;
+            value.output.notices = result.notices;
+            value.output.calls.extend(map_calls);
             let accepted = value.output.data.accepted.clone().expect("accepted");
             if accepted.model.profile().uses_prism() && !accepted.images.is_empty() {
                 if *self.cancel.borrow() {
@@ -701,18 +1073,42 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
+            let recall_mode = match accepted.memory_scope {
+                crate::domain::models::settings::MemoryScope::Off => {
+                    crate::domain::services::recall::RecallMode::Off
+                }
+                crate::domain::models::settings::MemoryScope::Local => {
+                    crate::domain::services::recall::RecallMode::Local(accepted.ids.session_id)
+                }
+                crate::domain::models::settings::MemoryScope::Global => {
+                    crate::domain::services::recall::RecallMode::Global
+                }
+            };
             let recalled = self
                 .runtime
                 .recall
-                .gather(
+                .gather_scoped(
                     &turn.caller.storage_scope(),
                     &accepted.question,
-                    accepted.use_memory,
+                    recall_mode,
+                    accepted.explicit_global_memory,
+                    !accepted.history.is_empty(),
+                    usize::from(!accepted.temporary_files.is_empty()),
                     accepted.memory_topic.as_deref(),
                     &self.events,
                 )
                 .await;
-            turn.files = recalled.files;
+            if !recalled.files.is_empty() {
+                for file in recalled.files {
+                    if !turn
+                        .files
+                        .iter()
+                        .any(|f| f.label == file.label && f.source == file.source)
+                    {
+                        turn.files.push(file);
+                    }
+                }
+            }
             turn.memories = recalled.memories;
             turn.references = recalled.references;
             let mut notices = recalled.notices;
@@ -744,6 +1140,13 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
+            let auto_web = accepted.needs_web
+                || (accepted.effort == crate::domain::models::settings::EffortTier::High
+                    && turn.file_count == 0
+                    && !crate::domain::services::recall::is_self_contained_transform(
+                        &accepted.question,
+                        0,
+                    ));
             let result = self
                 .runtime
                 .web
@@ -751,7 +1154,7 @@ impl StageServices<Turn> for Run {
                     WebInput {
                         mode: accepted.web_mode,
                         question: &accepted.question,
-                        needs_web: accepted.needs_web,
+                        needs_web: auto_web,
                         model: &accepted.model,
                         images: vec![],
                     },
@@ -903,6 +1306,83 @@ impl StageServices<Turn> for Run {
                             turn.inspection = outcome.inspection.map(Arc::new);
                         }
                     }
+                    let mut critic_calls = vec![outcome.usage];
+                    if accepted.effort == crate::domain::models::settings::EffortTier::High
+                        && outcome.error.is_none()
+                        && !turn.answer.trim().is_empty()
+                        && !*self.cancel.borrow()
+                    {
+                        let critic_res = self
+                            .runtime
+                            .thinking
+                            .verify_clean_window(
+                                &accepted.model,
+                                &accepted.question,
+                                &context.texts,
+                                &turn.answer,
+                                turn.token_budget.clone(),
+                                &self.events,
+                                self.cancel.clone(),
+                            )
+                            .await;
+                        if let Ok((verdict, c_call)) = critic_res {
+                            critic_calls.push(c_call);
+                            let passed = verdict.trim().eq_ignore_ascii_case("PASS");
+                            let plan_id = turn.harness_plan_id.unwrap_or_else(Uuid::now_v7);
+                            if !accepted.temporary {
+                                let _ = self
+                                    .runtime
+                                    .chats
+                                    .upsert_harness_plan(
+                                        &crate::domain::models::harness::HarnessPlanRecord {
+                                            plan_id,
+                                            session_id: accepted.ids.session_id,
+                                            user_id: turn.caller.storage_scope().user_id,
+                                            effort: accepted.effort.as_str().into(),
+                                            status: "completed".into(),
+                                            goal: accepted.question.chars().take(240).collect(),
+                                            current_stage: "critic_verified".into(),
+                                            verification_status: if passed {
+                                                "passed".into()
+                                            } else {
+                                                "flagged".into()
+                                            },
+                                            critic_status: if passed {
+                                                "passed".into()
+                                            } else {
+                                                "flagged".into()
+                                            },
+                                            created_at: Utc::now(),
+                                            updated_at: Utc::now(),
+                                        },
+                                    )
+                                    .await;
+                                let _ = self
+                                    .runtime
+                                    .chats
+                                    .upsert_harness_subtask(
+                                        &crate::domain::models::harness::HarnessSubtaskRecord {
+                                            subtask_id: Uuid::now_v7(),
+                                            plan_id,
+                                            step_order: 99,
+                                            kind: "critic".into(),
+                                            status: if passed {
+                                                "completed".into()
+                                            } else {
+                                                "failed".into()
+                                            },
+                                            target_ref: accepted.ids.output_id.to_string(),
+                                            summary: verdict.chars().take(500).collect(),
+                                            attempts: 1,
+                                            last_error: if passed { None } else { Some(verdict) },
+                                            created_at: Utc::now(),
+                                            updated_at: Utc::now(),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
                     let mut value = StageValue::ok(turn);
                     if let Some(error) = outcome.error {
                         value.status = match (error, self.control.termination_reason()) {
@@ -910,7 +1390,7 @@ impl StageServices<Turn> for Run {
                             (error, _) => driver_status(error),
                         };
                     }
-                    value.output.calls = vec![outcome.usage];
+                    value.output.calls = critic_calls;
                     value
                 }
                 Err(error) => {
@@ -1208,8 +1688,8 @@ impl ChatRuntime {
                         .and_then(|t| t.context.as_ref())
                         .map(|c| c.texts.len() as u32)
                         .unwrap_or(0),
-                    files: 0,
-                    file_pages: 0,
+                    files: last.map(|t| t.file_count).unwrap_or(0),
+                    file_pages: last.map(|t| t.file_pages).unwrap_or(0),
                     audio_seconds: 0.0,
                 };
                 if runtime

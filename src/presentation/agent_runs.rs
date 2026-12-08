@@ -723,6 +723,8 @@ fn start_bound_child(
             use_memory: false,
             memory_topic: None,
             thinking: false,
+            effort: None,
+            memory_scope: None,
             persona_id: None,
             temporary: false,
         };
@@ -1786,6 +1788,8 @@ mod child_start_tests {
                     use_memory: false,
                     memory_topic: None,
                     thinking: false,
+                    effort: None,
+                    memory_scope: None,
                     persona_id: None,
                     temporary: false,
                 },

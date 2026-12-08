@@ -10,6 +10,8 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+pub const MAX_ATTACHMENTS: usize = 10;
+
 /// Keep Unicode characters intact. A word longer than the entire limit uses
 /// the character limit, since it has no earlier word boundary.
 pub fn title(config: &Config, text: &str, files: &[SessionFile]) -> String {
@@ -56,7 +58,7 @@ pub(crate) fn prepare(
             .iter()
             .zip(files)
             .any(|(id, file)| id.is_empty() || id != &file.file_id)
-        || files.len() > i32::MAX as usize
+        || files.len() > MAX_ATTACHMENTS
     {
         return Err(process_numbers::INVALID_DATA);
     }
@@ -196,6 +198,8 @@ mod profile_tests {
             use_memory: false,
             memory_topic: None,
             thinking: false,
+            effort: None,
+            memory_scope: None,
             continue_from: None,
             continuation: None,
         }
