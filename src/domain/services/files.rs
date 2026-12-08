@@ -26,6 +26,8 @@ pub struct FileProxy {
     pub config: Config,
 }
 const AUDIO_EXTENSIONS: [&str; 7] = ["opus", "ogg", "oga", "mp3", "wav", "m4a", "flac"];
+/// Video containers whose audio track ffmpeg can decode for Whisper.
+const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp"];
 const MAX_SELECTION_SPEC_BYTES: usize = 2000;
 const MAX_SELECTION_RANGES: usize = 100;
 const MAX_SELECTED_PDF_PAGES: u64 = 100;
@@ -35,6 +37,15 @@ pub(crate) fn is_audio(file: &DocumentFile) -> bool {
             .name
             .rsplit_once('.')
             .is_some_and(|(_, ext)| AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+/// Audio files and video containers: the spoken content is transcribed.
+pub(crate) fn is_media(file: &DocumentFile) -> bool {
+    is_audio(file)
+        || file.content_type.to_ascii_lowercase().starts_with("video/")
+        || file
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 fn lookup_error(error: GraphError) -> ProcessNumber {
     match error {
@@ -86,7 +97,7 @@ fn parse_selection(
                 || content_type
                     == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 || content_type.starts_with("image/")
-                || is_audio(file)
+                || is_media(file)
             {
                 Ok(Some(FileSelection::All))
             } else {
@@ -156,7 +167,7 @@ fn parse_selection(
             }
             Ok(Some(FileSelection::TextPassages(ranges)))
         }
-        "intervals" if is_audio(file) => {
+        "intervals" if is_media(file) => {
             let items: Vec<_> = spec
                 .strip_prefix("ms:")
                 .ok_or_else(invalid_selection)?
@@ -256,7 +267,6 @@ impl FileProxy {
         caller: &Caller,
         file: DocumentFile,
         temporary: bool,
-        require_readable: bool,
         selection_kind: Option<&str>,
         selection_spec: Option<&str>,
     ) -> Result<Upload, ProcessNumber> {
@@ -303,23 +313,25 @@ impl FileProxy {
         let mut text = String::new();
         match selection {
             None => {
-                // Preserve existing upload behavior for callers with no selection fields.
+                // A stored file must be readable by the model; fail loudly otherwise.
                 if !is_image {
-                    if is_audio(&file) {
+                    if is_media(&file) {
                         text = self
                             .transcriber
                             .transcribe(caller, &file.name, file.bytes.clone(), &events)
-                            .await
-                            .unwrap_or_default();
+                            .await?;
+                        if text.trim().is_empty() {
+                            return Err(process_numbers::AUDIO_NO_SPEECH);
+                        }
                     } else {
                         let extracted = self.extractor.extract(file.clone(), &events).await;
-                        if require_readable && let Some(error) = extracted.error {
+                        if let Some(error) = extracted.error {
                             return Err(error);
                         }
                         text = extracted.text();
                     }
                 }
-                if require_readable && !is_image && text.trim().is_empty() {
+                if !is_image && text.trim().is_empty() {
                     return Err(process_numbers::FILE_EXTRACTION);
                 }
                 if !text.is_empty() {
@@ -332,7 +344,7 @@ impl FileProxy {
             }
             Some(FileSelection::All) => {
                 if !is_image {
-                    if is_audio(&file) {
+                    if is_media(&file) {
                         text = self
                             .transcriber
                             .transcribe(caller, &file.name, file.bytes.clone(), &events)
@@ -436,7 +448,14 @@ impl FileProxy {
         &self,
         caller: &Caller,
         temp: &TemporaryFile,
-    ) -> Result<(crate::domain::models::chat_session::SessionFile, String, String), ProcessNumber> {
+    ) -> Result<
+        (
+            crate::domain::models::chat_session::SessionFile,
+            String,
+            String,
+        ),
+        ProcessNumber,
+    > {
         let joined_text = temp
             .pages
             .iter()
@@ -697,6 +716,34 @@ mod selection_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    fn file(name: &str, content_type: &str) -> DocumentFile {
+        DocumentFile {
+            name: name.into(),
+            content_type: content_type.into(),
+            bytes: std::sync::Arc::new(vec![]),
+        }
+    }
+
+    #[test]
+    fn video_containers_are_media_but_not_voice_audio() {
+        for (name, kind) in [
+            ("clip.MP4", "application/octet-stream"),
+            ("clip.bin", "video/quicktime"),
+            ("talk.webm", ""),
+            ("note.opus", "audio/opus"),
+        ] {
+            assert!(is_media(&file(name, kind)), "{name} {kind}");
+        }
+        assert!(!is_audio(&file("clip.mp4", "video/mp4")));
+        assert!(!is_media(&file("report.pdf", "application/pdf")));
+        assert!(!is_media(&file("table.csv", "text/csv")));
     }
 }
 
