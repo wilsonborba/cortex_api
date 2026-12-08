@@ -1449,6 +1449,7 @@ pub struct AgentRunService {
     pub max_budget_tokens: u32,
     active_child_tasks: ActiveChildTasks,
     active_child_budgets: ActiveChildBudgets,
+    remote_cli: Option<Arc<crate::domain::services::remote_cli::RemoteCliService>>,
 }
 impl AgentRunService {
     pub fn new(
@@ -1466,7 +1467,20 @@ impl AgentRunService {
             max_budget_tokens: max_budget_tokens.clamp(256, 65_536),
             active_child_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_child_budgets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            remote_cli: None,
         }
+    }
+
+    pub fn with_remote_cli(
+        mut self,
+        remote_cli: crate::domain::services::remote_cli::RemoteCliService,
+    ) -> Self {
+        self.remote_cli = Some(Arc::new(remote_cli));
+        self
+    }
+
+    pub fn remote_cli(&self) -> Option<&crate::domain::services::remote_cli::RemoteCliService> {
+        self.remote_cli.as_deref()
     }
 
     pub fn register_child_task(
