@@ -419,6 +419,7 @@ mod tests {
                     call_id: result.call_id,
                     name: result.name,
                     arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         assert!(control.submit_tool_if_active(result.clone()));
@@ -453,7 +454,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -495,7 +497,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         assert!(
@@ -555,7 +558,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -596,7 +600,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -678,6 +683,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let mut waiter = control
@@ -734,6 +740,7 @@ mod tests {
                     call_id,
                     name: ToolName::RunCommand,
                     arguments: serde_json::json!({"command":"echo hi"}),
+                    reason: None,
                 })
         );
         let waiter = control
@@ -798,6 +805,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"src/lib.rs"}),
+                    reason: None,
                 })
         );
         let waiter = control
@@ -851,6 +859,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"README.md","start_line":1,"end_line":2}),
+                    reason: None,
                 })
         );
         assert!(control.mark_tool_progress(call_id));
@@ -877,6 +886,7 @@ mod tests {
                     call_id: next_call,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"README.md","start_line":3,"end_line":4}),
+                    reason: None,
                 })
         );
         control.request_cancel();

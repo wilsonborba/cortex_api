@@ -788,6 +788,7 @@ mod tests {
                 call_id: uuid::Uuid::new_v4(),
                 name: parsed.name,
                 arguments: parsed.arguments,
+                reason: None,
             }
         };
 
