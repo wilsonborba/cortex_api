@@ -19,6 +19,41 @@ use crate::{
 };
 use std::{collections::HashSet, sync::Arc};
 
+/// Determines how Hippocampus search is constrained for one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallMode {
+    Off,
+    Local(uuid::Uuid),
+    Global,
+}
+
+/// Returns true for short, self-contained transforms (for example translations
+/// or formatting requests) that should skip noisy cross-chat memory lookup
+/// unless global scope was explicitly forced by the user.
+pub fn is_self_contained_transform(question: &str, session_file_count: usize) -> bool {
+    let trimmed = question.trim();
+    if trimmed.is_empty() || session_file_count > 0 || trimmed.chars().count() > 280 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let transform_cue = lower.starts_with("translate ")
+        || lower.starts_with("translate:")
+        || lower.contains("translate to ")
+        || lower.contains("translate into ")
+        || lower.starts_with("rewrite ")
+        || lower.starts_with("paraphrase ")
+        || lower.starts_with("proofread ")
+        || lower.starts_with("fix grammar")
+        || lower.starts_with("format this");
+    let memory_cue = lower.contains("remember")
+        || lower.contains("last time")
+        || lower.contains("earlier conversation")
+        || lower.contains("other chat")
+        || lower.contains("previous chat")
+        || lower.contains("my file");
+    transform_cue && !memory_cue
+}
+
 #[derive(Clone)]
 pub struct MemoryRecall {
     client: Hippocampus,
@@ -41,17 +76,52 @@ impl MemoryRecall {
         topic: Option<&str>,
         events: &EventSink,
     ) -> Recalled {
+        let mode = if use_memory {
+            RecallMode::Global
+        } else {
+            RecallMode::Off
+        };
+        self.gather_scoped(scope, question, mode, false, true, 0, topic, events)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gather_scoped(
+        &self,
+        scope: &AppUser,
+        question: &str,
+        mode: RecallMode,
+        explicit_global: bool,
+        has_prior_history: bool,
+        session_file_count: usize,
+        topic: Option<&str>,
+        events: &EventSink,
+    ) -> Recalled {
         let mut result = Recalled::default();
-        if !use_memory {
-            return result;
-        }
+        let session_filter = match mode {
+            RecallMode::Off => return result,
+            RecallMode::Local(_) if !has_prior_history => return result,
+            RecallMode::Local(session_id) => Some(session_id.to_string()),
+            RecallMode::Global => {
+                if !explicit_global && is_self_contained_transform(question, session_file_count) {
+                    return result;
+                }
+                None
+            }
+        };
         events.send(NativeEvent::Step(StepProgress::new(
             StageName::Gather,
             StepName::MemorySearch,
         )));
         let memories = match self
             .client
-            .search(scope, question, topic, self.config.memory_context_count)
+            .search_scoped(
+                scope,
+                question,
+                topic,
+                session_filter.as_deref(),
+                self.config.memory_context_count,
+            )
             .await
         {
             Ok(memories) => memories,

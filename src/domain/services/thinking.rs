@@ -597,6 +597,202 @@ impl Thinking {
         Ok((outcome.text, outcome.usage))
     }
 
+    /// Summarize a bounded batch of chunks from a single file for medium/high
+    /// multi-file map-reduce without overflowing the local context budget (#148).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn summarize_file_chunk_batch(
+        &self,
+        model: &OutputModel,
+        question: &str,
+        filename: &str,
+        chunks: &[ContextText],
+        budget: Option<Arc<TokenBudget>>,
+        events: &EventSink,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(String, ModelCall), DriverError> {
+        if chunks.is_empty() || *cancel.borrow() {
+            return Err(if *cancel.borrow() {
+                DriverError::Cancelled
+            } else {
+                DriverError::InvalidInput
+            });
+        }
+        let system = "Extract only facts, figures, names, and exact quotes from the provided file excerpts that help answer the user's question. Be concise and state if nothing in the excerpts answers the question.".to_owned();
+        let context_limit = model
+            .context_tokens(&self.config)
+            .min(self.config.model_context_tokens);
+        let mut selected = chunks.to_vec();
+        let mut prompt = format!(
+            "Question: {question}\nFile: {filename}\nExcerpts:\n{}",
+            encode(self.config.context_format, &selected)
+        );
+        let mut prompt_tokens = self
+            .config
+            .estimate_tokens(&prompt)
+            .saturating_add(self.config.estimate_tokens(&system))
+            .saturating_add(self.config.chat_template_token_reserve);
+        while prompt_tokens.saturating_add(128) > context_limit && selected.len() > 1 {
+            selected.pop();
+            prompt = format!(
+                "Question: {question}\nFile: {filename}\nExcerpts:\n{}",
+                encode(self.config.context_format, &selected)
+            );
+            prompt_tokens = self
+                .config
+                .estimate_tokens(&prompt)
+                .saturating_add(self.config.estimate_tokens(&system))
+                .saturating_add(self.config.chat_template_token_reserve);
+        }
+        let remaining = budget.as_ref().map_or(u64::MAX, |b| b.remaining());
+        let min_out = u64::from(self.config.thinking_output_tokens).min(64);
+        if prompt_tokens.saturating_add(min_out) > context_limit
+            || remaining < prompt_tokens.saturating_add(min_out)
+        {
+            return Err(DriverError::InvalidInput);
+        }
+        let max_tokens = u64::from(self.config.thinking_output_tokens)
+            .min(model.max_output_tokens(&self.config))
+            .min(context_limit.saturating_sub(prompt_tokens))
+            .min(remaining.saturating_sub(prompt_tokens));
+        let context = AssembledContext {
+            question: question.to_owned(),
+            system: system.clone(),
+            prompt: prompt.clone(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: prompt_tokens,
+            reserved_output_tokens: max_tokens,
+            reserved_notes_tokens: 0,
+        };
+        let call_input = CallInput {
+            role: "file_map_worker".into(),
+            system,
+            prompt,
+            images: vec![],
+            temperature: self.config.query_temperature,
+            max_tokens: max_tokens.min(u64::from(u32::MAX)) as u32,
+            context_tokens: context_limit.min(remaining).min(u64::from(u32::MAX)) as u32,
+            prefix: None,
+            allow_tools: false,
+            tool_history: vec![],
+        };
+        let input = ThinkingInput {
+            model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: false,
+            budget,
+        };
+        let outcome = self
+            .call(&input, call_input, CallStreamRole::Queries, events, cancel)
+            .await?;
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
+        Ok((outcome.text, outcome.usage))
+    }
+
+    /// Clean-window independent critic pass for high-effort runs (#148).
+    /// Receives only question, grounded evidence excerpts, and the draft answer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_clean_window(
+        &self,
+        model: &OutputModel,
+        question: &str,
+        evidence: &[ContextText],
+        draft: &str,
+        budget: Option<Arc<TokenBudget>>,
+        events: &EventSink,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(String, ModelCall), DriverError> {
+        if draft.trim().is_empty() || *cancel.borrow() {
+            return Err(if *cancel.borrow() {
+                DriverError::Cancelled
+            } else {
+                DriverError::InvalidInput
+            });
+        }
+        let system = "You are an independent verifier. Compare the Draft Answer against the Question and Evidence. If every claim aligns with Evidence or states clearly what is missing, reply exactly PASS. Otherwise reply with a concise bulleted list of corrections grounded strictly in Evidence.".to_owned();
+        let context_limit = model
+            .context_tokens(&self.config)
+            .min(self.config.model_context_tokens);
+        let mut ev = evidence.to_vec();
+        let build_prompt = |ev: &[ContextText]| {
+            format!(
+                "Question: {question}\nEvidence:\n{}\n\nDraft Answer:\n{draft}",
+                encode(self.config.context_format, ev)
+            )
+        };
+        let mut prompt = build_prompt(&ev);
+        let mut prompt_tokens = self
+            .config
+            .estimate_tokens(&prompt)
+            .saturating_add(self.config.estimate_tokens(&system))
+            .saturating_add(self.config.chat_template_token_reserve);
+        while prompt_tokens.saturating_add(128) > context_limit && !ev.is_empty() {
+            ev.pop();
+            prompt = build_prompt(&ev);
+            prompt_tokens = self
+                .config
+                .estimate_tokens(&prompt)
+                .saturating_add(self.config.estimate_tokens(&system))
+                .saturating_add(self.config.chat_template_token_reserve);
+        }
+        let remaining = budget.as_ref().map_or(u64::MAX, |b| b.remaining());
+        let min_out = u64::from(self.config.thinking_output_tokens).min(64);
+        if prompt_tokens.saturating_add(min_out) > context_limit
+            || remaining < prompt_tokens.saturating_add(min_out)
+        {
+            return Err(DriverError::InvalidInput);
+        }
+        let max_tokens = u64::from(self.config.thinking_output_tokens)
+            .min(model.max_output_tokens(&self.config))
+            .min(context_limit.saturating_sub(prompt_tokens))
+            .min(remaining.saturating_sub(prompt_tokens));
+        let context = AssembledContext {
+            question: question.to_owned(),
+            system: system.clone(),
+            prompt: prompt.clone(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: prompt_tokens,
+            reserved_output_tokens: max_tokens,
+            reserved_notes_tokens: 0,
+        };
+        let call_input = CallInput {
+            role: "critic_verify".into(),
+            system,
+            prompt,
+            images: vec![],
+            temperature: 0.0,
+            max_tokens: max_tokens.min(u64::from(u32::MAX)) as u32,
+            context_tokens: context_limit.min(remaining).min(u64::from(u32::MAX)) as u32,
+            prefix: None,
+            allow_tools: false,
+            tool_history: vec![],
+        };
+        let input = ThinkingInput {
+            model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: false,
+            budget,
+        };
+        let outcome = self
+            .call(&input, call_input, CallStreamRole::Queries, events, cancel)
+            .await?;
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
+        Ok((outcome.text, outcome.usage))
+    }
+
     pub async fn think(
         &self,
         input: &ThinkingInput<'_>,

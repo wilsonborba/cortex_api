@@ -504,6 +504,28 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         platform: &'a str,
         phone_control: bool,
         now_ms: u64,
+        session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        self.register_with_workspace(
+            owner_user,
+            device_name,
+            platform,
+            "",
+            phone_control,
+            now_ms,
+            session_ttl_ms,
+        )
+    }
+
+    fn register_with_workspace<'a>(
+        &'a self,
+        owner_user: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        workspace_path: &'a str,
+        phone_control: bool,
+        now_ms: u64,
         _session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
     {
@@ -512,14 +534,15 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             let now = ts_from_ms(now_ms);
             sqlx::query(
                 "INSERT INTO remote_cli_sessions (
-                    session_id, owner_user, device_name, platform, phone_control, cli_connected,
+                    session_id, owner_user, device_name, platform, workspace_path, phone_control, cli_connected,
                     last_seen_at, last_disconnect_at, next_cli_seq, next_ctrl_seq, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $5, $6, NULL, 0, 0, $6)",
+                ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, NULL, 0, 0, $7)",
             )
             .bind(session_id)
             .bind(owner_user)
             .bind(device_name)
             .bind(platform)
+            .bind(workspace_path)
             .bind(phone_control)
             .bind(now)
             .execute(&self.pool)
@@ -530,6 +553,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 session_id: session_id.to_string(),
                 device_name: device_name.to_string(),
                 platform: platform.to_string(),
+                workspace_path: workspace_path.to_string(),
                 last_seen_ms: now_ms,
                 phone_control,
                 cli_connected: phone_control,
@@ -554,7 +578,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                 .await
                 .map_err(|_| RemoteCliError::Unavailable)?;
             let row = sqlx::query(
-                "SELECT owner_user, device_name, platform, phone_control, cli_connected,
+                "SELECT owner_user, device_name, platform, workspace_path, phone_control, cli_connected,
                         last_seen_at, last_disconnect_at, chat_session_id
                  FROM remote_cli_sessions WHERE session_id = $1 FOR UPDATE",
             )
@@ -587,6 +611,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                     .map_err(|_| RemoteCliError::Unavailable)?,
                 platform: row
                     .try_get("platform")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                workspace_path: row
+                    .try_get("workspace_path")
                     .map_err(|_| RemoteCliError::Unavailable)?,
                 phone_control: row
                     .try_get("phone_control")
@@ -642,7 +669,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
         Box::pin(async move {
             let cutoff = ts_from_ms(now_ms.saturating_sub(session_ttl_ms.max(1)));
             let rows = sqlx::query(
-                "SELECT session_id, device_name, platform, phone_control, cli_connected, last_seen_at, last_disconnect_at, chat_session_id
+                "SELECT session_id, device_name, platform, workspace_path, phone_control, cli_connected, last_seen_at, last_disconnect_at, chat_session_id
                  FROM remote_cli_sessions
                  WHERE owner_user = $1 AND phone_control = true AND last_seen_at > $2
                  ORDER BY last_seen_at DESC, session_id DESC",
@@ -671,6 +698,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                         .map_err(|_| RemoteCliError::Unavailable)?,
                     platform: row
                         .try_get("platform")
+                        .map_err(|_| RemoteCliError::Unavailable)?,
+                    workspace_path: row
+                        .try_get("workspace_path")
                         .map_err(|_| RemoteCliError::Unavailable)?,
                     phone_control: row
                         .try_get("phone_control")
@@ -824,7 +854,7 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .map_err(|_| RemoteCliError::Unavailable)?;
 
             let row = sqlx::query(
-                "SELECT session_id, device_name, platform, phone_control, cli_connected,
+                "SELECT session_id, device_name, platform, workspace_path, phone_control, cli_connected,
                         last_seen_at, last_disconnect_at, chat_session_id
                  FROM remote_cli_sessions WHERE session_id = $1",
             )
@@ -846,6 +876,9 @@ impl RemoteCliStore for PostgresRemoteCliStore {
                     .map_err(|_| RemoteCliError::Unavailable)?,
                 platform: row
                     .try_get("platform")
+                    .map_err(|_| RemoteCliError::Unavailable)?,
+                workspace_path: row
+                    .try_get("workspace_path")
                     .map_err(|_| RemoteCliError::Unavailable)?,
                 last_seen_ms: ms_from_ts(last_seen),
                 phone_control: row

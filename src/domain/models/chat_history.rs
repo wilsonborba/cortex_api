@@ -67,6 +67,16 @@ pub struct ChatWithMemory {
     #[serde(flatten)]
     pub chat: Chat,
     pub memory_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_scope_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_override: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_web_override: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_mode_override: Option<String>,
 }
 #[derive(Serialize)]
 pub struct AttachmentRef {

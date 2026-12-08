@@ -24,8 +24,13 @@ use serde_json::json;
 use std::sync::Arc;
 pub fn router(state: FileProxy) -> Router {
     let limit = state.config.file_bytes + state.config.file_form_overhead;
+    let batch_limit = crate::domain::services::chat_session::MAX_ATTACHMENTS * limit;
     Router::new()
         .route("/files", post(upload).layer(DefaultBodyLimit::max(limit)))
+        .route(
+            "/files/batch",
+            post(upload_batch).layer(DefaultBodyLimit::max(batch_limit)),
+        )
         .route(
             "/voice/transcriptions",
             post(transcribe).layer(DefaultBodyLimit::max(limit)),
@@ -162,6 +167,91 @@ async fn upload(
         }
         Err(process) => Err(response::error(status(process), process)),
     }
+}
+
+/// Batch upload up to MAX_ATTACHMENTS (10) files in one request (#147).
+async fn upload_batch(
+    State(state): State<FileProxy>,
+    context: CallerContext,
+    form: Result<Multipart, MultipartRejection>,
+) -> Result<Response, Response> {
+    let mut form = form.map_err(|_| invalid())?;
+    let mut files = Vec::new();
+    let mut app_id = None;
+    let mut temporary = false;
+    while let Some(field) = form.next_field().await.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
+        } else {
+            invalid()
+        }
+    })? {
+        match field.name().unwrap_or_default() {
+            "file" | "files" => {
+                if files.len() >= crate::domain::services::chat_session::MAX_ATTACHMENTS {
+                    return Err(invalid());
+                }
+                let name = field.file_name().unwrap_or("upload.bin").to_owned();
+                let content_type = field
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let bytes = field.bytes().await.map_err(|e| {
+                    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        response::error(StatusCode::PAYLOAD_TOO_LARGE, process_numbers::FILE_SIZE)
+                    } else {
+                        invalid()
+                    }
+                })?;
+                files.push(DocumentFile {
+                    name,
+                    content_type,
+                    bytes: Arc::new(bytes.to_vec()),
+                });
+            }
+            "app_id" if app_id.is_none() => {
+                app_id = Some(field.text().await.map_err(|_| invalid())?)
+            }
+            "temporary" => {
+                temporary = match field.text().await.map_err(|_| invalid())?.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let Some(app_id) = app_id else {
+        return Err(invalid());
+    };
+    if files.is_empty() {
+        return Err(invalid());
+    }
+    let caller = context
+        .for_app(&app_id, true)
+        .map_err(IntoResponse::into_response)?;
+    let mut file_ids = Vec::with_capacity(files.len());
+    for file in files {
+        match state
+            .upload(&caller, file, temporary, false, None, None)
+            .await
+        {
+            Ok(Upload::Saved(file_id)) => file_ids.push(file_id),
+            Ok(Upload::NotSaved) => {
+                return Err(response::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    process_numbers::FILE_NOT_SAVED,
+                ));
+            }
+            Err(process) => return Err(response::error(status(process), process)),
+        }
+    }
+    Ok((
+        StatusCode::CREATED,
+        Envelope::new("Files saved", json!({"file_ids": file_ids})),
+    )
+        .into_response())
 }
 /// Transcribe an audio upload without creating a file or memory record.
 /// The owned task deliberately outlives this request future: dropping the HTTP

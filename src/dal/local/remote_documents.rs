@@ -10,6 +10,8 @@ use uuid::Uuid;
 type Error = RemoteCliError;
 const SCHEMA: &str = "remote_event";
 const VERSION: i32 = 1;
+pub const SCHEMA_FILE_ARTIFACTS: &str = "file_artifacts";
+pub const VERSION_FILE_ARTIFACTS: i32 = 1;
 #[derive(Clone)]
 pub struct RemoteDocuments {
     couch: RunStore,
@@ -57,6 +59,75 @@ impl RemoteDocuments {
         read_validated_document(&self.couch, SCHEMA, VERSION, id, version)
             .await
             .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn upsert_chat_file_artifact(
+        &self,
+        pool: &PgPool,
+        session_id: Uuid,
+        file_id: &str,
+        payload: &Value,
+    ) -> Result<(), Error> {
+        let id = Self::reserve(pool).await?;
+        let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+        validate_and_store_document(
+            &self.couch,
+            &mut tx,
+            "remote_document_cleanup",
+            SCHEMA_FILE_ARTIFACTS,
+            VERSION_FILE_ARTIFACTS,
+            id,
+            payload,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO chat_file_artifact_links (document_id, session_id, file_id, schema_name, schema_version, updated_at)
+             VALUES ($1, $2, $3, $4, $5, now())
+             ON CONFLICT (session_id, file_id)
+             DO UPDATE SET document_id = EXCLUDED.document_id, updated_at = now()",
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(file_id)
+        .bind(SCHEMA_FILE_ARTIFACTS)
+        .bind(VERSION_FILE_ARTIFACTS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        tx.commit().await.map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    pub async fn read_chat_file_artifact(
+        &self,
+        pool: &PgPool,
+        session_id: Uuid,
+        file_id: &str,
+    ) -> Result<Option<Value>, Error> {
+        let row: Option<(Uuid, i32)> = sqlx::query_as(
+            "SELECT document_id, schema_version
+             FROM chat_file_artifact_links
+             WHERE session_id = $1 AND file_id = $2",
+        )
+        .bind(session_id)
+        .bind(file_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        let Some((doc_id, version)) = row else {
+            return Ok(None);
+        };
+        read_validated_document(
+            &self.couch,
+            SCHEMA_FILE_ARTIFACTS,
+            VERSION_FILE_ARTIFACTS,
+            doc_id,
+            version,
+        )
+        .await
+        .map(Some)
+        .map_err(|_| Error::Unavailable)
     }
     pub async fn clean(&self, pool: &PgPool) -> Result<(), Error> {
         for _ in 0..64 {
