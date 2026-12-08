@@ -1013,24 +1013,31 @@ async fn live_pending(
 fn action_display(
     name: crate::domain::models::tools::ToolName,
     args: &Value,
+    reason: Option<&str>,
 ) -> Option<(String, String)> {
-    match name {
+    let (kind, mut display) = match name {
         crate::domain::models::tools::ToolName::RunCommand => {
             let cwd = args.get("cwd")?;
             let argv = args.get("argv")?;
-            Some(("command".into(), format!("cwd: {}\ncommand: {}", cwd, argv)))
+            ("command", format!("cwd: {}\ncommand: {}", cwd, argv))
         }
         crate::domain::models::tools::ToolName::ReplaceFileContent => {
             let path = args.get("path")?;
             let find = args.get("find")?;
             let replace = args.get("replace")?;
-            Some((
-                "file_change".into(),
+            (
+                "file_change",
                 format!("path: {path}\ndiff: replace {find} with {replace}"),
-            ))
+            )
         }
-        _ => None,
+        _ => return None,
+    };
+    // The approval card on the CLI and on the phone shows why (Cortex 1.7).
+    if let Some(reason) = reason {
+        display.push_str("\nreason: ");
+        display.push_str(reason);
     }
+    Some((kind.into(), display))
 }
 
 fn map_remote_error(error: RemoteCliError) -> Response {
@@ -1070,7 +1077,9 @@ async fn create_output_action(
     if pending.call_id != body.call_id {
         return map_error(ChildRunError::Conflict);
     }
-    let Some((action_kind, display)) = action_display(pending.name, &pending.arguments) else {
+    let Some((action_kind, display)) =
+        action_display(pending.name, &pending.arguments, pending.reason.as_deref())
+    else {
         return map_error(ChildRunError::Conflict);
     };
     if display.len() > 64_000 {
