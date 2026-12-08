@@ -106,6 +106,7 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
         call_id,
         name: ToolName::RunCommand,
         arguments: json!({"cwd":".","argv":["echo","ok"]}),
+        reason: None,
     }));
     let mut progress = control.progress_receiver();
     assert!(!control.mark_progress(Uuid::now_v7()));
@@ -140,4 +141,58 @@ async fn tool_result_requires_matching_pending_call_and_first_result_wins() {
     let received = rx.recv().await.unwrap();
     assert!(matches!(received.payload, ToolResultPayload::Output(output) if output == "finished"));
     assert!(!control.mark_progress(call_id));
+}
+
+#[test]
+fn action_reason_is_kept_out_of_the_arguments_and_the_digest() {
+    let plain = json!({"cwd":".","argv":["ls","-la"]});
+    let mut with_reason = plain.clone();
+    with_reason["reason"] = json!("  List the files to find the build script.  ");
+    let request = ToolRequest::from_provider("run_command", with_reason).unwrap();
+    assert_eq!(request.arguments, plain, "the CLI contract must not change");
+    assert_eq!(
+        request.reason.as_deref(),
+        Some("List the files to find the build script.")
+    );
+    assert_eq!(
+        cortex_api::domain::models::tools::action_digest(
+            request.call_id,
+            request.name,
+            &request.arguments
+        ),
+        cortex_api::domain::models::tools::action_digest(request.call_id, request.name, &plain),
+    );
+    let serialized = serde_json::to_value(&request).unwrap();
+    assert!(
+        serialized.get("reason").is_none(),
+        "the CLI must not receive a new field"
+    );
+
+    let edit = ToolRequest::from_provider(
+        "replace_file_content",
+        json!({"path":"a.txt","find":"a","replace":"b","reason":"Fix the typo."}),
+    )
+    .unwrap();
+    assert_eq!(edit.reason.as_deref(), Some("Fix the typo."));
+    assert!(edit.arguments.get("reason").is_none());
+
+    let blank = ToolRequest::from_provider(
+        "run_command",
+        json!({"cwd":".","argv":["ls"],"reason":"  "}),
+    )
+    .unwrap();
+    assert_eq!(blank.reason, None);
+    for bad in [json!(42), json!("x".repeat(301)), json!("two\nlines")] {
+        assert!(
+            ToolRequest::from_provider(
+                "run_command",
+                json!({"cwd":".","argv":["ls"],"reason":bad})
+            )
+            .is_err()
+        );
+    }
+    // Only actions that need approval take a reason.
+    assert!(
+        ToolRequest::from_provider("view_file", json!({"path":"a.txt","reason":"why"})).is_err()
+    );
 }
