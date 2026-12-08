@@ -77,6 +77,7 @@ async fn measure_8192_context_through_the_real_queue() {
             context_tokens: config.model_context_tokens as u32,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         };
         let result = tokio::time::timeout(

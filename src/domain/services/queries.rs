@@ -144,6 +144,7 @@ impl QueryRewriter {
                         .min(u32::MAX as u64) as u32,
                     prefix: None,
                     allow_tools: false,
+                    allow_decisions: false,
                     tool_history: vec![],
                 },
                 tx,

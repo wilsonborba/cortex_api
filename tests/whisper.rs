@@ -375,6 +375,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
             context_tokens: 8192,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
             tool_history: vec![],
         };
         let t1_call = whisper_test_router_call(&router, &t1_output, t1_input, "T1 setup").await;
@@ -514,6 +515,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
                 context_tokens: 8192,
                 prefix: None,
                 allow_tools: false,
+                allow_decisions: false,
                 tool_history: vec![],
             },
             "T0 recovery",
