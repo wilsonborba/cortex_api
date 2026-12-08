@@ -105,6 +105,55 @@ fn files_first_share_eight_chunks_and_three_per_page() {
     assert_eq!(result.texts.last().unwrap().label, "file1");
 }
 #[test]
+fn web_texts_keep_half_of_the_slots_when_earlier_files_fill_the_chat() {
+    let config = Config::default();
+    // A chat with six earlier files at high effort: one manifest, six file
+    // digests and six file chunks, all on different pages.
+    let files: Vec<_> = (0..13)
+        .map(|i| text(&format!("file{i}"), &format!("file:{i}"), "short"))
+        .collect();
+    let count = |result: &AssembledContext, prefix: &str| {
+        result
+            .texts
+            .iter()
+            .filter(|t| t.label.starts_with(prefix))
+            .count()
+    };
+
+    // Three pages read: all three reach the model, files take the rest.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..3)
+        .map(|i| text(&format!("web{i}"), &format!("https://page{i}"), "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (5, 3));
+
+    // Many pages read: web texts keep half of the eight slots.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..7)
+        .map(|i| text(&format!("web{i}"), &format!("https://page{i}"), "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (4, 4));
+
+    // Seven texts from one page count as three, so files keep five slots.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..7)
+        .map(|i| text(&format!("web{i}"), "https://page", "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (5, 3));
+
+    // No web text: files keep all eight slots.
+    let mut data = input();
+    data.files = files;
+    let result = assemble(&config, data).unwrap();
+    assert_eq!(count(&result, "file"), 8);
+}
+#[test]
 fn oversized_sources_never_overflow_and_history_is_whole() {
     for format in [
         ContextFormat::Json,

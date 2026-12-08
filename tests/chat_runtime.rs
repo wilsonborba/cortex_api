@@ -3880,3 +3880,99 @@ async fn first_stream_event_carries_ids_and_cancels_before_done() {
         .await
         .unwrap();
 }
+#[tokio::test]
+#[ignore = "requires cortex_api_test and approved Valkey; unique temporary schema and UUID keys"]
+async fn a_web_page_left_out_of_the_context_is_not_a_source() {
+    dotenvy::dotenv().ok();
+    let Some((_, cache)) = RedisCache::from_test_environment() else {
+        eprintln!("Skipping: CORTEX_TEST_REDIS_URL is not set");
+        return;
+    };
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_sources_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let (_, address) = remote().await;
+    let page = format!("{address}/research");
+    let sources = |output: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT url FROM chat_output_sources WHERE output_id=$1 ORDER BY position",
+            )
+            .bind(output)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // One context slot: the file of the chat takes it, the page text stays out.
+    let model = Arc::new(Model::default());
+    let rt = runtime_with_config(
+        pool.clone(),
+        cache.clone(),
+        &address,
+        model.clone(),
+        Config {
+            hippocampus_url: address.clone(),
+            context_chunk_count: 1,
+            ..Default::default()
+        },
+    );
+    let (status, text) = call(
+        &rt,
+        "/chats",
+        Some("alice"),
+        json!({"app_id":"cortex","text":format!("What is the sample value? Read {page}"),"file_ids":["r-a"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let output: Uuid = body["data"]["output_id"].as_str().unwrap().parse().unwrap();
+    let prompt = model.prompts.lock().unwrap()[0].clone();
+    assert!(!prompt.contains("river 19"), "{prompt}");
+    assert_eq!(sources(output).await, Vec::<String>::new());
+
+    // Default slots: the page text reaches the model and the page is a source.
+    let model = Arc::new(Model::default());
+    let rt = runtime_with_config(
+        pool.clone(),
+        cache,
+        &address,
+        model.clone(),
+        Config {
+            hippocampus_url: address.clone(),
+            ..Default::default()
+        },
+    );
+    let (status, text) = call(
+        &rt,
+        "/chats",
+        Some("alice"),
+        json!({"app_id":"cortex","text":format!("What is the sample value? Read {page}"),"file_ids":["r-a"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let output: Uuid = body["data"]["output_id"].as_str().unwrap().parse().unwrap();
+    let prompt = model.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("river 19"), "{prompt}");
+    assert_eq!(sources(output).await, vec![page]);
+    drop(pool);
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
