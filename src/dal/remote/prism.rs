@@ -451,6 +451,7 @@ impl Prism {
                     model: alias.into(),
                 });
                 if let Err(err) = supervisor.ensure(&self.config, profile, &mut cancel).await {
+                    tracing::warn!(?err, role = %input.role, "Prism runtime did not start for the model request");
                     activity.mark_handled();
                     return Err(err);
                 }
@@ -485,6 +486,7 @@ impl Prism {
             .await
             .unwrap_or(Err(DriverError::Ollama));
             if let Err(error) = ready {
+                tracing::warn!(?error, role = %input.role, "Prism was not ready for the model request");
                 activity.mark_handled();
                 if let Some(supervisor) = &self.supervisor {
                     stop_owned_runtime(&self.idle, supervisor, None).await?;
@@ -530,6 +532,12 @@ impl Prism {
                         .iter()
                         .any(|w| error.contains(w));
                     if !request_probabilities || !unsupported_logprobs {
+                        tracing::warn!(
+                            status = status.as_u16(),
+                            role = %input.role,
+                            error = %error.chars().take(300).collect::<String>(),
+                            "Prism refused the model request"
+                        );
                         return Err(DriverError::Ollama);
                     }
                     request_probabilities = false;
@@ -779,6 +787,7 @@ impl Prism {
             } = match generated_result {
                 Ok(generated) => generated,
                 Err(error) => {
+                    tracing::warn!(?error, role = %input.role, "Prism model request failed");
                     activity.mark_handled();
                     if let Some(supervisor) = &self.supervisor {
                         stop_owned_runtime(&self.idle, supervisor, None).await?;
@@ -929,14 +938,24 @@ async fn readiness_json(
         _ = cancelled(cancel) => return Err(DriverError::Cancelled),
         response = client.get(url).send() => match response {
             Ok(response) => response,
-            Err(error) if error.is_connect() || error.is_timeout() => return Ok(None),
-            Err(_) => return Err(DriverError::Ollama),
+            // Refused, timed out or closed without a response: the runtime
+            // is starting or stopping, so it is not ready yet. The caller
+            // retries within its readiness limit and checks the unit each time.
+            Err(error) if !error.is_builder() => return Ok(None),
+            Err(_) => {
+                tracing::warn!("Prism readiness failed: the status request failed");
+                return Err(DriverError::Ollama);
+            }
         },
     };
     if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return Ok(None);
     }
     if !response.status().is_success() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            "Prism readiness failed: the status request was refused"
+        );
         return Err(DriverError::Ollama);
     }
     read_limited_json(response, 64 * 1024, cancel)
@@ -960,6 +979,7 @@ async fn wait_for_ready(
         if let Some(supervisor) = supervisor
             && !supervisor.is_running(profile).await?
         {
+            tracing::warn!("Prism readiness failed: the supervised runtime is not running");
             return Err(DriverError::Ollama);
         }
         let Some(props) = readiness_json(client, format!("{base}/props"), cancel).await? else {
@@ -971,6 +991,7 @@ async fn wait_for_ready(
         };
         let model_path = props.get("model_path").and_then(Value::as_str);
         if !model_path.is_some_and(|path| path.ends_with(expected_file)) {
+            tracing::warn!("Prism readiness failed: another model file is loaded");
             return Err(DriverError::Ollama);
         }
         let context_ready = props
@@ -1007,11 +1028,13 @@ async fn wait_for_ready(
             .iter()
             .any(|model| model.get("id").and_then(Value::as_str) == Some(expected_alias))
         {
+            tracing::warn!("Prism readiness failed: the model alias is missing");
             return Err(DriverError::Ollama);
         }
         if let Some(supervisor) = supervisor
             && !supervisor.is_running(profile).await?
         {
+            tracing::warn!("Prism readiness failed: the supervised runtime is not running");
             return Err(DriverError::Ollama);
         }
         return Ok(());
@@ -1498,6 +1521,29 @@ mod tests {
             result.unwrap().unwrap()["model_path"],
             "/weights/bonsai25-official-PTQ1_0-mtp.gguf"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_retries_a_status_request_that_a_stopping_runtime_closed() {
+        // Prism stops when idle and starts again on demand. A status request
+        // on a connection that the old process closes gets no response; that
+        // is "not ready yet", not a failed model call (1012).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = request(&mut stream).await;
+            drop(stream);
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let result = readiness_json(&client, format!("{base}/props"), &mut cancel).await;
+        assert!(matches!(result, Ok(None)), "{result:?}");
         server.await.unwrap();
     }
 
