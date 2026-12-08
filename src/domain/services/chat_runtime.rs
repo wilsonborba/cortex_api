@@ -1230,6 +1230,18 @@ impl StageServices<Turn> for Run {
                 self.events.send(NativeEvent::Memories(used.clone()));
             }
             turn.used_memories = used;
+            // Web pages follow the same rule: only a page whose text is in the
+            // final context is a source of the answer.
+            let gathered = turn.sources.len();
+            turn.sources.retain(|source| {
+                assembled
+                    .texts
+                    .iter()
+                    .any(|t| t.source.as_deref() == Some(source.url.as_str()))
+            });
+            if turn.sources.len() != gathered {
+                self.events.send(NativeEvent::Sources(turn.sources.clone()));
+            }
             turn.context = Some(Arc::new(assembled));
             StageValue::ok(turn)
         })
