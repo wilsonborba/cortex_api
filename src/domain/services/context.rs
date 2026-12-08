@@ -170,8 +170,25 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         );
         chunks = 1;
     }
+    // Web texts keep up to half of the chunk slots, so the files of earlier
+    // turns cannot push every page this turn read out of the context.
+    let mut web_pages = HashMap::<String, usize>::new();
+    let usable_web = input
+        .web
+        .iter()
+        .filter(|web| {
+            let count = web_pages
+                .entry(web.source.clone().unwrap_or_else(|| web.label.clone()))
+                .or_default();
+            *count += 1;
+            *count <= config.chunks_per_page
+        })
+        .count();
+    let file_slots = config
+        .context_chunk_count
+        .saturating_sub(usable_web.min(config.context_chunk_count / 2));
     for file in input.files {
-        if chunks == config.context_chunk_count {
+        if chunks >= file_slots {
             break;
         }
         let page = file.source.clone().unwrap_or_else(|| file.label.clone());
