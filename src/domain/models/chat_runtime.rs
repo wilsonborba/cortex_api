@@ -20,6 +20,8 @@ pub struct AcceptedTurn {
     pub temporary: bool,
     pub tools_enabled: bool,
     pub tools_protocol_v2: bool,
+    /// The client handles request_decision (tool protocol mapped-v3).
+    pub decision_tool: bool,
     pub question: String,
     pub needs_web: bool,
     pub web_mode: WebMode,
@@ -64,6 +66,8 @@ pub struct Turn {
     pub(crate) is_agent_child: bool,
     /// Set only from the negotiated mapped-v2 header or an internal bound child.
     pub tools_protocol_v2: bool,
+    /// Set only from the negotiated mapped-v3 header (Cortex 1.8).
+    pub decision_tool: bool,
     pub request: Arc<TurnRequest>,
     pub accepted: Option<Arc<AcceptedTurn>>,
     /// Server-populated snapshot inherited from the bound active parent output.
@@ -94,6 +98,7 @@ impl Turn {
             tools_enabled: false,
             is_agent_child: false,
             tools_protocol_v2: false,
+            decision_tool: false,
             request: Arc::new(request),
             accepted: None,
             inherited_workspace_context: None,
