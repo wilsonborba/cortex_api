@@ -269,9 +269,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| "Android release store unavailable")?;
     let _ = android_release_store.clean().await;
-    let github_release_api_url = std::env::var("CORTEX_GITHUB_RELEASE_API_URL").unwrap_or_else(|_| {
-        "https://api.github.com/repos/wilsonborba/cortex/releases/latest".to_owned()
-    });
+    let github_release_api_url =
+        std::env::var("CORTEX_GITHUB_RELEASE_API_URL").unwrap_or_else(|_| {
+            "https://api.github.com/repos/wilsonborba/cortex/releases/latest".to_owned()
+        });
     let android_releases =
         cortex_api::domain::services::android_releases::AndroidReleaseService::new(
             android_release_store,
