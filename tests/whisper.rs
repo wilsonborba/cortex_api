@@ -61,6 +61,42 @@ fn ffmpeg_decodes_opus_and_mp3_to_16khz_mono() {
     }
     assert!(whisper::decode(&config, b"not audio").is_err());
 }
+/// A video as phones and cameras write it: the MP4 index (`moov`) after the
+/// media data. FFmpeg cannot read that layout from a pipe.
+#[test]
+fn ffmpeg_decodes_an_mp4_with_its_index_after_the_media() {
+    let config = Config::default();
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("video.mp4");
+    let status = std::process::Command::new(&config.ffmpeg_path)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=64x64:r=5",
+            "-i",
+        ])
+        .arg("tests/fixtures/audio.opus")
+        .args(["-shortest", "-c:v", "libx264", "-c:a", "aac"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&video).unwrap();
+    let find = |tag: &[u8]| bytes.windows(4).position(|window| window == tag).unwrap();
+    assert!(
+        find(b"moov") > find(b"mdat"),
+        "the fixture must keep the index at the end"
+    );
+
+    let samples = whisper::decode(&config, &bytes).unwrap();
+    assert!((whisper::seconds(&samples) - 6.1).abs() < 0.3);
+    let part = whisper::decode_intervals(&config, &bytes, &[(1_000, 2_000)]).unwrap();
+    assert!((0.95..=1.05).contains(&whisper::seconds(&part)));
+}
+
 #[test]
 fn ffmpeg_decodes_only_selected_audio_intervals() {
     let config = Config::default();
