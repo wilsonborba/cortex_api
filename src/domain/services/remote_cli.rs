@@ -1813,15 +1813,8 @@ impl RemoteCliService {
         phone_control: bool,
         now_ms: u64,
     ) -> Result<RemoteCliSessionView, RemoteCliError> {
-        self.register_with_workspace(
-            owner_user,
-            device_name,
-            platform,
-            "",
-            phone_control,
-            now_ms,
-        )
-        .await
+        self.register_with_workspace(owner_user, device_name, platform, "", phone_control, now_ms)
+            .await
     }
 
     pub async fn register_with_workspace(

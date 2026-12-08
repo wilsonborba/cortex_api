@@ -59,6 +59,10 @@ pub(crate) fn prepare(
             .zip(files)
             .any(|(id, file)| id.is_empty() || id != &file.file_id)
         || files.len() > MAX_ATTACHMENTS
+        || input
+            .client_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.note().is_none())
     {
         return Err(process_numbers::INVALID_DATA);
     }
@@ -192,6 +196,7 @@ mod profile_tests {
             model_id,
             file_ids: vec![],
             workspace_context_file_id: None,
+            client_runtime: None,
             stream: false,
             needs_web: false,
             web_mode: WebMode::Fast,
