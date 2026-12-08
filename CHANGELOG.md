@@ -1,6 +1,11 @@
 # Changelog
 
 
+## v2.9.2 - 2026-12-08
+
+- In a chat with attached files, web texts now reach the model. Before, the files of earlier turns took all eight context slots, so a web question got "The texts do not have the answer". When a turn has web texts, they keep up to half of the slots (#155).
+- An answer lists only the web pages whose text was in its final context. Before, a page that was read but left out of the context was still listed as a source (#155).
+
 ## v2.9.1 - 2026-12-08
 
 - Transcribe MP4 videos that have the index after the media data, as phones and cameras write them. FFmpeg now reads the upload from a temporary file instead of a pipe; before, these videos failed with 1049 (#154).
