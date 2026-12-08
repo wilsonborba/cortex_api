@@ -258,11 +258,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| "Android release store unavailable")?;
     let _ = android_release_store.clean().await;
+    let github_release_api_url = std::env::var("CORTEX_GITHUB_RELEASE_API_URL").unwrap_or_else(|_| {
+        "https://api.github.com/repos/wilsonborba/cortex/releases/latest".to_owned()
+    });
     let android_releases =
         cortex_api::domain::services::android_releases::AndroidReleaseService::new(
             android_release_store,
             config.fsm_service.clone(),
-        );
+        )
+        .with_github_release_api_url(github_release_api_url);
     let remote_cli = cortex_api::domain::services::remote_cli::RemoteCliService::new(
         std::sync::Arc::new(
             cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(

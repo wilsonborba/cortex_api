@@ -57,6 +57,7 @@ impl From<FsmReadError> for AndroidReleaseServiceError {
 pub struct AndroidReleaseService {
     store: AndroidReleaseStore,
     fsm: Option<FsmMediaClient>,
+    github_release_api_url: Option<String>,
 }
 
 impl AndroidReleaseService {
@@ -64,7 +65,18 @@ impl AndroidReleaseService {
         Self {
             store,
             fsm: fsm_config.map(FsmMediaClient::new),
+            github_release_api_url: None,
         }
+    }
+
+    pub fn with_github_release_api_url(mut self, api_url: impl Into<String>) -> Self {
+        let trimmed = api_url.into().trim().to_owned();
+        self.github_release_api_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn github_release_api_url(&self) -> Option<&str> {
+        self.github_release_api_url.as_deref()
     }
 
     pub fn store(&self) -> &AndroidReleaseStore {

@@ -20,17 +20,208 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, State, multipart::MultipartRejection},
     handler::Handler,
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+const ANDROID_APK_ASSET_NAME: &str = "cortex-android.apk";
 const ANDROID_APK_CONTENT_TYPE: &str = "application/vnd.android.package-archive";
 const PUBLIC_APK_DOWNLOAD_PATH: &str = "/apps/cortex/v1/downloads/android/apk";
 const MAX_APK_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
 const MAX_APK_FORM_OVERHEAD: usize = 256 * 1024;
+
+#[derive(Clone)]
+struct GithubApkMeta {
+    version: String,
+    filename: String,
+    size_bytes: u64,
+    sha256: String,
+    download_url: String,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseResponse {
+    tag_name: String,
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+type GithubApkCacheEntry = (String, Instant, Option<GithubApkMeta>);
+
+static GITHUB_APK_CACHE: OnceLock<Mutex<Option<GithubApkCacheEntry>>> = OnceLock::new();
+
+fn github_http_client(timeout: Duration) -> Result<reqwest::Client, AndroidReleaseServiceError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .user_agent("cortex-api/2.8")
+        .build()
+        .map_err(|_| AndroidReleaseServiceError::Unavailable)
+}
+
+fn valid_hex_sha256(raw: &str) -> Option<String> {
+    let hex = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+async fn github_apk_asset(
+    api_url: &str,
+) -> Result<Option<GithubApkMeta>, AndroidReleaseServiceError> {
+    let api_url = api_url.trim();
+    if api_url.is_empty() {
+        return Ok(None);
+    }
+    let cache = GITHUB_APK_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_url, cached_at, cached_meta)) = guard.as_ref()
+        && cached_url == api_url
+        && cached_at.elapsed() < Duration::from_secs(300)
+    {
+        return Ok(cached_meta.clone());
+    }
+    let client = github_http_client(Duration::from_secs(30))?;
+    let release: GithubReleaseResponse = client
+        .get(api_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| AndroidReleaseServiceError::Unavailable)?
+        .error_for_status()
+        .map_err(|_| AndroidReleaseServiceError::Unavailable)?
+        .json()
+        .await
+        .map_err(|_| AndroidReleaseServiceError::Unavailable)?;
+    let version = release.tag_name.trim().trim_start_matches('v').to_owned();
+    if version.is_empty() {
+        return Ok(None);
+    }
+    let mut sum_by_name = HashMap::new();
+    if let Some(sums_url) = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "SHA256SUMS")
+        .map(|asset| asset.browser_download_url.clone())
+        && let Ok(resp) = client.get(&sums_url).send().await
+        && let Ok(text) = resp.text().await
+    {
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(hash), Some(name)) = (parts.next(), parts.next())
+                && let Some(clean) = valid_hex_sha256(hash)
+            {
+                let filename = name.trim_start_matches("./").trim_start_matches('*');
+                sum_by_name.insert(filename.to_owned(), clean);
+            }
+        }
+    }
+    let found = release.assets.into_iter().find_map(|asset| {
+        if asset.name != ANDROID_APK_ASSET_NAME || asset.size == 0 {
+            return None;
+        }
+        let sha256 = asset
+            .digest
+            .as_deref()
+            .and_then(valid_hex_sha256)
+            .or_else(|| sum_by_name.get(&asset.name).cloned())?;
+        Some(GithubApkMeta {
+            version: version.clone(),
+            filename: sanitize_apk_filename(&asset.name),
+            size_bytes: asset.size,
+            sha256,
+            download_url: asset.browser_download_url,
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((api_url.to_owned(), Instant::now(), found.clone()));
+    }
+    Ok(found)
+}
+
+async fn stream_github_apk(
+    gh: &GithubApkMeta,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, AndroidReleaseServiceError> {
+    let client = github_http_client(Duration::from_secs(900))?;
+    let req_method = if method == Method::HEAD {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut req = client.request(req_method, &gh.download_url);
+    if let Some(range) = headers.get(header::RANGE) {
+        req = req.header(header::RANGE, range);
+    }
+    let upstream = req
+        .send()
+        .await
+        .map_err(|_| AndroidReleaseServiceError::Unavailable)?;
+    if !upstream.status().is_success() {
+        return Err(AndroidReleaseServiceError::Unavailable);
+    }
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::OK);
+    let content_length = upstream
+        .content_length()
+        .or_else(|| (status == StatusCode::OK).then_some(gh.size_bytes));
+    let content_range = upstream.headers().get(header::CONTENT_RANGE).cloned();
+    let mut response = if method == Method::HEAD {
+        Response::new(Body::empty())
+    } else {
+        Response::new(Body::from_stream(upstream.bytes_stream()))
+    };
+    *response.status_mut() = status;
+    let out_headers = response.headers_mut();
+    out_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(ANDROID_APK_CONTENT_TYPE),
+    );
+    out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let safe_name = sanitize_apk_filename(&gh.filename);
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+    {
+        out_headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", gh.sha256)) {
+        out_headers.insert(header::ETAG, etag);
+    }
+    if let Some(len) = content_length {
+        out_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    if let Some(cr) = content_range
+        && let Ok(value) = HeaderValue::from_bytes(cr.as_bytes())
+    {
+        out_headers.insert(header::CONTENT_RANGE, value);
+    }
+    out_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct AndroidAvailabilityData {
@@ -244,7 +435,32 @@ async fn availability_service(State(service): State<AndroidReleaseService>) -> R
             },
         )
         .into_response(),
-        Ok(None) => unavailable_envelope().into_response(),
+        Ok(None) | Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable) => {
+            if let Some(api_url) = service.github_release_api_url() {
+                match github_apk_asset(api_url).await {
+                    Ok(Some(gh)) => Envelope::new(
+                        "Android APK availability",
+                        AndroidAvailabilityData {
+                            available: true,
+                            version: Some(gh.version),
+                            filename: Some(gh.filename),
+                            size_bytes: Some(gh.size_bytes),
+                            sha256: Some(gh.sha256),
+                            download_path: PUBLIC_APK_DOWNLOAD_PATH,
+                            version_code: None,
+                            min_sdk: None,
+                            release_notes: None,
+                            channel: None,
+                        },
+                    )
+                    .into_response(),
+                    Ok(None) => unavailable_envelope().into_response(),
+                    Err(err) => service_error(err),
+                }
+            } else {
+                unavailable_envelope().into_response()
+            }
+        }
         Err(err) => service_error(err),
     }
 }
@@ -336,19 +552,38 @@ async fn download_apk_legacy(State(state): State<DownloadState>, method: Method)
 async fn download_apk_service(
     State(service): State<AndroidReleaseService>,
     method: Method,
+    headers: HeaderMap,
 ) -> Response {
     if method == Method::HEAD {
-        return match service.active_availability().await {
-            Ok(Some((_, meta))) => build_binary_response(meta, Body::empty()),
-            Ok(None) => response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND),
-            Err(err) => service_error(err),
-        };
-    }
-    match service.active_stream().await {
-        Ok(stream) => build_binary_response(stream.metadata, stream.body),
-        Err(AndroidReleaseServiceError::NotFound) => {
-            response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND)
+        match service.active_availability().await {
+            Ok(Some((_, meta))) => return build_binary_response(meta, Body::empty()),
+            Ok(None)
+            | Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable)
+                if service.github_release_api_url().is_some() => {}
+            Ok(None) => return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND),
+            Err(err) => return service_error(err),
         }
+    } else {
+        match service.active_stream().await {
+            Ok(stream) => return build_binary_response(stream.metadata, stream.body),
+            Err(AndroidReleaseServiceError::NotFound | AndroidReleaseServiceError::Unavailable)
+                if service.github_release_api_url().is_some() => {}
+            Err(AndroidReleaseServiceError::NotFound) => {
+                return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND);
+            }
+            Err(err) => return service_error(err),
+        }
+    }
+    let Some(api_url) = service.github_release_api_url() else {
+        return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND);
+    };
+    let gh = match github_apk_asset(api_url).await {
+        Ok(Some(gh)) => gh,
+        Ok(None) => return response::error(StatusCode::NOT_FOUND, process_numbers::FILE_NOT_FOUND),
+        Err(err) => return service_error(err),
+    };
+    match stream_github_apk(&gh, method, &headers).await {
+        Ok(resp) => resp,
         Err(err) => service_error(err),
     }
 }

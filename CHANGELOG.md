@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.8.1 - 2026-12-08
+
+- Proxy `GET /downloads/android` and `GET/HEAD /downloads/android/apk` through cached GitHub Releases metadata and APK streaming with `SHA256SUMS`/digest verification when FSM storage is unavailable or empty.
+
 ## v2.8.0 - 2026-12-08
 
 - Add batch file upload (`POST /files/batch`, up to 10 attachments), fair round-robin multi-file chunk selection, Redis session file manifest, schema-validated CouchDB file artifacts, Turn 2+ FSM image reload, and accurate `RunCounts` file metrics (#147).
