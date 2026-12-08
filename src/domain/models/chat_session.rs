@@ -25,6 +25,9 @@ pub struct NewChat {
     pub file_ids: Vec<String>,
     #[serde(default)]
     pub workspace_context_file_id: Option<String>,
+    /// CLI turns only: the computer that runs the tools of this turn.
+    #[serde(default)]
+    pub client_runtime: Option<ClientRuntime>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -57,6 +60,9 @@ pub struct NextInput {
     pub file_ids: Vec<String>,
     #[serde(default)]
     pub workspace_context_file_id: Option<String>,
+    /// CLI turns only: the computer that runs the tools of this turn.
+    #[serde(default)]
+    pub client_runtime: Option<ClientRuntime>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -87,6 +93,7 @@ impl NewChat {
             model_id: self.model_id,
             file_ids: self.file_ids.clone(),
             workspace_context_file_id: self.workspace_context_file_id.clone(),
+            client_runtime: self.client_runtime.clone(),
             stream: self.stream,
             needs_web: self.needs_web,
             web_mode: self.web_mode,
@@ -98,6 +105,48 @@ impl NewChat {
             continue_from: None,
             continuation: None,
         }
+    }
+}
+/// Facts about the computer that runs the CLI tools of one turn. The CLI
+/// sends them with each turn, so the model does not guess a working
+/// directory or a home directory (Cortex 1.6). They are never stored.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRuntime {
+    pub os: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub home: Option<String>,
+}
+impl ClientRuntime {
+    /// The text the model reads, or `None` when a value is not valid.
+    pub fn note(&self) -> Option<String> {
+        let path = |value: &str| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        };
+        let os = !self.os.is_empty()
+            && self.os.len() <= 32
+            && self
+                .os
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !os || !path(&self.cwd) || self.home.as_deref().is_some_and(|home| !path(home)) {
+            return None;
+        }
+        let mut text = format!(
+            "Client OS: {}. Current working directory: {}.",
+            self.os,
+            self.cwd.trim()
+        );
+        if let Some(home) = self.home.as_deref() {
+            text.push_str(&format!(" Home directory: {}.", home.trim()));
+        }
+        text.push_str(
+            " Tools run on this computer. Use these paths and never guess another working \
+             directory or home directory. A tool result that says the command did not run \
+             gives no information about the files.",
+        );
+        Some(text)
     }
 }
 /// File metadata is resolved in the caller's scope before Accept succeeds.

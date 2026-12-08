@@ -1285,7 +1285,22 @@ impl StageServices<Turn> for Run {
                 thinking_result.notice = existing.notice;
                 thinking_result.error = existing.error;
             }
+            // The CLI sends the facts of the computer that runs the tools
+            // with each turn. A registered session is the fallback for turns
+            // without them (older CLIs and server child runs).
+            let client_runtime = client_runtime_note(&turn.request);
             if accepted.tools_enabled
+                && let Some(text) = client_runtime
+            {
+                thinking_result.notes.insert(
+                    0,
+                    ContextText {
+                        label: "Client runtime".into(),
+                        source: None,
+                        text,
+                    },
+                );
+            } else if accepted.tools_enabled
                 && let Some(remote_cli) = self.runtime.agent_runs.remote_cli()
                 && let Some(user_id) = turn.caller.user_id.as_deref()
                 && let Ok(sessions) = remote_cli
@@ -1794,6 +1809,15 @@ impl ChatRuntime {
     }
 }
 
+/// The "Client runtime" note from the facts that the CLI sent with this turn.
+fn client_runtime_note(request: &TurnRequest) -> Option<String> {
+    match request {
+        TurnRequest::New(body) => body.client_runtime.as_ref(),
+        TurnRequest::Next(_, body) => body.client_runtime.as_ref(),
+    }
+    .and_then(|runtime| runtime.note())
+}
+
 #[cfg(test)]
 mod workspace_context_wire_tests {
     use super::{WorkspaceContextEnvelope, valid_workspace_label};
@@ -1816,5 +1840,56 @@ mod workspace_context_wire_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod client_runtime_tests {
+    use super::client_runtime_note;
+    use crate::domain::models::{
+        chat_runtime::TurnRequest,
+        chat_session::{NewChat, NextInput},
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn the_note_names_the_real_computer_of_the_turn() {
+        let next: NextInput = serde_json::from_value(json!({
+            "text": "find big files in /tmp",
+            "client_runtime": {"os": "macos", "cwd": "/Users/dev/project", "home": "/Users/dev"}
+        }))
+        .unwrap();
+        let note = client_runtime_note(&TurnRequest::Next(Uuid::now_v7(), next)).unwrap();
+        assert!(note.starts_with(
+            "Client OS: macos. Current working directory: /Users/dev/project. Home directory: /Users/dev."
+        ));
+        assert!(note.contains("never guess another working directory or home directory"));
+        assert!(note.contains("did not run gives no information about the files"));
+
+        let new: NewChat = serde_json::from_value(json!({
+            "app_id": "cortex",
+            "text": "hello",
+            "client_runtime": {"os": "linux", "cwd": "/srv/app"}
+        }))
+        .unwrap();
+        let note = client_runtime_note(&TurnRequest::New(new.clone())).unwrap();
+        assert!(note.starts_with("Client OS: linux. Current working directory: /srv/app. Tools"));
+        // The follow-up input that a new chat makes keeps the facts.
+        assert!(new.input().client_runtime.is_some());
+
+        let without: NextInput = serde_json::from_value(json!({"text": "hello"})).unwrap();
+        assert!(client_runtime_note(&TurnRequest::Next(Uuid::now_v7(), without)).is_none());
+        for runtime in [
+            json!({"os": "", "cwd": "/w"}),
+            json!({"os": "linux", "cwd": " "}),
+            json!({"os": "linux", "cwd": "/w\u{1b}[2J"}),
+            json!({"os": "linux", "cwd": "/w", "home": "x".repeat(513)}),
+        ] {
+            let next: NextInput =
+                serde_json::from_value(json!({"text": "hello", "client_runtime": runtime}))
+                    .unwrap();
+            assert!(client_runtime_note(&TurnRequest::Next(Uuid::now_v7(), next)).is_none());
+        }
     }
 }
