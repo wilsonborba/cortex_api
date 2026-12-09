@@ -1,6 +1,11 @@
 # Changelog
 
 
+## v2.10.0 - 2026-12-09
+
+- `client_runtime` accepts an optional `system` profile from the CLI: facts about the computer (host, OS, kernel, CPU, memory, GPU, disks, shell, user, temp directory, known commands) and the first entries of the working directory, the home directory and `/`. The API checks each limit and rejects a profile that breaks one (`INVALID_DATA`). The profile is never stored (#157).
+- The "Client runtime" note adds the profile after the paths and the rule. A note that does not fit the notes reserve is cut from its end, so a small model (Bonsai, 8K) keeps the paths and every fact, and the listings are cut first (#157).
+
 ## v2.9.3 - 2026-12-09
 
 - A Bonsai turn no longer fails with 1012 ("The local model call failed") when Prism closes a status connection while it stops or starts. The readiness check now retries that request within its limit instead of stopping Prism (#156).
