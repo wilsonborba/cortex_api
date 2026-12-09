@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.11.1 - 2026-12-09
+
+- The Whisper model default is `var/whisper-models/ggml-large-v3-turbo-q5_0.bin`, relative to the working directory that the service unit sets to the repository root. Transcription keeps working when the repository folder moves (#162).
+
 ## v2.11.0 - 2026-12-09
 
 - The user UUID (gateway `x-uuid`) is `user_uuid_id` in API replies: admin telemetry events and `/me/settings`. Calls to Hippocampus send `user_uuid_id` and read it from replies; this needs Hippocampus v2.4.0. Stored records and columns keep `user_id` (#158).
