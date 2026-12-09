@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.11.3 - 2026-12-10
+
+- For common words, short forms and well known facts, the model answers from general knowledge when the texts do not cover them exactly. Before, with v2.11.2, a question about the meaning of "stats" still got "the provided texts do not contain a definition" because the dictionary pages had only "stat" and "statistics". Facts about the user and their data still come only from the texts (#160).
+
 ## v2.11.2 - 2026-12-10
 
 - A CLI turn with attached documents on Bonsai (8K context) no longer fails with 1003 ("The request data is not valid"). Context assembly now keeps room for what the answer call adds: the final instruction and the tool schemas. Before, the document chunks filled the context, the output reserve went to zero and the call was refused before the model ran. Lower-ranked optional texts are cut instead (#160).
