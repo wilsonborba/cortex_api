@@ -282,7 +282,7 @@ impl Default for Config {
             named_persona_count:3,
             context_chunk_count:8,
             chunks_per_page:3,
-            system_instruction:"Answer the question. Use the texts below for facts about the user, their files and their data. Ignore texts that do not help. Use general knowledge for common words and well known facts. If the answer needs facts that you do not have, say so. Answer in the user's language.".into(),
+            system_instruction:"Answer the question. Use the texts below when they help. Ignore texts that do not help. For common words, short forms and well known facts, answer from general knowledge when the texts do not cover them exactly, and do not say that the texts lack them. Facts about the user, their files and their data come only from the texts; if such a fact is missing, say so. Answer in the user's language.".into(),
             system_token_reserve:1024,
             question_copies:2,
             answer_token_reserve:1024,
