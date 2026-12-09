@@ -97,7 +97,7 @@ async fn graph(State(state): State<Double>, Path(root): Path<String>) -> Respons
         resource["external_id"] = json!(Uuid::nil());
     }
     let memory = json!({"id":root,"node_type":"memory","label":"Synthetic exchange","metadata":{
-        "workspace_id":body["workspace_id"],"app_id":body["app_id"],"user_id": if mode == 4 { json!("other-user") } else { body["user_id"].clone() }
+        "workspace_id":body["workspace_id"],"app_id":body["app_id"],"user_uuid_id": if mode == 4 { json!("other-user") } else { body["user_uuid_id"].clone() }
     }});
     Json(json!({"data":{"node":memory,"nodes":[memory,{
         "id":"resource:synthetic-chat","node_type":"chat","label":"Synthetic chat","metadata":resource
@@ -154,7 +154,7 @@ async fn json_scope_content_and_failed_responses() {
     let body = state.calls.lock().unwrap()[0].clone();
     assert_eq!(
         body,
-        json!({"workspace_id":"cortex","app_id":"cortex","user_id":"user-a","title":"question","content":"Input:\nquestion\n\nAnswer:\nanswer","tags":["research"],"resources":[{"resource_type":"chat","source_system":"cortex","external_id":Uuid::nil().to_string(),"title":"Title","relationship":"created_in"}]})
+        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"user-a","title":"question","content":"Input:\nquestion\n\nAnswer:\nanswer","tags":["research"],"resources":[{"resource_type":"chat","source_system":"cortex","external_id":Uuid::nil().to_string(),"title":"Title","relationship":"created_in"}]})
     );
     let a2a = AppUser {
         app_id: "certifications".into(),
@@ -164,7 +164,7 @@ async fn json_scope_content_and_failed_responses() {
         .create_exchange(&a2a, &exchange("question"))
         .await
         .unwrap();
-    assert!(state.calls.lock().unwrap()[1]["user_id"].is_null());
+    assert!(state.calls.lock().unwrap()[1]["user_uuid_id"].is_null());
     for mode in [1, 2, 3] {
         state.mode.store(mode, Ordering::SeqCst);
         assert!(

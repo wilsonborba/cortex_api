@@ -28,6 +28,8 @@ pub struct HippoUnavailable;
 struct ExchangeMemory<'a> {
     workspace_id: &'a str,
     app_id: &'a str,
+    /// The user UUID (gateway `x-uuid`), named `user_uuid_id` by Hippocampus.
+    #[serde(rename = "user_uuid_id")]
     user_id: Option<&'a str>,
     title: &'a str,
     content: String,
@@ -46,6 +48,8 @@ struct ChatResource<'a> {
 struct Search<'a> {
     workspace_id: &'a str,
     app_id: &'a str,
+    /// The user UUID (gateway `x-uuid`), named `user_uuid_id` by Hippocampus.
+    #[serde(rename = "user_uuid_id")]
     user_id: Option<&'a str>,
     text: &'a str,
     tags: Vec<&'a str>,
@@ -262,7 +266,7 @@ impl Hippocampus {
                 && (n["node_type"] != "memory"
                     || (n["metadata"]["workspace_id"] == self.workspace
                         && n["metadata"]["app_id"] == scope.app_id.as_str()
-                        && n["metadata"]["user_id"].as_str() == user))
+                        && n["metadata"]["user_uuid_id"].as_str() == user))
         });
         if !in_scope || !data["edges"].is_array() || (node.is_some() && !data["node"].is_object()) {
             return Err(GraphError::Unavailable);
@@ -273,7 +277,7 @@ impl Hippocampus {
         url.query_pairs_mut()
             .append_pair("workspace_id", &self.workspace)
             .append_pair("app_id", &scope.app_id)
-            .append_pair("user_id", &scope.user_id);
+            .append_pair("user_uuid_id", &scope.user_id);
     }
     /// One call: the file, the scope and the extracted text (8.3).
     pub async fn save_file(
@@ -294,7 +298,7 @@ impl Hippocampus {
         let form = reqwest::multipart::Form::new()
             .text("workspace_id", self.workspace.clone())
             .text("app_id", scope.app_id.clone())
-            .text("user_id", scope.user_id.clone())
+            .text("user_uuid_id", scope.user_id.clone())
             .text("extracted_text", text.to_owned())
             .part("file", part);
         let url = self
@@ -452,7 +456,7 @@ impl Hippocampus {
             .json(&serde_json::json!({
                 "workspace_id": self.workspace,
                 "app_id": scope.app_id,
-                "user_id": user,
+                "user_uuid_id": user,
                 "memory_ids": ids,
             }))
             .send()
@@ -487,7 +491,7 @@ impl Hippocampus {
         if let Some(mut body) = body {
             body["workspace_id"] = self.workspace.clone().into();
             body["app_id"] = scope.app_id.clone().into();
-            body["user_id"] = scope.user_id.clone().into();
+            body["user_uuid_id"] = scope.user_id.clone().into();
             request = request.json(&body);
         }
         let response = request.send().await.map_err(|_| HippoUnavailable)?;
