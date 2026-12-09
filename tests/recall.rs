@@ -86,7 +86,7 @@ fn scope() -> AppUser {
     }
 }
 fn memory(id: &str, kind: &str, text: &str) -> Value {
-    json!({"memory":{"id": id, "workspace_id":"cortex", "app_id":"cortex", "user_id":"user-a", "memory_type":kind, "title":format!("Title {id}"), "content":text}, "score": 0.1, "match_reasons":["word"]})
+    json!({"memory":{"id": id, "workspace_id":"cortex", "app_id":"cortex", "user_uuid_id":"user-a", "memory_type":kind, "title":format!("Title {id}"), "content":text}, "score": 0.1, "match_reasons":["word"]})
 }
 #[tokio::test]
 async fn exact_scope_topic_empty_results_and_disabled_flag() {
@@ -105,7 +105,7 @@ async fn exact_scope_topic_empty_results_and_disabled_flag() {
     assert!(result.memories.is_empty() && result.notices.is_empty());
     assert_eq!(
         state.requests.lock().unwrap()[0],
-        json!({"workspace_id":"cortex","app_id":"cortex","user_id":"user-a","text":"question","tags":["topic"],"expand":0,"limit":5})
+        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"user-a","text":"question","tags":["topic"],"expand":0,"limit":5})
     );
     let a2a = AppUser {
         app_id: "certifications".into(),
@@ -114,7 +114,7 @@ async fn exact_scope_topic_empty_results_and_disabled_flag() {
     recall.gather(&a2a, "question", true, None, &sink).await;
     let body = state.requests.lock().unwrap()[1].clone();
     assert_eq!(body["app_id"], "certifications");
-    assert!(body["user_id"].is_null());
+    assert!(body["user_uuid_id"].is_null());
     assert_eq!(body["tags"], json!([]));
     drop(sink);
     events.await.unwrap();
@@ -234,7 +234,7 @@ async fn failed_timeout_redirect_malformed_and_wrong_scope_are_nonfatal_notices(
         json!({"memory":{}}),
     ] {
         if response["memory"]["id"] == "other-user" {
-            response["memory"]["user_id"] = "user-b".into();
+            response["memory"]["user_uuid_id"] = "user-b".into();
         }
         if response["memory"]["id"] == "other-app" {
             response["memory"]["app_id"] = "reports".into();
