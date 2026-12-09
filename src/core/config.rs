@@ -287,10 +287,9 @@ impl Default for Config {
             text_model: "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0".into(),
             vision_model: "qwen2.5vl:7b".into(),
             ffmpeg_path: "/usr/bin/ffmpeg".into(),
-            // large-v3-turbo q5_0 GGML (7.6.5), shared with the canonical checkout.
-            whisper_model_path:
-                "/home/main-server/Documents/Others/Asodya/cortex_api/var/whisper-models/ggml-large-v3-turbo-q5_0.bin"
-                    .into(),
+            // large-v3-turbo q5_0 GGML (7.6.5). Relative to the working
+            // directory, which the service unit sets to the repository root.
+            whisper_model_path: "var/whisper-models/ggml-large-v3-turbo-q5_0.bin".into(),
             whisper_threads: 4,
             audio_max_seconds: 600.0,
             // Owner decision (7.10.8): everything runs on the MSI now.
