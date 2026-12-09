@@ -41,6 +41,10 @@ pub struct ContextInput {
     pub workspace_context: Option<ContextText>,
     pub memories: Vec<ContextText>,
     pub web: Vec<ContextText>,
+    /// Tokens the later model call adds to the assembled system text and
+    /// prompt: the role instruction and the tool schemas. Assembly keeps
+    /// room for them, so the call keeps its output reserve.
+    pub call_tokens: u64,
 }
 #[derive(Clone)]
 pub struct AssembledContext {

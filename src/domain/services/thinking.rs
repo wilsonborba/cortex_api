@@ -47,6 +47,26 @@ fn bounded_tool_output(text: &str, max_excerpt_bytes: usize) -> String {
     )
 }
 
+fn tool_schema_tokens(config: &Config, decisions: bool) -> u64 {
+    config
+        .estimate_tokens(&crate::domain::models::tools::provider_definitions(decisions).to_string())
+}
+
+/// Tokens an answer call adds to an assembled context: the final instruction
+/// and, when the turn offers tools, their schemas. Context assembly reserves
+/// them (cortex_api#160).
+pub fn answer_call_tokens(config: &Config, tools: bool, decisions: bool) -> u64 {
+    let instruction = config.estimate_tokens(&format!("\n{}", config.thinking_final_instruction));
+    let tools = if tools {
+        config
+            .estimate_tokens(&format!("\n{}", config.tool_instruction))
+            .saturating_add(tool_schema_tokens(config, decisions))
+    } else {
+        0
+    };
+    instruction.saturating_add(tools)
+}
+
 fn tool_exchange_tokens(config: &Config, exchange: &ToolExchange) -> u64 {
     let text = format!(
         "Assistant tool call {} {} arguments {}\nTool result:\n{}",
@@ -129,7 +149,12 @@ impl Thinking {
         instruction: &str,
         max_tokens: u32,
     ) -> Result<CallInput, DriverError> {
-        let system = format!("{}\n{instruction}", context.system);
+        let will_send_tools = role == "answer" && input.tools_enabled && input.prefix.is_none();
+        let mut system = format!("{}\n{instruction}", context.system);
+        if will_send_tools {
+            system.push('\n');
+            system.push_str(&self.config.tool_instruction);
+        }
         let context_tokens = self
             .config
             .model_context_tokens
@@ -139,12 +164,8 @@ impl Thinking {
             .as_ref()
             .map_or(u64::MAX, |budget| budget.remaining());
         let total_budget = context_tokens.min(remaining);
-        let will_send_tools = role == "answer" && input.tools_enabled && input.prefix.is_none();
         let tool_schema_tokens = if will_send_tools {
-            self.config.estimate_tokens(
-                &crate::domain::models::tools::provider_definitions(input.decision_tool)
-                    .to_string(),
-            )
+            tool_schema_tokens(&self.config, input.decision_tool)
         } else {
             0
         };
@@ -2638,6 +2659,69 @@ mod child_budget_tests {
         );
     }
 
+    /// cortex_api#160: a CLI turn on Bonsai with tools. Retrieval fills the
+    /// assembled context; the answer call must still get an output reserve.
+    #[test]
+    fn tool_answer_keeps_an_output_reserve_when_retrieval_fills_the_context() {
+        use crate::domain::models::context::{ContextInput, ContextText};
+        use crate::domain::models::model_profile::ModelProfile;
+
+        let config = Config::default();
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false)
+            .with_profile(ModelProfile::Bonsai25Uncensored, false);
+        let question =
+            "statistics is the meaning when i say stats, so return statistics about /tmp";
+        let context = crate::domain::services::context::assemble(
+            &config,
+            ContextInput {
+                context_tokens: Some(model.context_tokens(&config)),
+                output_tokens: Some(model.max_output_tokens(&config)),
+                question: question.into(),
+                files: (0..6)
+                    .map(|n| ContextText {
+                        label: format!("document {}", n / 3),
+                        source: Some(format!("file-{}", n / 3)),
+                        text: "DOCUMENT_MARKER ".repeat(150),
+                    })
+                    .collect(),
+                call_tokens: answer_call_tokens(&config, true, true),
+                ..ContextInput::default()
+            },
+        )
+        .unwrap();
+        assert!(context.prompt.contains("DOCUMENT_MARKER"));
+        let mut input =
+            make_thinking_input(&model, &context, Arc::new(TokenBudget::new(1_000_000)));
+        input.tools_enabled = true;
+        input.decision_tool = true;
+        let call = Thinking::new(
+            &config,
+            Arc::new(FakeDriver {
+                outcomes: std::sync::Mutex::new(VecDeque::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }),
+        )
+        .call_input_using_context(
+            &input,
+            &context,
+            &[],
+            &[],
+            "answer",
+            &config.thinking_final_instruction,
+            model.max_output_tokens(&config) as u32,
+        )
+        .expect("the answer call is built");
+        assert!(call.allow_tools);
+        assert!(call.system.ends_with(&config.tool_instruction));
+        assert!(call.max_tokens > 0);
+        assert!(call.prompt.ends_with(&format!("Question: {question}")));
+    }
+
     #[test]
     fn older_tool_actions_become_scoped_ledger_without_editing_arguments() {
         use crate::domain::models::tools::{ToolExchange, ToolName, ToolRequest};
@@ -2788,7 +2872,7 @@ mod child_budget_tests {
                 reserved_output_tokens: 0,
                 reserved_notes_tokens: 0,
             };
-            let input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(256)));
+            let input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(512)));
             let thinking = Thinking::new(
                 &config,
                 Arc::new(StartedPausedDriver {
