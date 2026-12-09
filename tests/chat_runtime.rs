@@ -516,7 +516,7 @@ fn fixture_prism_server(
 }
 type Log = Arc<Mutex<Vec<(String, Value)>>>;
 fn persona(id: &str, kind: &str, name: &str, is_self: bool, attributes: Value) -> Value {
-    json!({"id":id,"workspace_id":"cortex","app_id":"cortex","user_id":"alice","entity_type":kind,"canonical_name":name,"aliases":[],"is_self":is_self,"attributes":attributes,"schema_name":kind,"schema_version":1})
+    json!({"id":id,"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice","entity_type":kind,"canonical_name":name,"aliases":[],"is_self":is_self,"attributes":attributes,"schema_name":kind,"schema_version":1})
 }
 /// Hippocampus and CouchDB double. alice owns file r-a in file memory m-a.
 async fn remote() -> (Log, String) {
@@ -533,18 +533,18 @@ async fn remote() -> (Log, String) {
                 }) {
                     return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
                 }
-                if id == "resource:r-img" && q["user_id"] == "alice" {
+                if id == "resource:r-img" && q["user_uuid_id"] == "alice" {
                     return Json(json!({"data":{"nodes":[
-                        {"id":"m-img","node_type":"memory","label":"photo.png","metadata":{"workspace_id":"cortex","app_id":"cortex","user_id":"alice","content":""}},
+                        {"id":"m-img","node_type":"memory","label":"photo.png","metadata":{"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice","content":""}},
                         {"id":"resource:r-img","node_type":"file","label":"photo.png","metadata":{"content_type":"image/png"}}],
                         "edges":[{"source_id":"m-img","target_id":"resource:r-img","edge_type":"attachment"}],
                         "truncated":false,"node":{"id":"resource:r-img","label":"photo.png","metadata":{"content_type":"image/png"}}}})).into_response();
                 }
-                if id != "resource:r-a" || q["user_id"] != "alice" {
+                if id != "resource:r-a" || q["user_uuid_id"] != "alice" {
                     return (StatusCode::NOT_FOUND, Json(json!({}))).into_response();
                 }
                 Json(json!({"data":{"nodes":[
-                    {"id":"m-a","node_type":"memory","label":"codes.txt","metadata":{"workspace_id":"cortex","app_id":"cortex","user_id":"alice","content":"The secret code is 42."}},
+                    {"id":"m-a","node_type":"memory","label":"codes.txt","metadata":{"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice","content":"The secret code is 42."}},
                     {"id":"resource:r-a","node_type":"file","label":"codes.txt","metadata":{}}],
                     "edges":[{"source_id":"m-a","target_id":"resource:r-a","edge_type":"attachment"}],
                     "truncated":false,"node":{"id":"resource:r-a","label":"codes.txt"}}})).into_response()
@@ -554,7 +554,7 @@ async fn remote() -> (Log, String) {
         .route(
             "/api/v1/entities",
             get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                let data = if q.get("user_id").map(String::as_str) == Some("alice") {
+                let data = if q.get("user_uuid_id").map(String::as_str) == Some("alice") {
                     json!([persona("s-1", "person", "Alice", true, json!({"city":"Porto","secret":"hidden"}))])
                 } else {
                     json!([])
@@ -565,7 +565,7 @@ async fn remote() -> (Log, String) {
         .route(
             "/api/v1/entities/match",
             post(|Json(body): Json<Value>| async move {
-                let data = if body["user_id"] == "alice" && body["text"].as_str().unwrap_or_default().contains("Bruno") {
+                let data = if body["user_uuid_id"] == "alice" && body["text"].as_str().unwrap_or_default().contains("Bruno") {
                     json!([persona("n-1", "person", "Bruno", false, json!({"city":"Lisbon"}))])
                 } else {
                     json!([])
@@ -576,7 +576,7 @@ async fn remote() -> (Log, String) {
         .route(
             "/api/v1/entities/{id}",
             get(|Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                if id == "b-1" && q.get("user_id").map(String::as_str) == Some("alice") {
+                if id == "b-1" && q.get("user_uuid_id").map(String::as_str) == Some("alice") {
                     Json(json!({"data": persona("b-1", "bot", "Calm bot", false, json!({"city":"calm style"}))})).into_response()
                 } else {
                     (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
@@ -601,9 +601,9 @@ async fn remote() -> (Log, String) {
         .route(
             "/api/v1/resources/{id}/content",
             get(|Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                if id == "r-img" && q.get("user_id").map(String::as_str) == Some("alice") {
+                if id == "r-img" && q.get("user_uuid_id").map(String::as_str) == Some("alice") {
                     ([(axum::http::header::CONTENT_TYPE, "image/png")], "png bytes").into_response()
-                } else if id == "r-a" && q.get("user_id").map(String::as_str) == Some("alice") {
+                } else if id == "r-a" && q.get("user_uuid_id").map(String::as_str) == Some("alice") {
                     "file bytes".into_response()
                 } else {
                     (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
@@ -623,13 +623,13 @@ async fn remote() -> (Log, String) {
                 log.lock().unwrap().push(("recall".into(), body.clone()));
                 let data = if body["workspace_id"] == "cortex"
                     && body["app_id"] == "cortex"
-                    && body["user_id"] == "alice"
+                    && body["user_uuid_id"] == "alice"
                 {
                     json!([{"memory":{
                         "id":"memory-fixture",
                         "workspace_id":"cortex",
                         "app_id":"cortex",
-                        "user_id":"alice",
+                        "user_uuid_id":"alice",
                         "memory_type":"semantic",
                         "title":"Scoped synthetic recall",
                         "content":"Scoped memory marker: Blue Orchid."
@@ -1585,7 +1585,7 @@ async fn permanent_and_temporary_chats_run_every_stage() {
         .1
         .clone();
     assert_eq!(memory["app_id"], "certifications");
-    assert!(memory["user_id"].is_null());
+    assert!(memory["user_uuid_id"].is_null());
     let (status, _) = lan_call(
         &rt,
         &format!("/chats/{a2a}/inputs"),
@@ -2209,7 +2209,7 @@ async fn public_t1_prism_stream_usage_inspection_replay_and_tool_resume() {
         );
     }
     assert!(remote_log.lock().unwrap().iter().any(|(kind, body)| {
-        kind == "recall" && body["user_id"] == "alice" && body["workspace_id"] == "cortex"
+        kind == "recall" && body["user_uuid_id"] == "alice" && body["workspace_id"] == "cortex"
     }));
     let cited_urls: Vec<String> = sqlx::query_scalar(
         "SELECT url FROM chat_output_sources WHERE output_id=$1 ORDER BY position",
@@ -3162,7 +3162,7 @@ async fn two_users_and_an_admin_are_isolated_on_every_user_data_route() {
             .unwrap()
             .1
             .clone();
-        assert_eq!(sent["user_id"], user);
+        assert_eq!(sent["user_uuid_id"], user);
         assert_eq!(sent["workspace_id"], "cortex");
     }
     // Alice still has everything; her temporary chat is never listed.

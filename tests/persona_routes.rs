@@ -29,7 +29,7 @@ impl InjectionClassifier for Clean {
 }
 type Log = Arc<Mutex<Vec<(String, HashMap<String, String>, Value)>>>;
 fn persona(id: &str, user: &str) -> Value {
-    json!({"id":id,"workspace_id":"cortex","app_id":"cortex","user_id":user,"entity_type":"person","canonical_name":"Ana","aliases":["Aninha"],"is_self":false,"attributes":{"city":"Porto"}})
+    json!({"id":id,"workspace_id":"cortex","app_id":"cortex","user_uuid_id":user,"entity_type":"person","canonical_name":"Ana","aliases":["Aninha"],"is_self":false,"attributes":{"city":"Porto"}})
 }
 /// alice owns persona p-a. Persona p-x answers with bob's data (wrong scope).
 async fn entity(
@@ -44,7 +44,7 @@ async fn entity(
         q.clone(),
         body.map(|b| b.0).unwrap_or_default(),
     ));
-    match (id.as_str(), q["user_id"].as_str()) {
+    match (id.as_str(), q["user_uuid_id"].as_str()) {
         ("p-a", "alice") if method == Method::DELETE => Json(json!({"data":null})).into_response(),
         ("p-a", "alice") => Json(json!({"data":persona("p-a","alice")})).into_response(),
         ("p-x", _) => Json(json!({"data":persona("p-x","bob")})).into_response(),
@@ -160,12 +160,12 @@ async fn persona_routes_scope_shield_guardrail_and_other_user() {
             (
                 q["workspace_id"].as_str(),
                 q["app_id"].as_str(),
-                q["user_id"].as_str()
+                q["user_uuid_id"].as_str()
             ),
             ("cortex", "cortex", "alice")
         );
         assert_eq!(sent["workspace_id"], "cortex");
-        assert_eq!(sent["user_id"], "alice");
+        assert_eq!(sent["user_uuid_id"], "alice");
         assert_eq!(sent["entity_type"], "person");
         assert_eq!(sent["canonical_name"], "Ana");
     }

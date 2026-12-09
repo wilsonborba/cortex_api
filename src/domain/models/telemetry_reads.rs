@@ -20,7 +20,12 @@ pub struct GroupStats {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CallEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The user UUID (gateway `x-uuid`). The run view stores it as `user_id`.
+    #[serde(
+        default,
+        rename(serialize = "user_uuid_id", deserialize = "user_id"),
+        skip_serializing_if = "Option::is_none"
+    )]
     pub user_id: Option<String>,
     pub request_id: String,
     pub output_id: Uuid,

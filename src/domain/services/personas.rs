@@ -23,7 +23,7 @@ impl Personas {
         // Do not trust a wrong-scope or malformed persona, even from a LAN peer.
         if value["workspace_id"] != self.hippocampus.workspace()
             || value["app_id"] != scope.app_id.as_str()
-            || value["user_id"].as_str().unwrap_or_default() != scope.user_id
+            || value["user_uuid_id"].as_str().unwrap_or_default() != scope.user_id
             || !matches!(value["entity_type"].as_str(), Some("person" | "bot"))
         {
             return Err(unavailable());
