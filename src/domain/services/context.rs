@@ -114,7 +114,8 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         .model_context_tokens
         .min(input.context_tokens.unwrap_or(config.model_context_tokens))
         .saturating_sub(output_reserve)
-        .saturating_sub(notes);
+        .saturating_sub(notes)
+        .saturating_sub(input.call_tokens);
     let fits = |personas: &[ContextText], history: &[Exchange], texts: &[ContextText]| {
         let mut complete_texts =
             Vec::with_capacity(texts.len() + usize::from(has_workspace_context));
