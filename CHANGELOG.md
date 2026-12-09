@@ -1,6 +1,12 @@
 # Changelog
 
 
+## v2.11.2 - 2026-12-10
+
+- A CLI turn with attached documents on Bonsai (8K context) no longer fails with 1003 ("The request data is not valid"). Context assembly now keeps room for what the answer call adds: the final instruction and the tool schemas. Before, the document chunks filled the context, the output reserve went to zero and the call was refused before the model ran. Lower-ranked optional texts are cut instead (#160).
+- The model can use general knowledge for common words and well known facts. Before, the instructions said "use only the texts below", so a question such as the meaning of "stats" got "the texts do not contain a definition". Facts about the user and their data still come only from the texts (#160).
+- On a turn with tools, the answer call tells the model to request a tool when the question needs new data (command output, file contents, statistics) and not to repeat an earlier answer (#160).
+
 ## v2.11.1 - 2026-12-09
 
 - The Whisper model default is `var/whisper-models/ggml-large-v3-turbo-q5_0.bin`, relative to the working directory that the service unit sets to the repository root. Transcription keeps working when the repository folder moves (#162).
