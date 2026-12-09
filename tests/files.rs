@@ -65,11 +65,11 @@ async fn node(
         .lock()
         .unwrap()
         .push((format!("node {id}"), q.clone()));
-    if id != "resource:r-a" || q["user_id"] != "alice" {
+    if id != "resource:r-a" || q["user_uuid_id"] != "alice" {
         return (StatusCode::NOT_FOUND, Json(json!({"detail":"not found"}))).into_response();
     }
     Json(json!({"data":{"nodes":[
-        {"id":"m-a","node_type":"memory","label":"a.txt","metadata":{"id":"m-a","workspace_id":"cortex","app_id":"cortex","user_id":"alice"}},
+        {"id":"m-a","node_type":"memory","label":"a.txt","metadata":{"id":"m-a","workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice"}},
         {"id":"resource:r-a","node_type":"file","label":"a.txt","metadata":{}}],
         "edges":[{"source_id":"m-a","target_id":"resource:r-a","edge_type":"attachment"}],"truncated":false,
         "node":{"id":"resource:r-a"}}})).into_response()
@@ -83,7 +83,7 @@ async fn content(
         .lock()
         .unwrap()
         .push((format!("content {id}"), q.clone()));
-    if id != "r-a" || q["user_id"] != "alice" {
+    if id != "r-a" || q["user_uuid_id"] != "alice" {
         return (StatusCode::NOT_FOUND, Json(json!({"detail":"not found"}))).into_response();
     }
     (
@@ -421,7 +421,7 @@ async fn upload_sends_file_scope_and_text_in_one_call() {
     assert_eq!(kind, "save");
     assert_eq!(f["workspace_id"], "cortex");
     assert_eq!(f["app_id"], "cortex");
-    assert_eq!(f["user_id"], "alice");
+    assert_eq!(f["user_uuid_id"], "alice");
     assert_eq!(f["extracted_text"], "hello world");
     assert_eq!(f["file"], "hello world");
     assert_eq!(f["file_name"], "a.txt");
@@ -587,7 +587,7 @@ async fn download_checks_scope_first_and_other_user_gets_an_error() {
             ["node resource:r-a", "content r-a"]
         );
         assert_eq!(calls[1].1["workspace_id"], "cortex");
-        assert_eq!(calls[1].1["user_id"], "alice");
+        assert_eq!(calls[1].1["user_uuid_id"], "alice");
     }
     let (status, body) = send(
         app(&config, no_redis()),

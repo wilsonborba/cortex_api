@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.11.0 - 2026-12-09
+
+- The user UUID (gateway `x-uuid`) is `user_uuid_id` in API replies: admin telemetry events and `/me/settings`. Calls to Hippocampus send `user_uuid_id` and read it from replies; this needs Hippocampus v2.4.0. Stored records and columns keep `user_id` (#158).
+
 ## v2.10.0 - 2026-12-09
 
 - `client_runtime` accepts an optional `system` profile from the CLI: facts about the computer (host, OS, kernel, CPU, memory, GPU, disks, shell, user, temp directory, known commands) and the first entries of the working directory, the home directory and `/`. The API checks each limit and rejects a profile that breaks one (`INVALID_DATA`). The profile is never stored (#157).

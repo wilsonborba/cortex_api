@@ -20,7 +20,7 @@ use std::{
 use tower::ServiceExt;
 type Calls = Arc<Mutex<Vec<(Option<String>, HashMap<String, String>)>>>;
 fn memory(id: &str, user: &str) -> Value {
-    json!({"id":id,"node_type":"memory","label":id,"metadata":{"id":id,"workspace_id":"cortex","app_id":"cortex","user_id":user}})
+    json!({"id":id,"node_type":"memory","label":id,"metadata":{"id":id,"workspace_id":"cortex","app_id":"cortex","user_uuid_id":user}})
 }
 /// Hippocampus double: alice owns m-a, bob owns m-b. A query with
 /// `user_id=forged` answers with bob's node to test the scope check.
@@ -53,7 +53,7 @@ async fn server() -> (Calls, Config) {
             "/api/v1/graph",
             get(
                 |State(c): State<Calls>, Query(q): Query<HashMap<String, String>>| async move {
-                    let user = q.get("user_id").cloned().unwrap_or_default();
+                    let user = q.get("user_uuid_id").cloned().unwrap_or_default();
                     c.lock().unwrap().push((None, q));
                     answer(&user, None)
                 },
@@ -65,7 +65,7 @@ async fn server() -> (Calls, Config) {
                 |State(c): State<Calls>,
                  Path(id): Path<String>,
                  Query(q): Query<HashMap<String, String>>| async move {
-                    let user = q.get("user_id").cloned().unwrap_or_default();
+                    let user = q.get("user_uuid_id").cloned().unwrap_or_default();
                     c.lock().unwrap().push((Some(id.clone()), q));
                     answer(&user, Some(&id))
                 },
@@ -112,7 +112,7 @@ async fn scope_sent_in_one_call_and_depth_limits() {
         assert!(node.is_none());
         assert_eq!(q["workspace_id"], "cortex");
         assert_eq!(q["app_id"], "cortex");
-        assert_eq!(q["user_id"], "alice");
+        assert_eq!(q["user_uuid_id"], "alice");
         assert_eq!(q["limit"], "50");
         assert_eq!(q["depth"], "3");
     }
@@ -155,7 +155,7 @@ async fn node_context_in_scope_and_other_user_node_refused() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["node"]["id"], "tag:t1");
     assert_eq!(calls.lock().unwrap()[0].0.as_deref(), Some("tag:t1"));
-    assert_eq!(calls.lock().unwrap()[0].1["user_id"], "alice");
+    assert_eq!(calls.lock().unwrap()[0].1["user_uuid_id"], "alice");
     let (status, body) = call(
         &config,
         "/memory-graph/nodes/m-b?app_id=cortex",

@@ -63,6 +63,8 @@ impl MemoryScope {
 /// Normalized account-wide defaults stored in `user_chat_defaults`.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq, Eq)]
 pub struct UserChatDefaults {
+    /// The user UUID (gateway `x-uuid`); the column stays `user_id`.
+    #[serde(rename = "user_uuid_id", alias = "user_id")]
     pub user_id: String,
     pub effort: String,
     pub memory_scope: String,

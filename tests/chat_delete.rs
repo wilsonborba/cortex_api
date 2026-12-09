@@ -162,7 +162,7 @@ async fn hippocampus_first_then_sql_failure_keeps_chat_repeat_and_other_user() {
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[1],
-        json!({"workspace_id":"cortex","app_id":"cortex","user_id":"alice","memory_ids":["m-exchange","m-file"]})
+        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice","memory_ids":["m-exchange","m-file"]})
     );
     for table in ["chats", "chat_inputs", "chat_outputs", "chat_input_files"] {
         assert_eq!(rows(table).await, 0, "{table}");
