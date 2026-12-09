@@ -35,6 +35,7 @@ fn strict_request_bodies_defaults_and_no_identity_override() {
     for key in [
         "session_id",
         "user_id",
+        "user_uuid_id",
         "tenant_id",
         "skip_security",
         "model",
@@ -45,7 +46,14 @@ fn strict_request_bodies_defaults_and_no_identity_override() {
         value[key] = "unexpected".into();
         assert!(serde_json::from_value::<NewChat>(value).is_err());
     }
-    for key in ["app_id", "persona_id", "temporary", "session_id", "user_id"] {
+    for key in [
+        "app_id",
+        "persona_id",
+        "temporary",
+        "session_id",
+        "user_id",
+        "user_uuid_id",
+    ] {
         let mut value = serde_json::json!({"text":"question"});
         value[key] = "unexpected".into();
         assert!(serde_json::from_value::<NextInput>(value).is_err());

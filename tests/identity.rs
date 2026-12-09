@@ -59,13 +59,13 @@ async fn header_user_catalog_app_lan_a2a_and_admin() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         value["data"]["scope"],
-        json!({"workspace_id":"cortex","app_id":"cortex","user_id":"real-user"})
+        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"real-user"})
     );
     assert_eq!(value["data"]["admin"], true);
     assert_eq!(value["data"]["balancer"], "real-user");
     let (status, value) = call("/fixture", lan, &[], json!({"app_id":"certifications"})).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(value["data"]["scope"]["user_id"], Value::Null);
+    assert_eq!(value["data"]["scope"]["user_uuid_id"], Value::Null);
     assert_eq!(value["data"]["balancer"], "app:certifications");
     assert_eq!(value["data"]["saved_user"], "");
     for (path, peer, headers, number) in [

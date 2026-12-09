@@ -311,7 +311,7 @@ async fn fake_hippocampus_and_runs() -> (Log, String) {
                                     "truncated": false,
                                     "node": {"id": node, "label": name, "metadata": {"content_type": ct}},
                                     "nodes": [
-                                        {"id": format!("mem-{id}"), "node_type": "memory", "label": name, "metadata": {"workspace_id": "cortex", "app_id": "cortex", "user_id": "alice", "content": text}},
+                                        {"id": format!("mem-{id}"), "node_type": "memory", "label": name, "metadata": {"workspace_id": "cortex", "app_id": "cortex", "user_uuid_id": "alice", "content": text}},
                                         {"id": node, "node_type": "file", "label": name, "metadata": {"content_type": ct}}
                                     ],
                                     "edges": [{"source_id": format!("mem-{id}"), "target_id": node, "edge_type": "attachment"}]
@@ -349,7 +349,7 @@ async fn fake_hippocampus_and_runs() -> (Log, String) {
                     "id": "mem-global-1",
                     "workspace_id": "cortex",
                     "app_id": "cortex",
-                    "user_id": "alice",
+                    "user_uuid_id": "alice",
                     "memory_type": "semantic",
                     "title": "Prior conversation",
                     "content": "Unrelated prior chat memory."
@@ -700,6 +700,8 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
     assert_eq!(defaults["data"]["effort"], "low");
     assert_eq!(defaults["data"]["memory_scope"], "local");
     assert_eq!(defaults["data"]["cli_auto_update"], false);
+    assert_eq!(defaults["data"]["user_uuid_id"], "alice");
+    assert!(defaults["data"].get("user_id").is_none());
 
     let (status, updated) = json_call(
         &app,

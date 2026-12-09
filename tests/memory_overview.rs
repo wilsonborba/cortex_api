@@ -39,7 +39,7 @@ fn now() -> DateTime<Utc> {
 
 fn memory(id: &str, user: &str, title: &str, kind: &str, at: DateTime<Utc>) -> Value {
     json!({"id":id,"node_type":"memory","label":title,"metadata":{
-        "id":id,"workspace_id":"cortex","app_id":"cortex","user_id":user,
+        "id":id,"workspace_id":"cortex","app_id":"cortex","user_uuid_id":user,
         "title":title,"summary":"","content":format!("Synthetic content of {title}"),
         "memory_type":kind,"status":"active","created_at":at.to_rfc3339(),
         "updated_at":at.to_rfc3339()}})
@@ -670,7 +670,7 @@ async fn hippocampus() -> Config {
             get(|Query(q): Query<HashMap<String, String>>| async move {
                 assert_eq!(q["limit"], "2000");
                 assert_eq!(q["depth"], "1");
-                Json(json!({"data": graph(&q["user_id"])}))
+                Json(json!({"data": graph(&q["user_uuid_id"])}))
             }),
         )
         .route(
@@ -683,7 +683,7 @@ async fn hippocampus() -> Config {
         .route(
             "/api/v1/graph/nodes/{id}",
             get(|Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| async move {
-                let g = graph(&q["user_id"]);
+                let g = graph(&q["user_uuid_id"]);
                 let node = g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id.as_str()).cloned();
                 match node {
                     Some(node) => Json(json!({"data":{"nodes":[node.clone()],"edges":[],"truncated":false,"node":node}})).into_response(),
@@ -975,5 +975,5 @@ async fn delete_one_memory_only_in_the_caller_scope() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["memory_ids"], json!(["m-note"]));
     assert_eq!(calls[0]["app_id"], "cortex");
-    assert_eq!(calls[0]["user_id"], "alice");
+    assert_eq!(calls[0]["user_uuid_id"], "alice");
 }

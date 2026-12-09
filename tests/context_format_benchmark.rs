@@ -94,7 +94,7 @@ async fn fixtures() -> (String, tokio::task::JoinHandle<()>) {
                 ("invoice", "file", "invoice.txt", "The Nacre invoice total is 273 credits. The Lumen invoice total is 148 credits."),
             ];
             Json(json!({"data":facts.iter().map(|(id,kind,title,text)| json!({"memory":{
-                "id":id,"workspace_id":"cortex","app_id":body["app_id"],"user_id":body["user_id"],
+                "id":id,"workspace_id":"cortex","app_id":body["app_id"],"user_uuid_id":body["user_uuid_id"],
                 "memory_type":kind,"title":title,"content":text,
             }})).collect::<Vec<_>>()}))
         }))
