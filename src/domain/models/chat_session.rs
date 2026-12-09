@@ -117,6 +117,100 @@ pub struct ClientRuntime {
     pub cwd: String,
     #[serde(default)]
     pub home: Option<String>,
+    /// The system, hardware and main directories, read once when the CLI
+    /// started, so the model knows the computer before its first tool call.
+    #[serde(default)]
+    pub system: Option<ClientSystem>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientSystem {
+    #[serde(default)]
+    pub facts: Vec<ClientFact>,
+    #[serde(default)]
+    pub dirs: Vec<ClientDirectory>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientFact {
+    pub name: String,
+    pub value: String,
+}
+/// The first entries of one directory, and the count of the other entries.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientDirectory {
+    pub path: String,
+    pub entries: Vec<String>,
+    #[serde(default)]
+    pub more: u32,
+}
+const MAX_SYSTEM_FACTS: usize = 20;
+const MAX_FACT_CHARS: usize = 240;
+const MAX_LISTED_DIRS: usize = 3;
+const MAX_DIR_ENTRIES: usize = 40;
+const MAX_ENTRY_CHARS: usize = 120;
+impl ClientSystem {
+    /// The facts and the listings as text, or `None` when a value is not
+    /// valid. When the notes do not fit, a note is cut from its end, so the
+    /// listings come last.
+    fn text(&self, path: impl Fn(&str) -> bool) -> Option<String> {
+        let line = |value: &str, max: usize| {
+            !value.trim().is_empty()
+                && value.chars().count() <= max
+                && !value.chars().any(char::is_control)
+        };
+        let name = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 16
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+        if self.facts.len() > MAX_SYSTEM_FACTS
+            || self.dirs.len() > MAX_LISTED_DIRS
+            || self
+                .facts
+                .iter()
+                .any(|fact| !name(&fact.name) || !line(&fact.value, MAX_FACT_CHARS))
+            || self.dirs.iter().any(|dir| {
+                !path(&dir.path)
+                    || dir.entries.len() > MAX_DIR_ENTRIES
+                    || dir
+                        .entries
+                        .iter()
+                        .any(|entry| !line(entry, MAX_ENTRY_CHARS))
+            })
+        {
+            return None;
+        }
+        let mut text = String::new();
+        if !self.facts.is_empty() {
+            let facts = self
+                .facts
+                .iter()
+                .map(|fact| format!("{}: {}", fact.name, fact.value.trim()))
+                .collect::<Vec<_>>();
+            text.push_str(&format!("\nThis computer: {}.", facts.join("; ")));
+        }
+        for dir in &self.dirs {
+            let shown = dir.entries.len();
+            let count = if dir.more == 0 {
+                format!("{shown} entries")
+            } else {
+                format!(
+                    "first {shown} of {} entries",
+                    shown as u64 + u64::from(dir.more)
+                )
+            };
+            text.push_str(&format!(
+                "\nDirectory {} ({count}): {}.",
+                dir.path.trim(),
+                dir.entries.join(", ")
+            ));
+        }
+        Some(text)
+    }
 }
 impl ClientRuntime {
     /// The text the model reads, or `None` when a value is not valid.
@@ -146,6 +240,9 @@ impl ClientRuntime {
              directory or home directory. A tool result that says the command did not run \
              gives no information about the files.",
         );
+        if let Some(system) = &self.system {
+            text.push_str(&system.text(path)?);
+        }
         Some(text)
     }
 }
