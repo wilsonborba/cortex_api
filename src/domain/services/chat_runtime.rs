@@ -1209,6 +1209,11 @@ impl StageServices<Turn> for Run {
                     self_persona: turn.personas.self_persona.clone(),
                     bot_persona: turn.personas.bot_persona.clone(),
                     named_personas: turn.personas.named.clone(),
+                    call_tokens: crate::domain::services::thinking::answer_call_tokens(
+                        &self.runtime.config,
+                        accepted.tools_enabled,
+                        accepted.decision_tool,
+                    ),
                 },
             );
             let Ok(assembled) = assembled else {
