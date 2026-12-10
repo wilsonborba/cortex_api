@@ -183,15 +183,10 @@ async fn streams_verified_fsm_apk_and_supports_head_without_leaking_credentials(
     let key = "0123456789abcdef0123456789abcdef";
 
     let fsm_for_probe = spawn_mock_fsm(
-        format!("/cortex/media/{key}"),
-        "fsm-test-secret".to_owned(),
-        "200 OK",
-        "application/vnd.android.package-archive",
-        Some(sha.clone()),
-        None,
-        payload.clone(),
-    )
-    .await;
+        "/cortex/albums/android-release".into(),
+        "fsm-test-secret".to_owned(), "200 OK", "application/json", None, None,
+        serde_json::to_vec(&serde_json::json!({"items":[{"key":key,"checksum_sha256":sha,"size_bytes":len,"content_type":"application/vnd.android.package-archive","filename":"release.apk"}]})).unwrap(),
+    ).await;
     let app_probe = with_response_contract(android_downloads::router_for_release(Some(
         sample_release(fsm_for_probe, sha.clone(), len),
     )));
@@ -256,15 +251,10 @@ async fn streams_verified_fsm_apk_and_supports_head_without_leaking_credentials(
     assert_eq!(streamed.as_ref(), payload.as_slice());
 
     let fsm_for_head = spawn_mock_fsm(
-        format!("/cortex/media/{key}"),
-        "fsm-test-secret".to_owned(),
-        "200 OK",
-        "application/vnd.android.package-archive",
-        Some(sha.clone()),
-        None,
-        payload.clone(),
-    )
-    .await;
+        "/cortex/albums/android-release".into(),
+        "fsm-test-secret".to_owned(), "200 OK", "application/json", None, None,
+        serde_json::to_vec(&serde_json::json!({"items":[{"key":key,"checksum_sha256":sha,"size_bytes":len,"content_type":"application/vnd.android.package-archive","filename":"release.apk"}]})).unwrap(),
+    ).await;
     let app_head = with_response_contract(android_downloads::router_for_release(Some(
         sample_release(fsm_for_head, sha, len),
     )));
@@ -300,7 +290,7 @@ async fn metadata_mismatches_wrong_mime_and_fsm_404_fail_closed() {
 
     // Upstream 404 -> availability 200 available=false, APK 404
     let fsm_404_avail = spawn_mock_fsm(
-        format!("/cortex/media/{key}"),
+        "/cortex/albums/android-release".into(),
         "fsm-test-secret".to_owned(),
         "404 Not Found",
         "application/json",
@@ -1072,4 +1062,54 @@ async fn admin_apk_crud_persists_to_postgres_couchdb_and_fsm_and_drives_public_d
         .execute(&admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn availability_reads_only_bounded_album_metadata_and_rejects_bad_matches() {
+    use cortex_api::dal::remote::fsm::{FsmApkClient, FsmReadError};
+    let sha = "a".repeat(64);
+    let item = serde_json::json!({"key":"0123456789abcdef0123456789abcdef","checksum_sha256":sha,"size_bytes":123,"content_type":"application/vnd.android.package-archive","filename":"release.apk"});
+    let mut bad_hash = item.clone();
+    bad_hash["checksum_sha256"] = serde_json::json!("b".repeat(64));
+    for (body, expected) in [
+        (serde_json::json!({"items":[]}), FsmReadError::NotFound),
+        (
+            serde_json::json!({"items":[item.clone(),item.clone()]}),
+            FsmReadError::Unavailable,
+        ),
+        (
+            serde_json::json!({"items":[bad_hash]}),
+            FsmReadError::Unavailable,
+        ),
+    ] {
+        let server = spawn_mock_fsm(
+            "/cortex/albums/android-release".into(),
+            "fsm-test-secret".into(),
+            "200 OK",
+            "application/json",
+            None,
+            None,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        let client = FsmApkClient::new(sample_release(server, sha.clone(), 123));
+        assert_eq!(client.probe().await.unwrap_err(), expected);
+    }
+    let server = spawn_mock_fsm(
+        "/cortex/albums/android-release".into(),
+        "fsm-test-secret".into(),
+        "200 OK",
+        "application/json",
+        None,
+        Some(2 * 1024 * 1024 + 1),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        FsmApkClient::new(sample_release(server, sha, 123))
+            .probe()
+            .await
+            .unwrap_err(),
+        FsmReadError::Unavailable
+    );
 }
