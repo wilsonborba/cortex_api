@@ -392,7 +392,11 @@ impl Run {
                 .select_reasoning_effort(effective.effort.as_str());
         }
         let requested_profile = match turn.request.as_ref() {
-            TurnRequest::New(body) => body.model_id,
+            TurnRequest::New(body) => crate::domain::models::settings::default_model_profile(
+                defaults.model_id.as_deref(),
+                body.model_id,
+                provider.is_some(),
+            )?,
             TurnRequest::Next(_, body) => body.model_id,
         };
         if provider.is_some() && requested_profile.is_some() {
@@ -480,7 +484,11 @@ impl Run {
         }
         if temporary {
             let chat = match turn.request.as_ref() {
-                TurnRequest::New(body) => rt.temporary.start(caller, body.clone(), now).await?,
+                TurnRequest::New(body) => {
+                    let mut body = body.clone();
+                    body.model_id = requested_profile;
+                    rt.temporary.start(caller, body, now).await?
+                }
                 TurnRequest::Next(session, body) => {
                     rt.temporary
                         .append(caller, *session, body.clone(), now)
@@ -582,6 +590,7 @@ impl Run {
         let (mut prepared, persona_id) = match turn.request.as_ref() {
             TurnRequest::New(body) => {
                 let mut body = body.clone();
+                body.model_id = requested_profile;
                 body.file_ids = files.iter().map(|file| file.file_id.clone()).collect();
                 let persona_id = body.persona_id.clone();
                 (

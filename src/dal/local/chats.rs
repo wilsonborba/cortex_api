@@ -366,7 +366,7 @@ impl Chats {
         user: &str,
     ) -> Result<crate::domain::models::settings::UserChatDefaults, StorageError> {
         let row: Option<crate::domain::models::settings::UserChatDefaults> = sqlx::query_as(
-            "SELECT user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at
+            "SELECT user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at
              FROM user_chat_defaults
              WHERE user_id = $1",
         )
@@ -403,9 +403,10 @@ impl Chats {
             })
             .unwrap_or(current.web_mode);
         let cli_auto_update = patch.cli_auto_update.unwrap_or(current.cli_auto_update);
+        let model_id = patch.model_id.clone().unwrap_or(current.model_id);
         Ok(sqlx::query_as(
-            "INSERT INTO user_chat_defaults (user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+            "INSERT INTO user_chat_defaults (user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
              ON CONFLICT (user_id) DO UPDATE SET
                 effort = EXCLUDED.effort,
                 memory_scope = EXCLUDED.memory_scope,
@@ -413,8 +414,9 @@ impl Chats {
                 needs_web = EXCLUDED.needs_web,
                 web_mode = EXCLUDED.web_mode,
                 cli_auto_update = EXCLUDED.cli_auto_update,
+                model_id = EXCLUDED.model_id,
                 updated_at = now()
-             RETURNING user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, updated_at",
+             RETURNING user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at",
         )
         .bind(user)
         .bind(&effort)
@@ -423,6 +425,7 @@ impl Chats {
         .bind(needs_web)
         .bind(&web_mode)
         .bind(cli_auto_update)
+        .bind(model_id)
         .fetch_one(&self.pool)
         .await?)
     }

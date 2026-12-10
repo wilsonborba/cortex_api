@@ -31,6 +31,42 @@ fn client() -> Result<reqwest::Client, DriverError> {
         .map_err(|_| DriverError::Provider(ProviderFailure::Unavailable))
 }
 
+/// Non-generating authentication check. No upstream account metadata is exposed.
+pub async fn validate_key(key: &str) -> Result<(), DriverError> {
+    validate_key_at(&format!("{ORIGIN}/key"), key).await
+}
+async fn validate_key_at(url: &str, key: &str) -> Result<(), DriverError> {
+    let request = ProviderRequest::openrouter("validation/only".into(), key.to_owned())
+        .ok_or(DriverError::Provider(ProviderFailure::Unauthorized))?;
+    let response = client()?
+        .get(url)
+        .bearer_auth(request.key())
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| DriverError::Provider(ProviderFailure::Unavailable))?;
+    if !response.status().is_success() {
+        return Err(DriverError::Provider(ProviderFailure::from_status(
+            response.status().as_u16(),
+        )));
+    }
+    let mut bytes = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| DriverError::Provider(ProviderFailure::Unavailable))?;
+        if bytes.len().saturating_add(chunk.len()) > 65536 {
+            return Err(DriverError::Provider(ProviderFailure::Protocol));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| DriverError::Provider(ProviderFailure::Protocol))?;
+    if !value["data"].is_object() {
+        return Err(DriverError::Provider(ProviderFailure::Protocol));
+    }
+    Ok(())
+}
+
 async fn catalog_values() -> Result<Arc<Vec<Value>>, DriverError> {
     let mut cache = CATALOG.get_or_init(|| Mutex::new(None)).lock().await;
     if let Some((at, values)) = cache
@@ -1057,5 +1093,50 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod key_validation_tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    #[tokio::test]
+    async fn non_generating_key_check_uses_only_bound_auth_and_redacted_errors() {
+        for status in [200, 401] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 8192];
+                let n = socket.read(&mut bytes).await.unwrap();
+                let text = String::from_utf8(bytes[..n].to_vec()).unwrap();
+                assert!(text.starts_with("GET /key HTTP/1.1"));
+                assert!(
+                    text.to_lowercase()
+                        .contains("authorization: bearer fixture-private-key")
+                );
+                assert!(!text.contains("model"));
+                let body = if status == 200 {
+                    r#"{"data":{"label":"PRIVATE-ACCOUNT-LABEL"}}"#
+                } else {
+                    r#"{"error":{"message":"PRIVATE-KEY-ERROR"}}"#
+                };
+                socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            let result =
+                validate_key_at(&format!("http://{address}/key"), "fixture-private-key").await;
+            if status == 200 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DriverError::Provider(ProviderFailure::Unauthorized))
+                ));
+            }
+            task.await.unwrap();
+        }
     }
 }
