@@ -1690,11 +1690,13 @@ mod tests {
     async fn cancellation_interrupts_a_stalled_readiness_body() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stalled, body_started) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = request(&mut stream).await;
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}").await.unwrap();
             stream.flush().await.unwrap();
+            stalled.send(()).unwrap();
             let mut buffer = [0; 8];
             let _ =
                 tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buffer))
@@ -1709,7 +1711,10 @@ mod tests {
             let prism = prism.clone();
             tokio::spawn(async move { prism.call(&output, input(), events, cancel).await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), body_started)
+            .await
+            .expect("readiness request should reach the stalled response")
+            .unwrap();
         cancel_tx.send(true).unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await

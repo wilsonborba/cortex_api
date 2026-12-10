@@ -5,7 +5,7 @@
   "service": {
     "unit_name": "prism.service",
     "loopback_address": "127.0.0.1",
-    "fixed_port": 49100,
+    "fixed_port": 29100,
     "cortex_binding": "cortex-api.service"
   },
   "profiles": {
@@ -35,7 +35,7 @@
       "path": "deploy/prism/prism-launch",
       "target_path": "/usr/local/bin/prism-launch",
       "mode": "0755",
-      "sha256": "baa01f80ca5838435825aa4109be4889ad81c09a6626d8390011617a272a778a"
+      "sha256": "01bc19ebab5ca08ba5d5aee5f5cc4766a4e2e0e1a90d2a20bdfcf14dcaf248eb"
     },
     {
       "path": "deploy/prism/prism-tmpfiles.conf",
