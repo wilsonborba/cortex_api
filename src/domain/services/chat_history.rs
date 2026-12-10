@@ -199,6 +199,7 @@ impl ChatHistory {
             })
         };
         Some(OutputRunMetadata {
+            stages: record.stages.clone(),
             provider_cost,
             error_number,
             total_ms: record.total_ms,
