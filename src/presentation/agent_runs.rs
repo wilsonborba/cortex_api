@@ -733,6 +733,7 @@ fn start_bound_child(
             caller,
             crate::domain::models::chat_runtime::TurnRequest::New(body),
         );
+        turn.provider_request = parent_control.provider_request();
         inherit_parent_workspace_context(&mut turn, &parent_control);
         turn.tools_enabled = true;
         turn.tools_protocol_v2 = true;

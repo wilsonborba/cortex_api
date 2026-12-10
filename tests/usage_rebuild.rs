@@ -11,6 +11,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 fn call(now: chrono::DateTime<Utc>, input: u64, output: u64, images: u32, audio: u32) -> ModelCall {
     ModelCall {
+        provider_cost_nanodollars: None,
         images: Some(images),
         audio: Some(audio),
         role: "answer".into(),

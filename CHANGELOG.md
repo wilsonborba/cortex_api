@@ -1,3 +1,10 @@
+## 2.14.0
+
+- Route explicitly selected OpenRouter models through the existing authenticated Cortex conversation, tools, supervised approvals, history and accounting. Model limits and text, image, tool and reasoning capabilities come from the current provider catalog; external models do not acquire a local model profile or GPU lifecycle.
+- Keep BYOK credentials request-scoped and private reasoning continuation in bounded memory only. Preserve provider-native call IDs and defer extra parallel requests without executing them. Context packing accounts for private continuation bytes.
+- Migration 23 declares external model identities and scalar per-call usage/cost before run documents are saved. Report provider-measured cost separately from unknown or partial cost; credentials and provider reasoning never enter run documents or SQL.
+- Preserve measured usage and cost on output-limit completion. Return explicit incomplete outcome 1076, retain partial public text and never dispatch incomplete tool arguments.
+
 ## 2.13.6
 
 - Compare the two most recent actual successful observations when detecting unchanged reads. A,B,A remains eligible because the latest evidence changed; synthetic blocked results never count as observations.

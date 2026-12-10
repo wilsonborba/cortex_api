@@ -38,7 +38,19 @@ impl ModelDriver for ModelRouter {
         events: mpsc::UnboundedSender<DriverEvent>,
         mut cancel: watch::Receiver<bool>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
-        if output.profile().uses_prism() {
+        if output.provider().is_some() {
+            return Box::pin(super::openrouter::call(
+                output,
+                input,
+                events,
+                cancel,
+                &self.queue,
+            ));
+        }
+        if output
+            .local_profile()
+            .is_some_and(|profile| profile.uses_prism())
+        {
             Box::pin(async move {
                 let _ = events.send(DriverEvent::Waiting);
                 let permit = tokio::select! {

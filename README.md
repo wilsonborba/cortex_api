@@ -62,6 +62,29 @@ The shield uses deterministic EN/PT/TH rules and the publisher ProtectAI
 is English-focused, and the publisher project is archived. No multilingual or
 jailbreak detection guarantee is made. Missing model files fail closed.
 
+## OpenRouter models
+
+The authenticated chat route accepts an explicit OpenRouter selection with
+`x-cortex-provider: openrouter`, `x-cortex-provider-model: <provider/model>` and
+`x-cortex-provider-key: <BYOK key>`. All three headers must occur exactly once.
+Credentials remain request-scoped; callers must supply them again for a later
+turn. The API accepts no caller-selected provider endpoint. Apply migration 23
+before starting this version.
+
+`GET /models?provider=openrouter` returns current advertised capabilities, usable
+Cortex limits and upstream limits. The OpenRouter context cap is 32768 tokens,
+independent of the 8192-token local allocation; the provider window and remaining
+per-agent budget can reduce it. The existing output reserve still applies. External models use the normal Cortex
+conversation and approval ledger without starting a local GPU model. Unsupported
+tool/image features are not sent. Private provider reasoning is never public
+activity; bounded provider-only continuation stays in memory for the active turn.
+
+Run metadata reports measured provider USD cost when available. Unknown and
+partially reported cost remain explicit, and the displayed sum covers the model
+calls in those output records. A provider output limit returns incomplete outcome
+1076 while preserving partial public text and measured usage/cost; unfinished
+tool arguments do not dispatch.
+
 ## Optional Bonsai profiles
 
 Bonsai 2.5 T1 is disabled by default. To enable it, set the service-only

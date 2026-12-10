@@ -597,6 +597,7 @@ impl ModelDriver for Ollama {
                 0
             };
             let usage = ModelCall {
+                provider_cost_nanodollars: None,
                 images: Some(images),
                 audio: None,
                 role: input.role.clone(),

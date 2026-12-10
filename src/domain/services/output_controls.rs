@@ -20,6 +20,7 @@ pub struct Control {
     started_at: Instant,
     pub(crate) tool_gate: Arc<Mutex<bool>>,
     model_profile: Arc<Mutex<Option<crate::domain::models::model_profile::ModelProfile>>>,
+    provider_request: Arc<Mutex<Option<crate::domain::models::provider::ProviderRequest>>>,
     tools_protocol_v2: Arc<Mutex<bool>>,
     workspace_context: Arc<Mutex<Option<crate::domain::models::context::WorkspaceContextSnapshot>>>,
     event_sink: Arc<Mutex<Option<crate::domain::services::events::EventSink>>>,
@@ -54,6 +55,7 @@ impl Control {
             started_at: Instant::now(),
             tool_gate: Arc::new(Mutex::new(false)),
             model_profile: Arc::new(Mutex::new(None)),
+            provider_request: Arc::new(Mutex::new(None)),
             tools_protocol_v2: Arc::new(Mutex::new(false)),
             workspace_context: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
@@ -250,6 +252,21 @@ impl Control {
         *self.model_profile.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn set_provider_request(
+        &self,
+        request: Option<crate::domain::models::provider::ProviderRequest>,
+    ) {
+        *self
+            .provider_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = request;
+    }
+    pub fn provider_request(&self) -> Option<crate::domain::models::provider::ProviderRequest> {
+        self.provider_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
     pub fn set_tools_protocol_v2(&self, enabled: bool) {
         *self
             .tools_protocol_v2
