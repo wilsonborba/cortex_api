@@ -51,10 +51,18 @@ pub struct OutputDetails {
 #[derive(Serialize)]
 pub struct OutputRunMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cost: Option<OutputProviderCost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_number: Option<u16>,
     pub total_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<OutputTokenCounts>,
+}
+#[derive(Serialize)]
+pub struct OutputProviderCost {
+    /// Provider-reported USD, rounded to the nearest billionth of a dollar.
+    pub usd: Option<String>,
+    pub complete: bool,
 }
 #[derive(Serialize)]
 pub struct OutputTokenCounts {

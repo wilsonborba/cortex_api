@@ -386,7 +386,9 @@ impl Prism {
         Box::pin(async move {
             if !self.config.bonsai_enabled
                 || !self.config.prism_url_is_loopback()
-                || !output.profile().uses_prism()
+                || !output
+                    .local_profile()
+                    .is_some_and(|profile| profile.uses_prism())
                 || self.supervisor.is_none()
                 || !input.temperature.is_finite()
                 || input.temperature < 0.0
@@ -399,7 +401,7 @@ impl Prism {
             }
             let messages = messages(&input)?;
             let mut body = json!({
-                "model": output.profile().runtime_alias().ok_or(DriverError::InvalidInput)?,
+                "model": output.local_profile().and_then(|profile| profile.runtime_alias()).ok_or(DriverError::InvalidInput)?,
                 "messages": messages,
                 "temperature": input.temperature,
                 "max_tokens": input.max_tokens,
@@ -438,7 +440,7 @@ impl Prism {
                 self.supervisor.as_ref().map(std::sync::Arc::clone),
             );
             drop(self.idle.gate.lock().await);
-            let profile = output.profile();
+            let profile = output.local_profile().ok_or(DriverError::InvalidInput)?;
             if let Some(supervisor) = &self.supervisor {
                 let alias = match profile.runtime_alias() {
                     Some(alias) => alias,
@@ -826,6 +828,7 @@ impl Prism {
             });
             let usage_measured = prompt_tokens.is_some() && completion_tokens.is_some();
             let usage = ModelCall {
+                provider_cost_nanodollars: None,
                 images: Some(0),
                 audio: None,
                 role: input.role.clone(),

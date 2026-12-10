@@ -253,6 +253,7 @@ fn record(user: &str, total_ms: u64, success: bool) -> RunRecord {
         }],
         calls: (0..2)
             .map(|i| ModelCall {
+                provider_cost_nanodollars: None,
                 images: None,
                 audio: None,
                 role: if i == 0 { "queries" } else { "answer" }.into(),

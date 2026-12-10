@@ -71,6 +71,8 @@ pub struct Turn {
     /// Set only from the negotiated mapped-v3 header (Cortex 1.8).
     pub decision_tool: bool,
     pub request: Arc<TurnRequest>,
+    /// Request-scoped BYOK selection; never serialized into chat/storage DTOs.
+    pub provider_request: Option<crate::domain::models::provider::ProviderRequest>,
     pub accepted: Option<Arc<AcceptedTurn>>,
     /// Server-populated snapshot inherited from the bound active parent output.
     /// Public chat request bodies cannot set this field.
@@ -102,6 +104,7 @@ impl Turn {
             tools_protocol_v2: false,
             decision_tool: false,
             request: Arc::new(request),
+            provider_request: None,
             accepted: None,
             inherited_workspace_context: None,
             files: vec![],
@@ -132,7 +135,11 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
     }
     fn files_before_other_gather(&self) -> bool {
         self.accepted.as_ref().is_some_and(|accepted| {
-            accepted.model.profile().uses_prism() && !accepted.images.is_empty()
+            accepted
+                .model
+                .local_profile()
+                .is_some_and(|profile| profile.uses_prism())
+                && !accepted.images.is_empty()
         })
     }
     fn merge_gather(previous: &Self, files: Self, memory: Self, web: Self) -> Self {
