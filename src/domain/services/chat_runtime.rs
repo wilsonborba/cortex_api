@@ -1580,6 +1580,9 @@ impl StageServices<Turn> for Run {
                 // Clients show the saved prefix first, then the new tokens.
                 self.events.send(NativeEvent::Token(c.prefix.clone()));
             }
+            self.control.tools.set_evidence_verification_required(
+                accepted.effort == crate::domain::models::settings::EffortTier::High,
+            );
             let mut tool_results = self.tool_results.lock().await;
             let outcome = self
                 .runtime
@@ -1624,6 +1627,7 @@ impl StageServices<Turn> for Run {
                     }
                     let mut critic_calls = vec![outcome.usage];
                     if accepted.effort == crate::domain::models::settings::EffortTier::High
+                        && !self.control.tools.evidence_verification_handled()
                         && outcome.error.is_none()
                         && !turn.answer.trim().is_empty()
                         && !*self.cancel.borrow()
