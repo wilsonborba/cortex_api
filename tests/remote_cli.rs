@@ -1143,6 +1143,40 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             "the approval display must carry the model's reason (Cortex 1.7)"
         );
         let action_id = first["data"]["action_id"].as_str().unwrap();
+        // Advisory assessment never bypasses existing action ownership or
+        // decisions. These requests all fail before loading optional models.
+        sqlx::query("UPDATE chats SET chat_origin='cli' WHERE session_id=$1")
+            .bind(chat).execute(&pool).await.unwrap();
+        let assess_path = format!("{path}/{action_id}/assessment?human_message_count=1");
+        let assessment_body = json!({"schema_version":1,"operation_digest":"0".repeat(64),
+            "command":{"argv":command_arguments["argv"],"cwd":"/fixture","execution_kind":"argv"},
+            "task":{"human_messages":[]},"history":[]});
+        for caller in [None, Some("other-owner")] {
+            let (status, _) = json_req(&app,"POST",&assess_path,caller,Some(assessment_body.clone())).await;
+            assert!(!status.is_success(),"assessment must enforce the actual authenticated owner");
+        }
+        let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(assessment_body.clone())).await;
+        assert_eq!(status,StatusCode::CONFLICT,"mismatched operation digest cannot assess");
+        let mut private_thinking=assessment_body.clone();private_thinking["task"]["agent_reasoning"]=json!("not accepted");
+        let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(private_thinking)).await;
+        assert_eq!(status,StatusCode::UNPROCESSABLE_ENTITY);
+        for denied_or_expired in ["denied", "expired"] {
+            if denied_or_expired=="denied" {
+                sqlx::query("UPDATE remote_cli_output_actions SET approved=false WHERE action_id=$1")
+                    .bind(Uuid::parse_str(action_id).unwrap()).execute(&pool).await.unwrap();
+            } else {
+                sqlx::query("UPDATE remote_cli_output_actions SET approved=NULL,expires_at=NOW()-INTERVAL '1 second' WHERE action_id=$1")
+                    .bind(Uuid::parse_str(action_id).unwrap()).execute(&pool).await.unwrap();
+            }
+            let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(assessment_body.clone())).await;
+            assert_eq!(status,StatusCode::CONFLICT,"{denied_or_expired} action cannot request another verdict");
+        }
+        sqlx::query("UPDATE remote_cli_output_actions SET approved=NULL,expires_at=$2 WHERE action_id=$1")
+            .bind(Uuid::parse_str(action_id).unwrap())
+            .bind(chrono::DateTime::parse_from_rfc3339(first["data"]["expires_at"].as_str().unwrap()).unwrap().with_timezone(&chrono::Utc))
+            .execute(&pool).await.unwrap();
+        let claimed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_output_actions WHERE claimed_at IS NOT NULL")
+            .fetch_one(&pool).await.unwrap();assert_eq!(claimed,0,"assessment never claims or dispatches a command");
         let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
         let (progress_status, progress) = json_req(
             &app,
