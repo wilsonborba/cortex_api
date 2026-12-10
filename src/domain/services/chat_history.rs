@@ -269,6 +269,12 @@ impl ChatHistory {
                 Err(_) => break,
             }
         }
+        let input_ids: Vec<_> = inputs.iter().map(|input| input.input_id).collect();
+        let input_origins = self
+            .repo
+            .page_origins(&scope, session, &input_ids)
+            .await
+            .map_err(error)?;
         let mut input_attachments = std::collections::HashMap::<Uuid, Vec<AttachmentRef>>::new();
         if !inputs.is_empty() {
             let ids = inputs
@@ -320,6 +326,7 @@ impl ChatHistory {
             },
             inputs,
             input_attachments,
+            input_origins,
             outputs,
         })
     }
