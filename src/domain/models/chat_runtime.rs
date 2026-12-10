@@ -37,6 +37,8 @@ pub struct AcceptedTurn {
     pub images: Vec<String>,
     pub model: OutputModel,
     pub history: Vec<Exchange>,
+    /// Completed SQL turns eligible for this request, before cache limiting.
+    pub history_total_count: u64,
     /// Temporary chat files. Permanent chat files are read in Gather.
     pub temporary_files: Vec<ContextText>,
     pub workspace_context: Option<ContextText>,

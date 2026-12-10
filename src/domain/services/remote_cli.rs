@@ -1618,6 +1618,43 @@ mod local_session_tests {
     }
 
     #[tokio::test]
+    async fn approval_delivery_supports_private_execution_without_phone_presence() {
+        let svc = RemoteCliService::in_memory(15_000, 10_000, 1_000);
+        let private = svc
+            .register_with_phone_control("alice", "local", "linux", false, 100)
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"approval_id": "private-action", "action": "cwd: /tmp\ncommand: [ls]"});
+        svc.post_output_approval_request(&private.session_id, "alice", payload.clone(), 101)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.post_output_approval_request(&private.session_id, "bob", payload.clone(), 102)
+                .await,
+            Err(RemoteCliError::Forbidden)
+        );
+        assert!(svc.list_sessions("alice", 103).await.unwrap().is_empty());
+        assert!(matches!(
+            svc.ctrl_events_since(&private.session_id, "alice", 0).await,
+            Err(RemoteCliError::NotFound)
+        ));
+        let phone = svc
+            .register("alice", "phone-enabled", "linux", 104)
+            .await
+            .unwrap();
+        svc.post_output_approval_request(&phone.session_id, "alice", payload.clone(), 105)
+            .await
+            .unwrap();
+        let (events, _) = svc
+            .ctrl_events_since(&phone.session_id, "alice", 0)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, RemoteEventKind::ApprovalRequest);
+        assert_eq!(events[0].payload, payload);
+    }
+
+    #[tokio::test]
     async fn legacy_session_registration_keeps_phone_control_enabled() {
         let store = InMemoryRemoteCliStore::default();
         let session = store
@@ -2057,6 +2094,30 @@ impl RemoteCliService {
         self.notify_cli(session_id, ev.id).await;
         self.notify_ctrl(session_id, 0).await;
         Ok(ev)
+    }
+
+    /// Private execution sessions use the same approval ledger without exposing
+    /// a phone-control event stream. Validate the owner even when no event is sent.
+    pub async fn post_output_approval_request(
+        &self,
+        session_id: &str,
+        caller: &str,
+        payload: serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), RemoteCliError> {
+        let session = self.store.heartbeat(session_id, caller, now_ms).await?;
+        if session.phone_control {
+            self.post_cli_event(
+                session_id,
+                caller,
+                RemoteEventKind::ApprovalRequest,
+                payload,
+                None,
+                now_ms,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn post_cli_event(
