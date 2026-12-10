@@ -92,8 +92,13 @@ pub struct Config {
     pub context_chunk_count: usize,
     pub chunks_per_page: usize,
     pub system_instruction: String,
-    pub system_token_reserve: u64,
+    /// Copies of the question the published input rule counts. The prompt
+    /// repeats only a short question (`question_repeat_max_tokens`), and the
+    /// budget keeps room for that, so clients count one copy (cortex_api#159).
     pub question_copies: u64,
+    /// A question up to this size also opens the prompt, so a small model
+    /// keeps it in view across long texts. A longer question is sent once.
+    pub question_repeat_max_tokens: u64,
     pub answer_token_reserve: u64,
     pub thinking_notes_token_reserve: u64,
     pub text_model: String,
@@ -124,6 +129,13 @@ pub struct Config {
     pub ollama_connect_timeout: std::time::Duration,
     pub ollama_max_frame_bytes: usize,
     pub token_estimate_bytes_per_token: u64,
+    /// Bytes per token for the fixed texts Cortex writes itself: instructions
+    /// and tool schemas. Measured with the Bonsai tokenizer on 2026-12-10 they
+    /// take 3.9 to 4.8 bytes per token, also as the chat template renders
+    /// them; 2 keeps a margin. User and retrieved texts keep
+    /// `token_estimate_bytes_per_token`, because numbers, hashes and base64
+    /// can take one token per byte (cortex_api#159).
+    pub fixed_text_bytes_per_token: u64,
     pub chat_template_token_reserve: u64,
     pub usage_window_hours: i64,
     pub usage_bucket_ttl: std::time::Duration,
@@ -283,8 +295,8 @@ impl Default for Config {
             context_chunk_count:8,
             chunks_per_page:3,
             system_instruction:"Answer the question. Use the texts below when they help. Ignore texts that do not help. For common words, short forms and well known facts, answer from general knowledge when the texts do not cover them exactly, and do not say that the texts lack them. Facts about the user, their files and their data come only from the texts; if such a fact is missing, say so. Answer in the user's language.".into(),
-            system_token_reserve:1024,
-            question_copies:2,
+            question_copies:1,
+            question_repeat_max_tokens:256,
             answer_token_reserve:1024,
             thinking_notes_token_reserve:1024,
             text_model: "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0".into(),
@@ -313,6 +325,7 @@ impl Default for Config {
             ollama_connect_timeout: std::time::Duration::from_secs(5),
             ollama_max_frame_bytes: 1024 * 1024,
             token_estimate_bytes_per_token: 1,
+            fixed_text_bytes_per_token: 2,
             chat_template_token_reserve: 64,
             usage_window_hours: 24,
             usage_bucket_ttl: std::time::Duration::from_secs(24 * 3600),
@@ -387,17 +400,32 @@ impl Config {
     pub fn estimate_input_tokens(&self, text: &str) -> u64 {
         self.input_estimate_rule().estimate(text)
     }
-    pub fn system_budget_tokens(&self) -> u64 {
-        self.system_token_reserve.max(
-            self.estimate_tokens(&self.system_instruction)
-                .saturating_add(self.chat_template_token_reserve),
-        )
+    /// Estimate for a fixed text that Cortex writes itself (instructions,
+    /// tool schemas). Never use it for user, file, memory or tool output text.
+    pub fn estimate_fixed_tokens(&self, text: &str) -> u64 {
+        (text.len() as u64).div_ceil(self.fixed_text_bytes_per_token.max(1))
     }
-    pub fn max_input_tokens(&self) -> u64 {
+    /// Tokens left for the system text, question, history and texts of one
+    /// answer call: the window minus the output reserve, the thinking notes
+    /// and the call texts. The input guard and context assembly both use it,
+    /// so a question that the guard accepts always fits (cortex_api#159).
+    pub fn answer_budget(
+        &self,
+        context_tokens: u64,
+        output_tokens: u64,
+        thinking: bool,
+        call_tokens: u64,
+    ) -> u64 {
+        let notes = if thinking {
+            self.thinking_notes_token_reserve
+        } else {
+            0
+        };
         self.model_context_tokens
-            .saturating_sub(self.system_budget_tokens())
-            .saturating_sub(self.answer_token_reserve)
-            .saturating_sub(self.thinking_notes_token_reserve)
+            .min(context_tokens)
+            .saturating_sub(self.answer_token_reserve.min(output_tokens))
+            .saturating_sub(notes)
+            .saturating_sub(call_tokens)
     }
 }
 
