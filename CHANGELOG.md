@@ -1,3 +1,9 @@
+## 2.13.5
+
+- Detect unchanged successful filesystem observations across the whole turn, including explicit `find -exec stat` reader commands. Further identical observations are blocked after two equal results; file changes, explicit decisions and other successful command effects permit a fresh observation window.
+- After two blocked recovery attempts, request one final answer from bounded recorded observations with no tools or previous assistant tool-call messages. Preserve failures, incomplete coverage and uncertain effects; reject an empty or raw tool-call answer as nonprogress. Every provider generation remains counted.
+- Validate with the independent two-file fixture through the real supervised CLI controller and Bonsai backend: distinct approved measurement commands, 2 files and 11 logical bytes. Approvals, exact argv and at-most-once execution claims are unchanged.
+
 ## 2.13.4
 
 - Once actual tool results exist, stop reinjecting stale pre-execution work notes. Retain the question and verified action observations.
