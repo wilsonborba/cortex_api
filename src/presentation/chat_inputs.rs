@@ -730,12 +730,12 @@ async fn tool_progress(
     // A question to the user has no output action: it waits for an answer,
     // and the turn deadline still applies (Cortex 1.8).
     let (state, remaining_ms) =
-        if pending.name == crate::domain::models::tools::ToolName::RequestDecision {
+        if let Some(waiting_state) = nonexecuting_approval_state(pending.name) {
             let remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
             if remaining_ms == 0 {
                 return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
             }
-            ("awaiting_decision", remaining_ms)
+            (waiting_state, remaining_ms)
         } else {
             action_progress(&runtime, &control, &user, session, output, &body, &pending)
                 .await
@@ -760,6 +760,20 @@ async fn tool_progress(
         ),
     )
         .into_response())
+}
+
+/// Questions and unstarted delegation approvals have no OS action claim. Their
+/// exact pending call and owner are checked above; only the accepted turn lease
+/// is refreshed, and no child/model/tool is dispatched by this heartbeat.
+fn nonexecuting_approval_state(
+    name: crate::domain::models::tools::ToolName,
+) -> Option<&'static str> {
+    use crate::domain::models::tools::ToolName;
+    match name {
+        ToolName::RequestDecision => Some("awaiting_decision"),
+        ToolName::InvokeSubagent => Some("awaiting_delegation"),
+        _ => None,
+    }
 }
 
 /// The approval state of an action call and the time it may still wait.
