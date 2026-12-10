@@ -1,5 +1,7 @@
 ## 2.15.1
 
+- Include existing owner-checked operational phase/status/duration metadata in saved output history so clients can restore progress without executing tools. No note, reasoning or tool-result content is added to the durable run format.
+
 - Remove task-specific directory-inspector recommendations and filesystem path/word heuristics. Tool-enabled turns use the same schema/result/approval/recovery harness for every task; web use follows the explicit web setting instead of path matching.
 - Runtime profiles admit declared computer facts only. Legacy custom executable recommendation prose is excluded, including older clients' directory-inspector promotion. The explicitly invoked CLI utility remains compatible and is not proof of general harness acceptance.
 
