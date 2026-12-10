@@ -18,3 +18,5 @@ pub mod remote_documents;
 pub mod research_sources;
 
 pub mod provider_usage;
+
+pub mod history_summaries;

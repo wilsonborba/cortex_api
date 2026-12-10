@@ -316,7 +316,12 @@ pub const PROVIDER_OUTPUT_LIMIT: ProcessNumber = ProcessNumber {
     number: 1076,
     message: "The provider reached its output limit; the partial answer is incomplete and no tool request from that response was executed",
 };
+pub const HISTORY_COMPACTION_INCOMPLETE: ProcessNumber = ProcessNumber {
+    number: 1077,
+    message: "Earlier history could not be fully summarized; original messages are retained and context coverage may be incomplete",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
+    HISTORY_COMPACTION_INCOMPLETE,
     PROVIDER_OUTPUT_LIMIT,
     PROVIDER_UNAUTHORIZED,
     PROVIDER_CREDITS,

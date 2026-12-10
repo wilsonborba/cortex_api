@@ -109,6 +109,47 @@ impl TemporaryChats {
             .chat
             .ok_or(process_numbers::CHAT_NOT_FOUND)
     }
+    async fn delete_kind(
+        &self,
+        caller: &Caller,
+        id: Uuid,
+        chat: bool,
+    ) -> Result<TemporaryData, ProcessNumber> {
+        let deadline = tokio::time::Instant::now() + self.config.cache_operation_timeout;
+        loop {
+            let snapshot = self.data(caller, id).await?;
+            if (chat && snapshot.data.chat.is_none()) || (!chat && snapshot.data.file.is_none()) {
+                return Err(process_numbers::CHAT_NOT_FOUND);
+            }
+            if self
+                .store
+                .remove(id, &snapshot)
+                .await
+                .map_err(|_| process_numbers::TEMPORARY_UNAVAILABLE)?
+            {
+                return Ok(snapshot.data);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(process_numbers::TEMPORARY_UNAVAILABLE);
+            }
+        }
+    }
+    /// The cache record (including input, outputs and attached copies) is removed
+    /// atomically. Separately uploaded file records retain their own expiry.
+    pub async fn delete_chat(&self, caller: &Caller, id: Uuid) -> Result<Vec<Uuid>, ProcessNumber> {
+        let data = self.delete_kind(caller, id, true).await?;
+        Ok(data
+            .chat
+            .into_iter()
+            .flat_map(|chat| chat.outputs)
+            .map(|record| record.output.output_id)
+            .collect())
+    }
+    /// Remove one temporary uploaded copy, never the original resource.
+    pub async fn delete_file(&self, caller: &Caller, id: Uuid) -> Result<(), ProcessNumber> {
+        self.delete_kind(caller, id, false).await?;
+        Ok(())
+    }
     async fn files(
         &self,
         caller: &Caller,

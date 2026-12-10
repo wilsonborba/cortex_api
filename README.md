@@ -67,7 +67,7 @@ jailbreak detection guarantee is made. Missing model files fail closed.
 The authenticated chat route accepts an explicit OpenRouter selection with
 `x-cortex-provider: openrouter`, `x-cortex-provider-model: <provider/model>` and
 `x-cortex-provider-key: <BYOK key>`. All three headers must occur exactly once.
-Credentials remain request-scoped; callers must supply them again for a later
+Temporary OpenRouter turns are rejected before generation. Credentials remain request-scoped; callers must supply them again for a later
 turn. The API accepts no caller-selected provider endpoint. Apply migration 23
 before starting this version.
 
@@ -84,6 +84,29 @@ partially reported cost remain explicit, and the displayed sum covers the model
 calls in those output records. A provider output limit returns incomplete outcome
 1076 while preserving partial public text and measured usage/cost; unfinished
 tool arguments do not dispatch.
+
+## History compaction
+
+Permanent chats can reuse a lossy summary of older public inputs and final
+answers. Under cache/history pressure, one bounded model call processes an
+ordered prefix of whole exchanges, keeping the newest four exchanges raw.
+A checkpoint covers only its exact immutable source prefix; continuation
+requests exclude their source answer and all later content. Raw history is
+never replaced or deleted by compaction.
+
+Migration 24 declares the summary schema and relational ownership/source
+references before the private Couch payload is written. Failed writes use the
+existing cleanup reservation; deleting a chat queues its summary documents.
+Temporary chats do not create these checkpoints. Private thinking is excluded
+from compaction input and generated summary tokens are not public answer tokens.
+
+Compaction calls use the selected model, its context/output limits and remaining
+agent budget. The main answer keeps a protected reservation. At most 32 whole
+exchanges enter one call, and at most one call runs per turn; large histories can
+remain partially uncovered. An oversized source, incomplete generation or
+unavailable store leaves original records intact and produces a coverage notice.
+The client distinguishes raw, summarized and omitted turns. All measured calls
+and provider costs are included in normal run accounting.
 
 ## Optional Bonsai profiles
 
@@ -157,3 +180,13 @@ Replay enforces session ownership and resolves only the documents referenced by 
 ### CLI prompt attachments
 
 The CLI command stream retains the ordered `file_ids` and can include `attachments` with `file_id`, `name`, `content_type` and `size_bytes`. These optional display fields come from the file's Hippocampus graph in the authenticated user's Cortex scope. The same fields are available under `input_attachments` in saved chat history. Missing metadata leaves the original association intact. File contents continue to use the authenticated `GET /files/{file_id}/content?app_id=cortex` route.
+
+### Accepted temporary output recovery and cleanup
+
+Trusted callers use the existing authenticated user identity and explicit app scope:
+
+- `GET /temporary/chats/{session_id}/outputs/{output_id}?app_id=annotations` reads an already accepted output. The envelope contains `temporary`, `app_id`, IDs, model, status, public text, timestamps and sources; it excludes the private input, thinking and file payloads. It cannot start a model.
+- `DELETE /temporary/chats/{session_id}?app_id=annotations` removes that scoped temporary context immediately and signals any live output controls. Missing, expired, foreign-owner and foreign-app records return 404. Repeated cleanup treats 404 as already absent; a late completion cannot recreate the record.
+- `DELETE /temporary/files/{file_id}?app_id=annotations` removes a separately uploaded temporary copy. Callers clean only copies they created after chat cleanup; originals and permanent files are untouched. File records have independent expiry and are not removed implicitly with a chat.
+
+These routes return `Cache-Control: no-store`. Reads, completions and deletes do not extend the original temporary TTL (3600 seconds); an accepted next input retains the existing renewal behavior. Persist accepted IDs from the `stage` SSE event with `stage=accept,status=started` before recovery. An interrupted or ambiguous start without those IDs must not be executed automatically again. Existing cancellation remains `PATCH /chats/{session_id}/outputs/{output_id}` with `{"status":"cancelled"}`; terminal conflicts require reading the existing result. Temporary processing does not enter permanent conversation history or global memory, and temporary OpenRouter calls remain explicitly unsupported before generation.
