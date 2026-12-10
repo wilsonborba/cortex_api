@@ -79,7 +79,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         cortex_api::dal::remote::cache::RedisCache::from_environment(),
         &config,
-    );
+    )
+    .with_file_metadata(hippocampus.clone());
     let (runtime, personas, agent_runs) = {
         use cortex_api::{
             dal::{

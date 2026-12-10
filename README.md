@@ -130,3 +130,7 @@ PostgreSQL owns the ordered event, session and command relationships, document I
 Migration 17 records the remote prompt source. Migration 18 installs the document references, schema definitions and cleanup queue. With the old writer stopped, run the explicit migrator with `cortex --prepare` to copy and read back every legacy payload while preserving its original columns. Running `migrate cortex` rechecks equality and applies migration 19. Use `test` for the isolated database pair. Existing migration files remain in the ledger for upgrades.
 
 Replay enforces session ownership and resolves only the documents referenced by the selected events. The cleanup queue retains failed-write reservations and follows event deletion on session expiry or unregister. Existing run-record validation and FSM retention are independent.
+
+### CLI prompt attachments
+
+The CLI command stream retains the ordered `file_ids` and can include `attachments` with `file_id`, `name`, `content_type` and `size_bytes`. These optional display fields come from the file's Hippocampus graph in the authenticated user's Cortex scope. The same fields are available under `input_attachments` in saved chat history. Missing metadata leaves the original association intact. File contents continue to use the authenticated `GET /files/{file_id}/content?app_id=cortex` route.

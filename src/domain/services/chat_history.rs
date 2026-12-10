@@ -271,7 +271,6 @@ impl ChatHistory {
         }
         let mut input_attachments = std::collections::HashMap::<Uuid, Vec<AttachmentRef>>::new();
         if !inputs.is_empty() {
-            use futures_util::{StreamExt, stream};
             let ids = inputs
                 .iter()
                 .map(|input| input.input_id)
@@ -283,35 +282,19 @@ impl ChatHistory {
                 .map_err(error)?;
             let unique: std::collections::HashSet<_> =
                 files.iter().map(|f| f.file_id.clone()).collect();
-            let names = stream::iter(unique)
-                .map(|id| {
-                    let scope = &scope;
-                    async move {
-                        let graph = self
-                            .hippocampus
-                            .graph(scope, Some(&format!("resource:{id}")), Some(1), Some(0))
-                            .await
-                            .ok();
-                        let name = graph.and_then(|g| {
-                            g["node"]["label"]
-                                .as_str()
-                                .filter(|n| !n.is_empty())
-                                .map(str::to_owned)
-                        });
-                        (id, name)
-                    }
-                })
-                .buffer_unordered(4)
-                .collect::<std::collections::HashMap<_, _>>()
-                .await;
+            let metadata = self.hippocampus.attachment_refs(&scope, unique).await;
             for file in files {
-                input_attachments
-                    .entry(file.input_id)
-                    .or_default()
-                    .push(AttachmentRef {
-                        name: names.get(&file.file_id).cloned().flatten(),
-                        file_id: file.file_id,
-                    });
+                input_attachments.entry(file.input_id).or_default().push(
+                    metadata
+                        .get(&file.file_id)
+                        .cloned()
+                        .unwrap_or(AttachmentRef {
+                            file_id: file.file_id,
+                            name: None,
+                            content_type: None,
+                            size_bytes: None,
+                        }),
+                );
             }
         }
         let (
