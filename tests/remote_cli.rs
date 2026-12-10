@@ -2877,3 +2877,165 @@ async fn remote_cli_chat_binding_is_owner_origin_cas_and_running_output_safe() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn resumed_input_origin_is_verified_owner_scoped_and_survives_remote_cleanup() {
+    dotenvy::dotenv().ok();
+    if std::env::var_os("CORTEX_TEST_DATABASE_URL").is_none() {
+        eprintln!("Skipping origin PostgreSQL roundtrip: test database not configured");
+        return;
+    }
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_input_origin_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            database::options(Target::Test)
+                .unwrap()
+                .options([("search_path", schema.as_str())]),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let repo = Chats { pool: pool.clone() };
+    let caller = cortex_api::domain::models::identity::Caller {
+        app_id: "cortex".into(),
+        user_id: Some("origin-owner".into()),
+        is_admin: false,
+    };
+    let prepared = cortex_api::domain::services::chat_session::new_permanent(
+        &Config::default(),
+        &caller,
+        serde_json::from_value(
+            json!({"app_id":"cortex","chat_origin":"cli","text":"original phone prompt"}),
+        )
+        .unwrap(),
+        &[],
+        chrono::Utc::now(),
+    )
+    .unwrap_or_else(|_| panic!("prepare origin fixture"));
+    repo.save_accepted(&prepared).await.unwrap();
+    let store = PostgresRemoteCliStore::new(pool.clone(), test_documents().await);
+    let remote = store
+        .register("origin-owner", "phone", "android", true, 1, 60_000)
+        .await
+        .unwrap();
+    store
+        .bind_chat(
+            &remote.session_id,
+            "origin-owner",
+            prepared.input.session_id,
+            None,
+        )
+        .await
+        .unwrap();
+    let wrong = store
+        .send_prompt(
+            &remote.session_id,
+            "origin-owner",
+            "different prompt",
+            &[],
+            Some("web"),
+            2,
+            60_000,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let accepted = |command| json!({"event":"stage","stage":"accept","status":"started","message":"Accepted","turn_id":prepared.output.output_id,"command_id":command});
+    store
+        .post_cli_event(
+            &remote.session_id,
+            "origin-owner",
+            RemoteEventKind::Progress,
+            &accepted(wrong.id),
+            None,
+            3,
+            60_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.page_origins(
+            &prepared.scope,
+            prepared.input.session_id,
+            &[prepared.input.input_id]
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    let command = store
+        .send_prompt(
+            &remote.session_id,
+            "origin-owner",
+            &prepared.input.text,
+            &[],
+            Some("phone"),
+            4,
+            60_000,
+            60_000,
+        )
+        .await
+        .unwrap();
+    store
+        .post_cli_event(
+            &remote.session_id,
+            "origin-owner",
+            RemoteEventKind::Progress,
+            &accepted(command.id),
+            None,
+            5,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let ids = [prepared.input.input_id];
+    let origins = repo
+        .page_origins(&prepared.scope, prepared.input.session_id, &ids)
+        .await
+        .unwrap();
+    assert_eq!(origins.get(&ids[0]).map(String::as_str), Some("phone"));
+    let foreign = cortex_api::domain::models::storage::AppUser {
+        app_id: "cortex".into(),
+        user_id: "other-owner".into(),
+    };
+    assert!(
+        repo.page_origins(&foreign, prepared.input.session_id, &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("DELETE FROM remote_cli_sessions WHERE session_id=$1")
+        .bind(Uuid::parse_str(&remote.session_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.page_origins(&prepared.scope, prepared.input.session_id, &ids)
+            .await
+            .unwrap(),
+        origins
+    );
+    sqlx::query("DELETE FROM chats WHERE session_id=$1")
+        .bind(prepared.input.session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_input_origins")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

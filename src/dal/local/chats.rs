@@ -39,6 +39,27 @@ impl Chats {
     pub async fn files(&self, s: &AppUser, id: Uuid) -> Result<Vec<InputFile>, StorageError> {
         Ok(sqlx::query_as("SELECT f.* FROM chat_input_files f JOIN chat_inputs i USING(input_id) JOIN chats c USING(session_id) WHERE f.input_id=$1 AND c.app_id=$2 AND c.user_id=$3 ORDER BY f.position").bind(id).bind(&s.app_id).bind(&s.user_id).fetch_all(&self.pool).await?)
     }
+    pub async fn page_origins(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        inputs: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>, StorageError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT origin.input_id, origin.origin FROM chat_input_origins origin
+             JOIN chat_inputs input USING(input_id) JOIN chats chat USING(session_id)
+             WHERE chat.session_id=$1 AND chat.app_id=$2 AND chat.user_id=$3
+             AND input.input_id=ANY($4)",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .bind(inputs)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn page_files(
         &self,
         scope: &AppUser,

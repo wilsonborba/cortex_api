@@ -93,5 +93,8 @@ pub struct ChatPage {
     pub inputs: Vec<ChatInput>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub input_attachments: std::collections::HashMap<Uuid, Vec<AttachmentRef>>,
+    /// Verified remote origins only; absent legacy/local origins stay unknown.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub input_origins: std::collections::HashMap<Uuid, String>,
     pub outputs: Vec<OutputDetails>,
 }
