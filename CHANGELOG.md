@@ -1,6 +1,12 @@
 # Changelog
 
 
+## v2.12.0 - 2026-12-10
+
+- Long pasted text fits a Bonsai turn. Cortex's own instructions and tool schemas are counted at their measured size (about 4.6 bytes per token with the Bonsai tokenizer) instead of 1 byte per token, which took about 3000 of the 8192 tokens in every CLI turn with tools. User and retrieved text keeps the safe count of 1 byte per token, because numbers and hashes can take one token per byte (#159).
+- A long question (over 256 tokens) is sent to the model once instead of twice. A short question still opens and closes the prompt. `GET /models` now reports `copies: 1` (#159).
+- The input check uses the same budget as context assembly. Before, a 1900-byte paste in a CLI tool turn passed the check and then failed with 1201 after the model stages started; a 46-line paste (3460 bytes) failed with 1201 at once. Both now get an answer (#159).
+
 ## v2.11.3 - 2026-12-10
 
 - For common words, short forms and well known facts, the model answers from general knowledge when the texts do not cover them exactly. Before, with v2.11.2, a question about the meaning of "stats" still got "the provided texts do not contain a definition" because the dictionary pages had only "stat" and "statistics". Facts about the user and their data still come only from the texts (#160).
