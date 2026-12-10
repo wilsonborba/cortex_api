@@ -392,17 +392,25 @@ impl Run {
             }
             TurnRequest::Next(_, _) => None,
         });
-        if let Some(profile) = profile_for_guard {
-            input_guard::check_profile(
+        // The guard uses the budget and rendering of context assembly for this
+        // turn, tools included, so an accepted question always fits (#159).
+        input_guard::check(
+            &rt.config,
+            text,
+            workspace_context.as_ref(),
+            profile_for_guard.map_or(rt.config.model_context_tokens, |profile| {
+                profile.context_tokens(&rt.config)
+            }),
+            profile_for_guard.map_or(rt.config.answer_token_reserve, |profile| {
+                profile.max_output_tokens(&rt.config)
+            }),
+            crate::domain::models::tools::answer_call_tokens(
                 &rt.config,
-                text,
-                profile.context_tokens(&rt.config),
-                profile.max_output_tokens(&rt.config),
-            )
-            .map_err(|_| process_numbers::INPUT_TOKEN_LIMIT)?;
-        } else {
-            input_guard::check(&rt.config, text).map_err(|_| process_numbers::INPUT_TOKEN_LIMIT)?;
-        }
+                turn.tools_enabled,
+                turn.decision_tool,
+            ),
+        )
+        .map_err(|_| process_numbers::INPUT_TOKEN_LIMIT)?;
         // Security runs before anything is saved (9.1).
         rt.shield.check(text).await.map_err(|e| e.process())?;
         self.events.send(NativeEvent::Step(StepProgress::new(
@@ -1209,7 +1217,7 @@ impl StageServices<Turn> for Run {
                     self_persona: turn.personas.self_persona.clone(),
                     bot_persona: turn.personas.bot_persona.clone(),
                     named_personas: turn.personas.named.clone(),
-                    call_tokens: crate::domain::services::thinking::answer_call_tokens(
+                    call_tokens: crate::domain::models::tools::answer_call_tokens(
                         &self.runtime.config,
                         accepted.tools_enabled,
                         accepted.decision_tool,

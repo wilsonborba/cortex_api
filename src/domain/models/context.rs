@@ -46,6 +46,9 @@ pub struct ContextInput {
     /// room for them, so the call keeps its output reserve.
     pub call_tokens: u64,
 }
+/// The label before the question at the end of every prompt.
+pub const QUESTION_LABEL: &str = "\nQuestion: ";
+
 #[derive(Clone)]
 pub struct AssembledContext {
     pub question: String,

@@ -11,6 +11,32 @@ pub const MAX_RESULT_BYTES: usize = 32 * 1024;
 
 /// Provider-neutral tool schemas shared by every model adapter. The decision
 /// tool is offered only to clients that negotiated tool protocol mapped-v3.
+/// Tokens of the tool schemas sent with an answer call. They are a fixed
+/// text that Cortex writes (cortex_api#159).
+pub fn provider_definition_tokens(config: &crate::core::config::Config, decisions: bool) -> u64 {
+    config.estimate_fixed_tokens(&provider_definitions(decisions).to_string())
+}
+
+/// Tokens an answer call adds to an assembled context: the final instruction
+/// and, when the turn offers tools, the tool instruction and the schemas.
+/// Context assembly and the input guard reserve them (cortex_api#159, #160).
+pub fn answer_call_tokens(
+    config: &crate::core::config::Config,
+    tools: bool,
+    decisions: bool,
+) -> u64 {
+    let instruction =
+        config.estimate_fixed_tokens(&format!("\n{}", config.thinking_final_instruction));
+    let tools = if tools {
+        config
+            .estimate_fixed_tokens(&format!("\n{}", config.tool_instruction))
+            .saturating_add(provider_definition_tokens(config, decisions))
+    } else {
+        0
+    };
+    instruction.saturating_add(tools)
+}
+
 pub fn provider_definitions(decisions: bool) -> Value {
     let mut definitions = serde_json::json!([
         {"type":"function","function":{"name":"invoke_subagent","description":"Delegate a bounded task to a mapped child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
