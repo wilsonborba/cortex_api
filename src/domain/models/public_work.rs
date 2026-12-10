@@ -1,0 +1,414 @@
+//! Public execution observations only. Provider thinking and token events never
+//! enter this model; payloads are redacted before CouchDB or SSE publication.
+use crate::core::logs::Redactor;
+use crate::domain::models::tools::ToolRequest;
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA: &str = "public_work";
+pub const VERSION: i32 = 1;
+pub const MAX_DETAIL_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicWorkPayload {
+    pub summary: String,
+    pub details: String,
+    pub truncated: bool,
+    pub original_bytes: u64,
+}
+
+fn credential_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "api_key",
+        "bearer",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+fn safe_arguments(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .filter_map(|(key, value)| {
+                    // Reasons are not part of the public ToolRequest wire contract.
+                    if matches!(
+                        key.as_str(),
+                        "reason" | "thinking" | "analysis" | "chain_of_thought"
+                    ) {
+                        return None;
+                    }
+                    Some((
+                        key.clone(),
+                        if credential_key(key) {
+                            Value::String("[redacted]".into())
+                        } else {
+                            safe_arguments(value)
+                        },
+                    ))
+                })
+                .collect(),
+        ),
+        Value::Array(values) => {
+            let mut redact_next = false;
+            Value::Array(
+                values
+                    .iter()
+                    .map(|value| {
+                        if redact_next {
+                            redact_next = false;
+                            return Value::String("[redacted]".into());
+                        }
+                        if let Some(flag) = value.as_str().filter(|value| value.starts_with('-')) {
+                            if flag.len() > 2
+                                && (flag.starts_with("-p") || flag.starts_with("-u"))
+                                && !flag.starts_with("--")
+                            {
+                                return Value::String(format!("{}[redacted]", &flag[..2]));
+                            }
+                            let (name, inline) = flag
+                                .split_once('=')
+                                .map_or((flag, false), |(name, _)| (name, true));
+                            if credential_key(name)
+                                || matches!(name, "-u" | "-p" | "--user" | "--proxy-user")
+                            {
+                                if inline {
+                                    return Value::String(format!("{name}=[redacted]"));
+                                }
+                                redact_next = true;
+                            }
+                        }
+                        safe_arguments(value)
+                    })
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+fn public_text(raw: &str, provider_key: Option<&str>) -> String {
+    // Strip terminal control strings as a whole before any payload is stored.
+    // This includes OSC clipboard/hyperlink escapes and unterminated tails.
+    static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P_^].*?(?:\x07|\x1b\\|$)|.)")
+            .expect("static terminal escape pattern")
+    });
+    let raw = ESCAPES.replace_all(raw, "");
+    let raw: String = raw.chars().filter(|c| (!c.is_control() || matches!(c, '\n' | '\t'))
+        && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
+    let raw = provider_key
+        .filter(|key| !key.is_empty())
+        .map_or_else(|| raw.clone(), |key| raw.replace(key, "[redacted]"));
+    static PRIVATE_KEYS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)").expect("static PEM pattern")
+    });
+    let raw = PRIVATE_KEYS.replace_all(&raw, "[private key block withheld]");
+    static QUOTED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(["']?(?:password|passwd|passphrase|secret|token|authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).expect("static quoted credential pattern")
+    });
+    let raw = QUOTED_SECRETS.replace_all(&raw, "${1}[redacted]");
+    static COOKIE_HEADERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?im)(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]*")
+            .expect("static cookie pattern")
+    });
+    let raw = COOKIE_HEADERS.replace_all(&raw, "${1}[redacted]");
+    static FLAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)((?:--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|passphrase|secret|client[_-]?secret|cookie|authorization|oauth2-bearer|user|proxy-user)|-u|-p)(?:=|\s+)\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)"#).expect("static argv credential pattern")
+    });
+    static JSON_FLAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(["']--?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|passphrase|secret|client[_-]?secret|cookie|authorization|oauth2-bearer|user|proxy-user|u)["']\s*,\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#)
+            .expect("static JSON argv credential pattern")
+    });
+    let raw = JSON_FLAGS.replace_all(&raw, "${1}\"[redacted]\"");
+    static SHORT_FLAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)(^|[\s"'])(-[up])([^\s"',;\]]+)"#)
+            .expect("static short credential pattern")
+    });
+    let raw = SHORT_FLAGS.replace_all(&raw, "${1}${2}[redacted]");
+    let raw = FLAGS.replace_all(&raw, "${1}[redacted]");
+    let redactor = Redactor::from_environment();
+    let text = raw
+        .lines()
+        .map(|line| redactor.clean(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    static KEYS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,})")
+            .expect("static key pattern")
+    });
+    KEYS.replace_all(&text, "[redacted]").into_owned()
+}
+
+fn bounded(text: String) -> (String, bool, u64) {
+    let original = text.len();
+    if original <= MAX_DETAIL_BYTES {
+        return (text, false, original as u64);
+    }
+    let mut head = MAX_DETAIL_BYTES / 2 - 80;
+    let mut tail = original - (MAX_DETAIL_BYTES / 2 - 80);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let omitted = tail - head;
+    (
+        format!(
+            "{}\n… Work preview omitted {omitted} UTF-8 bytes …\n{}",
+            &text[..head],
+            &text[tail..]
+        ),
+        true,
+        original as u64,
+    )
+}
+
+impl PublicWorkPayload {
+    pub fn new(summary: &str, details: &str, provider_key: Option<&str>) -> Self {
+        let summary = public_text(summary, provider_key)
+            .chars()
+            .take(300)
+            .collect();
+        let (details, truncated, original_bytes) = bounded(public_text(details, provider_key));
+        Self {
+            summary,
+            details,
+            truncated,
+            original_bytes,
+        }
+    }
+
+    pub fn proposal(request: &ToolRequest, provider_key: Option<&str>) -> Self {
+        if sensitive_request(request) {
+            return Self::new(
+                &format!("Proposed · {}", request.name.as_str()),
+                "Sensitive file operation; content details withheld from public work history.",
+                provider_key,
+            );
+        }
+        Self::new(
+            &format!("Proposed · {}", request.name.as_str()),
+            &serde_json::to_string_pretty(&safe_arguments(&request.arguments)).unwrap_or_default(),
+            provider_key,
+        )
+    }
+
+    pub fn observed(request: &ToolRequest, output: &str, provider_key: Option<&str>) -> Self {
+        Self::new(
+            &format!("Observed executor result · {}", request.name.as_str()),
+            if sensitive_request(request) {
+                "Sensitive file operation; result content withheld from public work history."
+            } else {
+                output
+            },
+            provider_key,
+        )
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.summary.is_empty()
+            && self.summary.chars().count() <= 300
+            && self.details.len() <= MAX_DETAIL_BYTES
+            && if self.truncated {
+                self.original_bytes > MAX_DETAIL_BYTES as u64
+                    && self.details.contains("Work preview omitted")
+            } else {
+                self.original_bytes == self.details.len() as u64
+            }
+    }
+}
+
+fn sensitive_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase().replace('\\', "/");
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name,
+            "id_rsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | "credentials"
+                | "credentials.json"
+                | "providers_api_keys.txt"
+        )
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.starts_with("service-account")
+        || name.contains("secret")
+        || path.contains("/.ssh/")
+        || path.contains("/.aws/credentials")
+        || path.contains("/.config/gcloud/")
+}
+
+fn sensitive_request(request: &ToolRequest) -> bool {
+    request
+        .arguments
+        .get("path")
+        .and_then(|v| v.as_str())
+        .is_some_and(sensitive_path)
+        || request
+            .arguments
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .is_some_and(|paths| paths.iter().filter_map(|v| v.as_str()).any(sensitive_path))
+        || request
+            .arguments
+            .get("argv")
+            .and_then(|v| v.as_array())
+            .is_some_and(|args| {
+                args.iter().filter_map(|v| v.as_str()).any(|argument| {
+                    sensitive_path(argument)
+                        || argument
+                            .split(|c: char| c.is_whitespace() || "\"'`();{}[]<>=|,&".contains(c))
+                            .filter(|part| !part.is_empty())
+                            .any(sensitive_path)
+                })
+            })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_sensitive_reads_and_returned_json_argv_withhold_credentials() {
+        let request = ToolRequest {
+            call_id: uuid::Uuid::new_v4(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd":".","argv":["sh","-c","cat '/tmp/.env'"]}),
+            reason: None,
+        };
+        assert!(
+            PublicWorkPayload::observed(&request, "UNLABELLED-PRIVATE-ENV-VALUE", None)
+                .details
+                .contains("withheld")
+        );
+        let shown = PublicWorkPayload::new(
+            "Observed",
+            r#"["--token","PRIVATE-ARRAY-TOKEN"] -pPRIVATE-PASSWORD -uPRIVATE-USER --token PRIVATE-PLAIN-TOKEN"#,
+            None,
+        );
+        for private in [
+            "PRIVATE-ARRAY-TOKEN",
+            "PRIVATE-PASSWORD",
+            "PRIVATE-USER",
+            "PRIVATE-PLAIN-TOKEN",
+        ] {
+            assert!(!shown.details.contains(private));
+        }
+    }
+
+    #[test]
+    fn preserves_real_diff_lines_and_redacts_before_bounding() {
+        let payload = PublicWorkPayload::new(
+            "Observed executor result",
+            "Updated README.md\n@@ -2,1 +2,1 @@\n- staging\n+ production\napi_key=very-private\nBearer hidden-bearer\nexact-device-key\n",
+            Some("exact-device-key"),
+        );
+        assert!(
+            payload
+                .details
+                .contains("@@ -2,1 +2,1 @@\n- staging\n+ production")
+        );
+        assert!(!payload.details.contains("very-private"));
+        assert!(!payload.details.contains("hidden-bearer"));
+        assert!(!payload.details.contains("exact-device-key"));
+        assert!(payload.valid());
+    }
+    #[test]
+    fn long_unicode_result_has_exact_visible_omission_and_tail() {
+        let raw = format!("{}\nactual stderr tail", "ไทย\n".repeat(8000));
+        let payload = PublicWorkPayload::new("Observed", &raw, None);
+        assert!(payload.truncated && payload.valid());
+        assert!(payload.details.contains("Work preview omitted"));
+        assert!(payload.details.ends_with("actual stderr tail"));
+        assert_eq!(payload.original_bytes, raw.len() as u64);
+    }
+
+    #[test]
+    fn quoted_json_pem_cookie_and_argv_never_reach_payload_or_sse_json() {
+        let raw = concat!(
+            "{\"api_key\":\"json-key-value\",\"refresh_token\":\"json-refresh-value\"}\n",
+            "Cookie: sid=cookie-one; csrf=cookie-two\nCookie: legacy=cookie-three; other=cookie-four\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nprivate-body-one\nprivate-body-two\n-----END RSA PRIVATE KEY-----\n",
+            "--password paired-password --api-key=inline-key --oauth2-bearer bearer-value\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nincomplete-private-body"
+        );
+        let payload = PublicWorkPayload::new("Observed", raw, None);
+        let wire = serde_json::to_string(&payload).unwrap();
+        for secret in [
+            "json-key-value",
+            "json-refresh-value",
+            "cookie-one",
+            "cookie-two",
+            "cookie-three",
+            "cookie-four",
+            "private-body-one",
+            "private-body-two",
+            "paired-password",
+            "inline-key",
+            "bearer-value",
+            "incomplete-private-body",
+        ] {
+            assert!(
+                !wire.contains(secret),
+                "Public storage/SSE payload retained a synthetic credential"
+            );
+        }
+        assert!(wire.contains("withheld") && payload.valid());
+    }
+
+    #[test]
+    fn argv_pairs_are_masked_and_sensitive_reads_withhold_unrecognizable_content() {
+        use crate::domain::models::tools::ToolName;
+        let request = ToolRequest {
+            call_id: uuid::Uuid::new_v4(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd":"/workspace","argv":["client","--api-key","plain-unpatterned-key","--cookie=sid=inline-cookie;csrf=inline-csrf","--user","user:private-pass"]}),
+            reason: None,
+        };
+        let serialized =
+            serde_json::to_string(&PublicWorkPayload::proposal(&request, None)).unwrap();
+        for secret in [
+            "plain-unpatterned-key",
+            "inline-cookie",
+            "inline-csrf",
+            "private-pass",
+        ] {
+            assert!(!serialized.contains(secret));
+        }
+        let request = ToolRequest {
+            call_id: uuid::Uuid::new_v4(),
+            name: ToolName::ViewFile,
+            arguments: serde_json::json!({"path":"/workspace/.env","start_line":5}),
+            reason: Some("never persist this private reason".into()),
+        };
+        let payload =
+            PublicWorkPayload::observed(&request, "arbitrary-unpatterned-private-material", None);
+        assert!(
+            !payload
+                .details
+                .contains("arbitrary-unpatterned-private-material")
+        );
+        assert!(payload.details.contains("withheld"));
+        assert!(
+            !serde_json::to_string(&PublicWorkPayload::proposal(&request, None))
+                .unwrap()
+                .contains("private reason")
+        );
+    }
+}
