@@ -3067,3 +3067,169 @@ async fn resumed_input_origin_is_verified_owner_scoped_and_survives_remote_clean
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "actual Bonsai model staging endpoint; requires isolated test SQL/Valkey, real OS CLI and prism group"]
+async fn live_loopback_staging_model_harness() {
+    use cortex_api::domain::models::usage::{
+        CallUsage, LedgerUnavailable, Share, UsageLedger, WaitingCall,
+    };
+    struct QaLedger;
+    impl UsageLedger for QaLedger {
+        fn share<'a>(
+            &'a self,
+            _: &'a str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Pending<'a, Result<Share, LedgerUnavailable>> {
+            Box::pin(async {
+                Ok(Share {
+                    usage: Default::default(),
+                    weight: 1.0,
+                    loyalty: None,
+                })
+            })
+        }
+        fn record<'a>(&'a self, _: CallUsage) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn waiting<'a>(
+            &'a self,
+            _: Vec<WaitingCall>,
+        ) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    assert_eq!(std::env::var("CORTEX_STAGING_QA").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("CORTEX_TEST_REDIS_URL").as_deref(),
+        Ok("redis://127.0.0.1:16389/")
+    );
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("qa_live_harness_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let config = Config {
+        hippocampus_url: "http://127.0.0.1:1".into(),
+        bonsai_enabled: true,
+        prism_server_path: "/opt/prism/current/llama-server".into(),
+        bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
+        prism_profile_path: "/run/prism/profile".into(),
+        ..Config::default()
+    };
+    let (_, cache) = RedisCache::from_test_environment().expect("isolated Valkey required");
+    let remote_cli = RemoteCliService::new(
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
+        cache.clone(),
+        &config,
+    );
+    let queue = cortex_api::domain::services::balancer::Scheduler::new(Arc::new(QaLedger));
+    // Borrow only an already ready production endpoint. Staging never starts,
+    // stops, reconfigures or claims ownership of the shared model service.
+    struct BorrowedRuntime {
+        client: reqwest::Client,
+    }
+    impl BorrowedRuntime {
+        async fn ready(
+            &self,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+        ) -> Result<bool, DriverError> {
+            let response = self
+                .client
+                .get("http://127.0.0.1:29100/v1/models")
+                .send()
+                .await
+                .map_err(|_| DriverError::Ollama)?;
+            if !response.status().is_success() {
+                return Ok(false);
+            }
+            let value: Value = response.json().await.map_err(|_| DriverError::Ollama)?;
+            Ok(value["data"].as_array().is_some_and(|models| {
+                models.iter().any(|model| {
+                    Some(model["id"].as_str().unwrap_or("")) == profile.runtime_alias()
+                })
+            }))
+        }
+    }
+    impl cortex_api::dal::remote::prism::PrismProcessControl for BorrowedRuntime {
+        fn ensure<'a>(
+            &'a self,
+            _: &'a Config,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+            cancel: &'a mut watch::Receiver<bool>,
+        ) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async move {
+                if *cancel.borrow() {
+                    return Err(DriverError::Cancelled);
+                }
+                if self.ready(profile).await? {
+                    Ok(())
+                } else {
+                    Err(DriverError::Ollama)
+                }
+            })
+        }
+        fn stop<'a>(&'a self) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn is_running<'a>(
+            &'a self,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+        ) -> Pending<'a, Result<bool, DriverError>> {
+            Box::pin(self.ready(profile))
+        }
+    }
+    let supervisor = Arc::new(BorrowedRuntime {
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
+    });
+    let driver = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
+        config.clone(),
+        queue,
+        supervisor,
+    ));
+    let runs = cortex_api::domain::services::agent_runs::AgentRunService::new(
+        Arc::new(PostgresAgentRunStore::new(pool.clone())),
+        120_000,
+        4,
+        2,
+        8192,
+    );
+    let (app, _) = build_real_app_router_with_agent_runs_and_driver_config(
+        pool, cache, remote_cli, runs, driver, config,
+    );
+    std::fs::write(
+        "/home/main-server/.cache/asodya-alignment-dec10/staging-sql-schema.txt",
+        &schema,
+    )
+    .unwrap();
+    // Only fixture wiring is skipped: no loyalty/retention/production-cache or
+    // production-memory writer is initialized. Main production entry is untouched.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:18003")
+        .await
+        .unwrap();
+    println!("Loopback staging ready; isolated SQL schema {schema}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
+}

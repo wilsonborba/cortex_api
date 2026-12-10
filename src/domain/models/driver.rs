@@ -118,6 +118,7 @@ pub enum DriverError {
     Cancelled,
     ToolTurnTimeout,
     ToolIdleTimeout,
+    ToolNoProgress,
 }
 pub struct CallOutcome {
     pub inspection: Option<crate::domain::models::inspection::AnswerInspection>,
