@@ -19,6 +19,17 @@ use tokio::{
     time::{Duration, Instant},
 };
 
+fn tool_result_failed(output: &str) -> bool {
+    output
+        .strip_prefix("exit code: ")
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.parse::<i32>().ok())
+        .is_some_and(|code| code != 0)
+        || output.starts_with("terminated by signal: ")
+        || output.starts_with("Not executed:")
+        || output.starts_with("The approved action may have a partial effect.")
+}
+
 fn bounded_tool_output(text: &str, max_excerpt_bytes: usize) -> String {
     if text.len() <= max_excerpt_bytes {
         return text.to_owned();
@@ -993,12 +1004,17 @@ impl Thinking {
         let mut accumulated_usage: Option<crate::domain::models::run_record::ModelCall> = None;
         let mut had_tool = false;
         let mut retried_invalid_tool = false;
+        let mut suppressed_repeats = 0usize;
         let turn_deadline = tool_control.turn_deadline();
         loop {
             let mut call = self.call_input_using_context(
                 input,
                 &active_context,
-                &thinking.notes,
+                if exchanges.is_empty() {
+                    &thinking.notes
+                } else {
+                    &[]
+                },
                 &exchanges,
                 "answer",
                 &self.config.thinking_final_instruction,
@@ -1078,6 +1094,51 @@ impl Thinking {
                     }
                     None => outcome.usage,
                 });
+                // A new call ID is not evidence that repeating a failed effect
+                // will help. Do not dispatch identical failed actions forever.
+                let after_progress = exchanges
+                    .iter()
+                    .rposition(|exchange: &ToolExchange| {
+                        exchange.output.starts_with("exit code: 0\n")
+                            || exchange.output.starts_with("File change applied.")
+                    })
+                    .map_or(0, |index| index + 1);
+                let repeated_failure = exchanges[after_progress..]
+                    .iter()
+                    .filter(|exchange: &&ToolExchange| {
+                        exchange.request.name == request.name
+                            && exchange.request.arguments == request.arguments
+                            && tool_result_failed(&exchange.output)
+                    })
+                    .count()
+                    >= 2;
+                let uncertain_repeat = exchanges.iter().any(|exchange| {
+                    exchange.request.name == request.name
+                        && exchange.request.arguments == request.arguments
+                        && exchange
+                            .output
+                            .starts_with("The approved action may have a partial effect.")
+                });
+                if repeated_failure || uncertain_repeat {
+                    suppressed_repeats += 1;
+                    if suppressed_repeats > 2 {
+                        return Err(DriverError::ToolNoProgress);
+                    }
+                    let mut step =
+                        StepProgress::new(StageName::Answer, StepName::ToolRepeatBlocked);
+                    step.params
+                        .insert("name".into(), request.name.as_str().into());
+                    events.send(NativeEvent::Step(step));
+                    exchanges.push(ToolExchange {
+                        request,
+                        output: if uncertain_repeat {
+                            "Not executed: the previous result reports a possible partial effect. Do not repeat this action automatically. Explain the uncertainty and request an explicit user decision if further action is needed.".into()
+                        } else {
+                            "Not executed: this exact action already failed twice in this turn. Revise the approach using the actual errors, inspect command help or choose a different tool. Do not repeat it. If the task cannot be completed, explain the limitation and useful observations.".into()
+                        },
+                    });
+                    continue;
+                }
                 if !tool_control.set_pending(PendingTool {
                     call_id: request.call_id,
                     name: request.name,
@@ -1131,6 +1192,9 @@ impl Thinking {
                 }
                 match result.payload {
                     ToolResultPayload::Output(output) => {
+                        if !tool_result_failed(&output) {
+                            suppressed_repeats = 0;
+                        }
                         exchanges.push(ToolExchange { request, output })
                     }
                     ToolResultPayload::ContextRequired { context, .. } => {
@@ -1619,6 +1683,107 @@ mod child_budget_tests {
         assert!(matches!(task.await.unwrap(), Err(DriverError::Cancelled)));
         receiver.close();
         forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn real_observations_replace_stale_notes_and_repeated_failures_are_not_dispatched() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+        let config = Config {
+            thinking_final_instruction: "Answer".into(),
+            answer_token_reserve: 128,
+            thinking_notes_token_reserve: 256,
+            token_estimate_bytes_per_token: 4,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("fixture".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+        let context = AssembledContext {
+            question: "Measure the requested data".into(),
+            system: "System".into(),
+            prompt: "Question: Measure the requested data".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let mut outcomes = VecDeque::new();
+        for _ in 0..3 {
+            let mut next = outcome(true, 16, 8);
+            next.tool_request = Some(ToolRequest {
+                call_id: uuid::Uuid::now_v7(),
+                name: ToolName::RunCommand,
+                arguments: serde_json::json!({"cwd":".","argv":["false"]}),
+                reason: None,
+            });
+            outcomes.push_back(next);
+        }
+        outcomes.push_back(outcome(true, 16, 8));
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(outcomes),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, driver.clone());
+        let (events, mut event_rx, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        let listener_control = control.clone();
+        let listener = tokio::spawn(async move {
+            let mut dispatched = 0;
+            while let Some(event) = event_rx.recv().await {
+                if let NativeEvent::ToolCall(request) = event.event {
+                    dispatched += 1;
+                    listener_control
+                        .submit(ToolResult::output(
+                            request.call_id,
+                            request.name,
+                            "exit code: 1\nstdout:\n\nstderr:\nfixture failure".into(),
+                        ))
+                        .unwrap();
+                }
+            }
+            dispatched
+        });
+        let (_cancel, cancel) = watch::channel(false);
+        let mut input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(32768)));
+        input.tools_enabled = true;
+        let mut plan = ThinkingResult::default();
+        plan.notes.push(ContextText {
+            label: "pre-execution plan".into(),
+            source: None,
+            text: "STALE-PREPLAN-MARKER".into(),
+        });
+        let answer = thinking
+            .answer_with_tools(&input, &plan, &events, cancel, &control, &mut results)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.usage.input_tokens, 64,
+            "suppressed provider calls still count toward usage"
+        );
+        drop(events);
+        forwarder.await.unwrap();
+        assert_eq!(
+            listener.await.unwrap(),
+            2,
+            "only two failed fixture actions may be dispatched"
+        );
+        let calls = driver.calls.lock().unwrap();
+        assert!(calls[0].prompt.contains("STALE-PREPLAN-MARKER"));
+        assert!(!calls[1].prompt.contains("STALE-PREPLAN-MARKER"));
+        assert!(
+            calls[3]
+                .tool_history
+                .iter()
+                .any(|x| x.output.starts_with("Not executed:"))
+        );
     }
 
     #[tokio::test]
