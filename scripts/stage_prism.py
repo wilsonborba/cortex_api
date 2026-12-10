@@ -60,7 +60,7 @@ def load_manifest():
 def validate_contract(runtime_manifest):
     contract = json.loads((DEPLOY / "manifest.json").read_text())
     service = contract.get("service", {})
-    if service != {"unit_name": "prism.service", "loopback_address": "127.0.0.1", "fixed_port": 49100, "cortex_binding": "cortex-api.service"}:
+    if service != {"unit_name": "prism.service", "loopback_address": "127.0.0.1", "fixed_port": 29100, "cortex_binding": "cortex-api.service"}:
         raise ValueError("Prism service binding differs from the approved fixed loopback contract")
     profiles = contract.get("profiles", {})
     if set(profiles) != set(PROFILE_BINDINGS):
