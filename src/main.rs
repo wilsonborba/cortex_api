@@ -240,7 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 repo: chats.clone(),
                 hippocampus: hippocampus.clone(),
             },
-            runs: RunEvidence::new(store.clone()),
+            runs: RunEvidence::new(store.clone()).with_provider_usage(chat_pool.clone()),
             telemetry: cortex_api::domain::services::telemetry_reads::TelemetryReads {
                 store: store.clone(),
                 timing: cortex_api::dal::remote::timing::TimingStore::new(
@@ -310,7 +310,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config: config.clone(),
                 hippocampus: hippocampus.clone(),
                 runs: Some(
-                    cortex_api::domain::services::run_evidence::RunEvidence::new(store.clone()),
+                    cortex_api::domain::services::run_evidence::RunEvidence::new(store.clone())
+                        .with_provider_usage(chat_pool.clone()),
                 ),
             },
             hippocampus,

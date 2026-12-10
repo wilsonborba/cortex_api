@@ -10,10 +10,18 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct RunEvidence {
     store: Arc<RunStore>,
+    provider_usage: Option<crate::dal::local::provider_usage::ProviderUsage>,
 }
 impl RunEvidence {
     pub fn new(store: Arc<RunStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            provider_usage: None,
+        }
+    }
+    pub fn with_provider_usage(mut self, pool: sqlx::PgPool) -> Self {
+        self.provider_usage = Some(crate::dal::local::provider_usage::ProviderUsage { pool });
+        self
     }
     /// Save orchestration uses the same path for permanent and temporary outputs.
     /// Only typed metadata is copied; stage data and source text are never read.
@@ -37,9 +45,22 @@ impl RunEvidence {
             calls: last.output.calls.clone(),
             counts,
         };
+        if let Some(usage) = self.provider_usage.as_ref() {
+            usage.save(&record).await?;
+        } else if record
+            .calls
+            .iter()
+            .any(|call| call.model.starts_with("openrouter:"))
+        {
+            return Err(RunStoreError::InvalidRecord);
+        }
         self.store.put(&record).await
     }
     pub async fn get_many(&self, ids: &[uuid::Uuid]) -> Result<Vec<RunRecord>, RunStoreError> {
-        self.store.get_many(ids).await
+        let mut records = self.store.get_many(ids).await?;
+        if let Some(usage) = self.provider_usage.as_ref() {
+            usage.enrich(&mut records).await?;
+        }
+        Ok(records)
     }
 }

@@ -288,7 +288,42 @@ pub const TOOL_NO_PROGRESS: ProcessNumber = ProcessNumber {
     number: 1069,
     message: "The model repeated tool actions without new progress",
 };
+pub const PROVIDER_UNAUTHORIZED: ProcessNumber = ProcessNumber {
+    number: 1070,
+    message: "OpenRouter refused provider credentials or model access",
+};
+pub const PROVIDER_CREDITS: ProcessNumber = ProcessNumber {
+    number: 1071,
+    message: "The OpenRouter account has insufficient credits",
+};
+pub const PROVIDER_RATE_LIMIT: ProcessNumber = ProcessNumber {
+    number: 1072,
+    message: "OpenRouter rate limited this request; retry later",
+};
+pub const PROVIDER_UNAVAILABLE: ProcessNumber = ProcessNumber {
+    number: 1073,
+    message: "OpenRouter is temporarily unavailable",
+};
+pub const PROVIDER_PROTOCOL: ProcessNumber = ProcessNumber {
+    number: 1074,
+    message: "The provider returned an incomplete or invalid response",
+};
+pub const PROVIDER_MODEL: ProcessNumber = ProcessNumber {
+    number: 1075,
+    message: "The selected OpenRouter model is unavailable or does not support this request",
+};
+pub const PROVIDER_OUTPUT_LIMIT: ProcessNumber = ProcessNumber {
+    number: 1076,
+    message: "The provider reached its output limit; the partial answer is incomplete and no tool request from that response was executed",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
+    PROVIDER_OUTPUT_LIMIT,
+    PROVIDER_UNAUTHORIZED,
+    PROVIDER_CREDITS,
+    PROVIDER_RATE_LIMIT,
+    PROVIDER_UNAVAILABLE,
+    PROVIDER_PROTOCOL,
+    PROVIDER_MODEL,
     NOT_FOUND,
     WRONG_METHOD,
     INVALID_DATA,

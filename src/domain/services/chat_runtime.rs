@@ -374,11 +374,32 @@ impl Run {
         let workspace_context = workspace_context_snapshot
             .as_ref()
             .map(|snapshot| snapshot.context.clone());
+        let mut provider = if let Some(request) = turn.provider_request.as_ref() {
+            Some(
+                crate::dal::remote::openrouter::resolve(&rt.config, request)
+                    .await
+                    .map_err(|error| match error {
+                        DriverError::Provider(error) => error.process(),
+                        _ => process_numbers::PROVIDER_UNAVAILABLE,
+                    })?,
+            )
+        } else {
+            None
+        };
+        if let Some(selection) = provider.as_mut() {
+            selection.reasoning_effort = selection
+                .model
+                .select_reasoning_effort(effective.effort.as_str());
+        }
         let requested_profile = match turn.request.as_ref() {
             TurnRequest::New(body) => body.model_id,
             TurnRequest::Next(_, body) => body.model_id,
         };
-        if requested_profile.is_some_and(|profile| profile.uses_prism())
+        if provider.is_some() && requested_profile.is_some() {
+            return Err(process_numbers::INVALID_DATA);
+        }
+        if provider.is_none()
+            && requested_profile.is_some_and(|profile| profile.uses_prism())
             && !rt.config.bonsai_enabled
         {
             return Err(process_numbers::MODEL_UNAVAILABLE);
@@ -398,16 +419,32 @@ impl Run {
             &rt.config,
             text,
             workspace_context.as_ref(),
-            profile_for_guard.map_or(rt.config.model_context_tokens, |profile| {
-                profile.context_tokens(&rt.config)
-            }),
-            profile_for_guard.map_or(rt.config.answer_token_reserve, |profile| {
-                profile.max_output_tokens(&rt.config)
-            }),
+            provider.as_ref().map_or_else(
+                || {
+                    profile_for_guard.map_or(rt.config.model_context_tokens, |profile| {
+                        profile.context_tokens(&rt.config)
+                    })
+                },
+                |selection| selection.model.context_tokens,
+            ),
+            provider.as_ref().map_or_else(
+                || {
+                    profile_for_guard.map_or(rt.config.answer_token_reserve, |profile| {
+                        profile.max_output_tokens(&rt.config)
+                    })
+                },
+                |selection| selection.model.max_output_tokens,
+            ),
             crate::domain::models::tools::answer_call_tokens(
                 &rt.config,
-                turn.tools_enabled,
-                turn.decision_tool,
+                turn.tools_enabled
+                    && provider
+                        .as_ref()
+                        .is_none_or(|selection| selection.model.supports_tools()),
+                turn.decision_tool
+                    && provider
+                        .as_ref()
+                        .is_none_or(|selection| selection.model.supports_tools()),
             ),
         )
         .map_err(|_| process_numbers::INPUT_TOKEN_LIMIT)?;
@@ -438,6 +475,9 @@ impl Run {
                 .is_none(),
         };
         let now = Utc::now();
+        if temporary && provider.is_some() {
+            return Err(process_numbers::PROVIDER_MODEL);
+        }
         if temporary {
             let chat = match turn.request.as_ref() {
                 TurnRequest::New(body) => rt.temporary.start(caller, body.clone(), now).await?,
@@ -476,6 +516,7 @@ impl Run {
             let mut accepted = self
                 .accepted(
                     turn,
+                    provider.as_ref(),
                     ids,
                     true,
                     input,
@@ -531,13 +572,27 @@ impl Run {
                 Err(process) => return Err(process),
             }
         }
+        if provider
+            .as_ref()
+            .is_some_and(|selection| !selection.model.supports_images())
+            && !images.is_empty()
+        {
+            return Err(process_numbers::PROVIDER_MODEL);
+        }
         let (mut prepared, persona_id) = match turn.request.as_ref() {
             TurnRequest::New(body) => {
                 let mut body = body.clone();
                 body.file_ids = files.iter().map(|file| file.file_id.clone()).collect();
                 let persona_id = body.persona_id.clone();
                 (
-                    chat_session::new_permanent(&rt.config, caller, body, &files, now)?,
+                    chat_session::new_permanent_with_provider(
+                        &rt.config,
+                        caller,
+                        body,
+                        &files,
+                        now,
+                        provider.as_ref().map(|selection| selection.model.as_ref()),
+                    )?,
                     persona_id,
                 )
             }
@@ -551,13 +606,14 @@ impl Run {
                 let mut body = body.clone();
                 body.file_ids = files.iter().map(|file| file.file_id.clone()).collect();
                 (
-                    chat_session::continue_permanent(
+                    chat_session::continue_permanent_with_provider(
                         &rt.config,
                         caller,
                         &chat,
                         body.clone(),
                         &files,
                         now,
+                        provider.as_ref().map(|selection| selection.model.as_ref()),
                     )?,
                     chat.persona_id.clone(),
                 )
@@ -674,6 +730,7 @@ impl Run {
         let mut accepted = self
             .accepted(
                 turn,
+                provider.as_ref(),
                 prepared.ids(),
                 false,
                 &prepared.input,
@@ -697,21 +754,29 @@ impl Run {
     fn accepted(
         &self,
         turn: &Turn,
+        provider: Option<&crate::domain::models::provider::ProviderSelection>,
         ids: InputIds,
         temporary: bool,
         input: &crate::domain::models::storage::ChatInput,
         history: Vec<Exchange>,
         temporary_files: Vec<ContextText>,
     ) -> Result<AcceptedTurn, ProcessNumber> {
-        let profile = crate::domain::models::model_profile::ModelProfile::from_id(&input.model_id)
-            .ok_or(process_numbers::MODEL_UNAVAILABLE)?;
+        let model = if let Some(provider) = provider {
+            OutputModel::for_provider(&turn.caller, ids.output_id, provider.clone())
+        } else {
+            let profile =
+                crate::domain::models::model_profile::ModelProfile::from_id(&input.model_id)
+                    .ok_or(process_numbers::MODEL_UNAVAILABLE)?;
+            OutputModel::for_profile(&turn.caller, ids.output_id, profile, false)
+        };
+        let supports_tools = provider.is_none_or(|selection| selection.model.supports_tools());
         Ok(AcceptedTurn {
-            model: OutputModel::for_profile(&turn.caller, ids.output_id, profile, false),
+            model,
             ids,
             temporary,
-            tools_enabled: turn.tools_enabled,
+            tools_enabled: turn.tools_enabled && supports_tools,
             tools_protocol_v2: turn.tools_protocol_v2,
-            decision_tool: turn.decision_tool,
+            decision_tool: turn.decision_tool && supports_tools,
             question: input.text.clone(),
             needs_web: input.needs_web,
             web_mode: web_mode(&input.web_mode),
@@ -910,7 +975,15 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             match self.accept_turn(&turn).await {
                 Ok(accepted) => {
-                    self.control.set_model_profile(accepted.model.profile());
+                    if let Some(profile) = accepted.model.local_profile() {
+                        self.control.set_model_profile(profile);
+                    }
+                    self.control.set_provider_request(
+                        accepted
+                            .model
+                            .provider()
+                            .map(|selection| selection.request.clone()),
+                    );
                     self.control
                         .set_tools_protocol_v2(accepted.tools_protocol_v2);
                     self.control
@@ -1061,7 +1134,12 @@ impl StageServices<Turn> for Run {
             value.output.notices = result.notices;
             value.output.calls.extend(map_calls);
             let accepted = value.output.data.accepted.clone().expect("accepted");
-            if accepted.model.profile().uses_prism() && !accepted.images.is_empty() {
+            if accepted
+                .model
+                .local_profile()
+                .is_some_and(|profile| profile.uses_prism())
+                && !accepted.images.is_empty()
+            {
                 if *self.cancel.borrow() {
                     value.status = StageStatus::Cancelled;
                     return value;
@@ -1304,7 +1382,11 @@ impl StageServices<Turn> for Run {
                     &ThinkingInput {
                         model: &accepted.model,
                         context: &context,
-                        images: if accepted.model.profile().uses_prism() {
+                        images: if accepted
+                            .model
+                            .local_profile()
+                            .is_some_and(|profile| profile.uses_prism())
+                        {
                             vec![]
                         } else {
                             accepted.images.clone()
@@ -1407,7 +1489,11 @@ impl StageServices<Turn> for Run {
                     &ThinkingInput {
                         model: &accepted.model,
                         context: &context,
-                        images: if accepted.model.profile().uses_prism() {
+                        images: if accepted
+                            .model
+                            .local_profile()
+                            .is_some_and(|profile| profile.uses_prism())
+                        {
                             vec![]
                         } else {
                             accepted.images.clone()

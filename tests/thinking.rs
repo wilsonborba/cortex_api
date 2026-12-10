@@ -76,6 +76,7 @@ impl ModelDriver for ToolDriver {
                 inspection: None,
                 text,
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: Some(0),
                     audio: None,
                     role: input.role,
@@ -141,6 +142,7 @@ impl ModelDriver for Double {
                 inspection: None,
                 text,
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: Some(u32::from(output.is_vision())),
                     audio: None,
                     role,
