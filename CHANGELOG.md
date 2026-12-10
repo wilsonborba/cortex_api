@@ -1,3 +1,7 @@
+## 2.13.3
+
+- Clarify that commands execute exact argv without implicit shell or glob expansion; shells must be explicitly requested and approved. Ask the agent to gather bounded measurements, distinguish inaccessible data from zero, resolve symbolic-link root semantics, avoid loops and check the request before summarizing its observations.
+
 ## 2.13.2
 
 - Local CLI approvals no longer require phone Remote control. Execution-only sessions reserve, approve and claim actions using the existing owner-bound ledger; only phone-enabled sessions publish approval requests. Fixes the fresh-client ambiguous executor failure followed by tool idle timeout 1062.
