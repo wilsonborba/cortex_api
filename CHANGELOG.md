@@ -1,3 +1,10 @@
+## 2.15.0
+
+- Compact old permanent conversation history under cache/history pressure with at most one measured no-tool model call per turn. Reuse source-bound checkpoints, retain the newest raw exchanges, preserve all original history, and reserve the main answer budget before auxiliary generation.
+- Migration 24 registers history_summary v1 and owner-scoped source-boundary/count/document references. Generated summary content uses the existing private schema-validated Couch store and cleanup queue. Temporary chats are excluded.
+- Keep continuation summaries and direct exchanges strictly before their source answer, including sources outside the recent cache. Failed, oversized or incomplete summaries retain prior checkpoints and report incomplete coverage; their measured usage/cost remain counted.
+- Report direct, summarized, partial and omitted history separately. Summaries are explicitly lossy conversation data, with no private thinking or execution authority.
+
 ## 2.14.0
 
 - Route explicitly selected OpenRouter models through the existing authenticated Cortex conversation, tools, supervised approvals, history and accounting. Model limits and text, image, tool and reasoning capabilities come from the current provider catalog; external models do not acquire a local model profile or GPU lifecycle.

@@ -145,6 +145,9 @@ pub struct ContextCoverage {
     pub history_budget_omitted: usize,
     pub history_bytes_fetched: usize,
     pub history_bytes_included: usize,
+    pub history_summary_available: u64,
+    pub history_summarized: u64,
+    pub history_summary_partial: bool,
     pub source_records_available: usize,
     pub source_records_included: usize,
     pub source_bytes_available: usize,
@@ -156,6 +159,22 @@ pub struct ContextCoverage {
     pub reserved_output_tokens: u64,
 }
 impl ContextCoverage {
+    pub fn set_history_summary(&mut self, covered: u64, included: bool, partial: bool) {
+        self.history_summary_available = covered;
+        self.history_summarized = if included {
+            covered.min(
+                self.history_total
+                    .saturating_sub(self.history_fetched as u64),
+            )
+        } else {
+            0
+        };
+        self.history_summary_partial = partial;
+        self.history_older_omitted = self
+            .history_total
+            .saturating_sub(self.history_fetched as u64)
+            .saturating_sub(self.history_summarized);
+    }
     pub fn set_history_total(&mut self, total: u64, continuation: bool) {
         self.history_total = total;
         self.history_total_known = true;
@@ -163,7 +182,8 @@ impl ContextCoverage {
         self.history_continuation_boundary = continuation;
     }
     pub fn reduced(&self) -> bool {
-        self.history_older_omitted > 0
+        self.history_summary_available > 0
+            || self.history_older_omitted > 0
             || self.history_bytes_included < self.history_bytes_fetched
             || self.source_bytes_included < self.source_bytes_available
             || self.history_included < self.history_fetched
@@ -222,6 +242,9 @@ pub fn assemble_with_coverage(
             .iter()
             .map(|turn| turn.input.len() + turn.output.len())
             .sum(),
+        history_summary_available: 0,
+        history_summarized: 0,
+        history_summary_partial: false,
         source_records_available,
         source_records_included,
         source_bytes_available,
@@ -674,5 +697,47 @@ mod coverage_tests {
         assert_eq!(coverage.source_bytes_available, text.len());
         assert_eq!(coverage.source_bytes_included, text.len());
         assert_eq!(coverage.history_bytes_included, 6);
+    }
+}
+
+#[cfg(test)]
+mod summary_coverage_tests {
+    use super::*;
+    fn coverage() -> ContextCoverage {
+        let (_, mut coverage) = assemble_with_coverage(
+            &Config::default(),
+            ContextInput {
+                question: "Current question".into(),
+                history: (0..4)
+                    .map(|_| Exchange {
+                        input: "Question".into(),
+                        output: "Answer".into(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coverage.set_history_total(25, false);
+        coverage
+    }
+    #[test]
+    fn direct_and_summarized_turns_do_not_count_as_omitted_or_overlap() {
+        let mut coverage = coverage();
+        coverage.set_history_summary(21, true, false);
+        assert_eq!(coverage.history_fetched, 4);
+        assert_eq!(coverage.history_summarized, 21);
+        assert_eq!(coverage.history_older_omitted, 0);
+        assert!(coverage.reduced(), "lossy summary is still a reduction");
+        coverage.set_history_summary(100, true, false);
+        assert_eq!(coverage.history_summarized, 21);
+    }
+    #[test]
+    fn a_partial_summary_does_not_claim_the_original_turns_were_preserved() {
+        let mut coverage = coverage();
+        coverage.set_history_summary(21, false, true);
+        assert_eq!(coverage.history_summarized, 0);
+        assert_eq!(coverage.history_older_omitted, 21);
+        assert!(coverage.history_summary_partial);
     }
 }
