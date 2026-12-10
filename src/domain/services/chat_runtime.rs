@@ -574,17 +574,32 @@ impl Run {
             }
             prepared.is_agent_child = true;
         }
-        let recent = match &prepared.new_chat {
-            Some(_) => vec![],
-            None => rt
-                .history
-                .recent(&prepared.scope, prepared.input.session_id)
-                .await
-                .map_err(|_| process_numbers::HISTORY_FAILED)?,
+        let (recent, history_total_count) = match &prepared.new_chat {
+            Some(_) => (vec![], 0),
+            None => {
+                let window = rt
+                    .history
+                    .recent_with_count(&prepared.scope, prepared.input.session_id)
+                    .await
+                    .map_err(|_| process_numbers::HISTORY_FAILED)?;
+                (window.exchanges, window.completed_count)
+            }
         };
         let continuation = match turn.request.as_ref() {
             TurnRequest::Next(_, body) => body.continuation.clone(),
             TurnRequest::New(_) => None,
+        };
+        let history_total_count = if let Some(continuation) = &continuation {
+            rt.chats
+                .history_count_before_output(
+                    &prepared.scope,
+                    prepared.input.session_id,
+                    continuation.source.output_id,
+                )
+                .await
+                .map_err(|_| process_numbers::HISTORY_FAILED)?
+        } else {
+            history_total_count
         };
         // A continuation sees only the exchanges before its source answer.
         let recent = match &continuation {
@@ -673,6 +688,7 @@ impl Run {
         accepted.thinking = effective.thinking;
         accepted.needs_web = effective.needs_web;
         accepted.web_mode = effective.web_mode;
+        accepted.history_total_count = history_total_count;
         accepted.continuation = continuation;
         accepted.workspace_context = workspace_context;
         accepted.workspace_context_snapshot = workspace_context_snapshot;
@@ -711,6 +727,7 @@ impl Run {
             thinking: input.thinking,
             persona_id: None,
             images: vec![],
+            history_total_count: history.len() as u64,
             history,
             temporary_files,
             workspace_context: None,
@@ -1202,7 +1219,7 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
-            let assembled = context::assemble(
+            let assembled = context::assemble_with_coverage(
                 &self.runtime.config,
                 ContextInput {
                     context_tokens: Some(accepted.model.context_tokens(&self.runtime.config)),
@@ -1224,9 +1241,25 @@ impl StageServices<Turn> for Run {
                     ),
                 },
             );
-            let Ok(assembled) = assembled else {
+            let Ok((assembled, mut coverage)) = assembled else {
                 return failed(turn, process_numbers::INPUT_TOKEN_LIMIT);
             };
+            coverage.set_history_total(
+                accepted.history_total_count,
+                accepted.continuation.is_some(),
+            );
+            let mut budget = StepProgress::new(
+                StageName::Assemble,
+                if coverage.reduced() {
+                    StepName::ContextReduced
+                } else {
+                    StepName::ContextBudget
+                },
+            );
+            if let Ok(serde_json::Value::Object(params)) = serde_json::to_value(&coverage) {
+                budget.params = params.into_iter().collect();
+            }
+            self.events.send(NativeEvent::Step(budget));
             // Only memories that survive the final context are reported (6.7).
             let used: Vec<Memory> = turn
                 .references

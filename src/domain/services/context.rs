@@ -132,6 +132,109 @@ fn add_trimmed(
         list.push(candidate);
     }
 }
+/// Scalar coverage of the exact assembled context. No prompt, filename,
+/// retrieved text or memory content is emitted in diagnostics.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ContextCoverage {
+    pub history_fetched: usize,
+    pub history_total: u64,
+    pub history_total_known: bool,
+    pub history_older_omitted: u64,
+    pub history_continuation_boundary: bool,
+    pub history_included: usize,
+    pub history_budget_omitted: usize,
+    pub history_bytes_fetched: usize,
+    pub history_bytes_included: usize,
+    pub source_records_available: usize,
+    pub source_records_included: usize,
+    pub source_bytes_available: usize,
+    pub source_bytes_included: usize,
+    pub question_bytes: usize,
+    pub workspace_bytes: usize,
+    pub estimated_input_tokens: u64,
+    pub model_context_tokens: u64,
+    pub reserved_output_tokens: u64,
+}
+impl ContextCoverage {
+    pub fn set_history_total(&mut self, total: u64, continuation: bool) {
+        self.history_total = total;
+        self.history_total_known = true;
+        self.history_older_omitted = total.saturating_sub(self.history_fetched as u64);
+        self.history_continuation_boundary = continuation;
+    }
+    pub fn reduced(&self) -> bool {
+        self.history_older_omitted > 0
+            || self.history_bytes_included < self.history_bytes_fetched
+            || self.source_bytes_included < self.source_bytes_available
+            || self.history_included < self.history_fetched
+            || self.source_records_included < self.source_records_available
+    }
+}
+
+pub fn assemble_with_coverage(
+    config: &Config,
+    input: ContextInput,
+) -> Result<(AssembledContext, ContextCoverage), InputTooLarge> {
+    let sources = input
+        .files
+        .iter()
+        .chain(&input.memories)
+        .chain(&input.web)
+        .chain(&input.named_personas)
+        .chain(input.self_persona.iter())
+        .chain(input.bot_persona.iter());
+    let (source_records_available, source_bytes_available) = sources
+        .fold((0, 0), |(count, bytes), source| {
+            (count + 1, bytes + source.text.len())
+        });
+    let history_fetched = input.history.len();
+    let history_bytes_fetched = input
+        .history
+        .iter()
+        .map(|turn| turn.input.len() + turn.output.len())
+        .sum();
+    let workspace_bytes = input
+        .workspace_context
+        .as_ref()
+        .map_or(0, |source| source.text.len());
+    let model_context_tokens = input.context_tokens.unwrap_or(config.model_context_tokens);
+    let context = assemble(config, input)?;
+    let source_records_included = (context.texts.len() + context.system_personas.len())
+        .saturating_sub(usize::from(context.workspace_context.is_some()));
+    let source_bytes_included = context
+        .texts
+        .iter()
+        .chain(&context.system_personas)
+        .map(|source| source.text.len())
+        .sum::<usize>()
+        .saturating_sub(workspace_bytes);
+    let coverage = ContextCoverage {
+        history_fetched,
+        history_total: history_fetched as u64,
+        history_total_known: false,
+        history_older_omitted: 0,
+        history_continuation_boundary: false,
+        history_included: context.history.len(),
+        history_budget_omitted: history_fetched.saturating_sub(context.history.len()),
+        history_bytes_fetched,
+        history_bytes_included: context
+            .history
+            .iter()
+            .map(|turn| turn.input.len() + turn.output.len())
+            .sum(),
+        source_records_available,
+        source_records_included,
+        source_bytes_available,
+        source_bytes_included,
+        question_bytes: context.question.len(),
+        workspace_bytes,
+        estimated_input_tokens: context.estimated_input_tokens,
+        model_context_tokens,
+        reserved_output_tokens: context.reserved_output_tokens,
+    };
+    Ok((context, coverage))
+}
+
 pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext, InputTooLarge> {
     let workspace_context = input.workspace_context;
     let has_workspace_context = workspace_context.is_some();
@@ -494,5 +597,82 @@ mod workspace_context_tests {
                 .and_then(|item| item.source.as_deref()),
             Some("workspace-context-file")
         );
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn coverage_exposes_reduction_without_losing_current_question_or_workspace() {
+        let config = Config {
+            history_context_tokens: 1,
+            context_chunk_count: 1,
+            ..Config::default()
+        };
+        let question = "Full pasted text\nline two\nLAST-MARKER-731";
+        let workspace = ContextText {
+            label: "workspace".into(),
+            source: None,
+            text: "Use the selected project.".into(),
+        };
+        let (context, coverage) = assemble_with_coverage(
+            &config,
+            ContextInput {
+                question: question.into(),
+                workspace_context: Some(workspace.clone()),
+                history: vec![Exchange {
+                    input: "old request".into(),
+                    output: "old listing".into(),
+                }],
+                files: vec![ContextText {
+                    label: "file".into(),
+                    source: None,
+                    text: "original file".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(coverage.reduced());
+        assert_eq!(coverage.history_fetched, 1);
+        assert_eq!(coverage.history_included, 0);
+        assert_eq!(coverage.source_records_available, 1);
+        assert_eq!(coverage.source_records_included, 0);
+        assert_eq!(coverage.question_bytes, question.len());
+        assert!(context.prompt.ends_with(question));
+        assert_eq!(context.workspace_context, Some(workspace));
+        let diagnostics = serde_json::to_string(&coverage).unwrap();
+        assert!(!diagnostics.contains("old request"));
+        assert!(!diagnostics.contains("original file"));
+        assert!(
+            coverage.estimated_input_tokens + coverage.reserved_output_tokens
+                <= coverage.model_context_tokens
+        );
+    }
+    #[test]
+    fn coverage_reports_complete_context_and_counts_utf8_bytes_exactly() {
+        let text = "สวัสดี";
+        let (_, coverage) = assemble_with_coverage(
+            &Config::default(),
+            ContextInput {
+                question: "Question".into(),
+                files: vec![ContextText {
+                    label: "file".into(),
+                    source: None,
+                    text: text.into(),
+                }],
+                history: vec![Exchange {
+                    input: "one".into(),
+                    output: "two".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!coverage.reduced());
+        assert_eq!(coverage.source_bytes_available, text.len());
+        assert_eq!(coverage.source_bytes_included, text.len());
+        assert_eq!(coverage.history_bytes_included, 6);
     }
 }
