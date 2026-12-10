@@ -1,6 +1,10 @@
 # Changelog
 
 
+## 2.13.0
+
+- Remote CLI commands and saved history include the original name, media type and byte count of accessible files when available. Metadata uses the authenticated Cortex account and the existing attachment IDs.
+
 ## v2.12.1 - 2026-12-10
 
 - Both Bonsai profiles listen on loopback port 29100. On the production host, the kernel can assign the former port 49100 to outgoing connections and prevent Prism from starting (Cortex error 1012, #160).
