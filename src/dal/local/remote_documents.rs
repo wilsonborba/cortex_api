@@ -61,6 +61,42 @@ impl RemoteDocuments {
             .map_err(|_| Error::Unavailable)
     }
 
+    pub async fn store_history_summary(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        summary: &str,
+    ) -> Result<(), Error> {
+        if summary.trim().is_empty() || summary.len() > 8192 {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            "history_summary",
+            1,
+            id,
+            &json!({"summary":summary}),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_history_summary(&self, id: Uuid, version: i32) -> Result<String, Error> {
+        let payload = read_validated_document(&self.couch, "history_summary", 1, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if payload.as_object().is_none_or(|object| object.len() != 1) {
+            return Err(Error::Unavailable);
+        }
+        payload["summary"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
+            .map(str::to_owned)
+            .ok_or(Error::Unavailable)
+    }
+
     pub async fn upsert_chat_file_artifact(
         &self,
         pool: &PgPool,

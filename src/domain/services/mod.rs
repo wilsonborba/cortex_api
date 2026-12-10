@@ -51,3 +51,5 @@ pub mod temporary;
 pub mod thinking;
 pub mod transcription;
 pub mod user_sync;
+
+pub mod history_compaction;

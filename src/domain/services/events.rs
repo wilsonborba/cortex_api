@@ -65,7 +65,7 @@ impl EventSink {
                 CallStreamRole::Thinking { role, round } => {
                     NativeEvent::Thinking { role, round, text }
                 }
-                CallStreamRole::Queries => return,
+                CallStreamRole::Queries | CallStreamRole::Context => return,
             },
         };
         self.send(event);
