@@ -220,6 +220,51 @@ impl Hippocampus {
             .map(str::to_owned)
             .ok_or(HippoUnavailable)
     }
+    /// Metadata for file references already linked to an authorized prompt.
+    /// Scope comes from the authenticated session. No file contents are read.
+    pub async fn attachment_refs(
+        &self,
+        scope: &AppUser,
+        ids: std::collections::HashSet<String>,
+    ) -> std::collections::HashMap<String, crate::domain::models::chat_history::AttachmentRef> {
+        use crate::domain::models::chat_history::AttachmentRef;
+        use futures_util::{StreamExt, stream};
+        let mut refs = stream::iter(ids)
+            .map(|id| async move {
+                let target = format!("resource:{id}");
+                let data = self
+                    .graph(scope, Some(&target), Some(1), Some(0))
+                    .await
+                    .ok()?;
+                let node = &data["node"];
+                if node["id"] != target || node["node_type"] != "file" {
+                    return None;
+                }
+                let metadata = &node["metadata"];
+                let file = AttachmentRef {
+                    file_id: id.clone(),
+                    name: node["label"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    content_type: metadata["content_type"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    size_bytes: metadata["size_bytes"].as_u64(),
+                };
+                Some((id, file))
+            })
+            .buffer_unordered(4);
+        let mut found = std::collections::HashMap::new();
+        while let Some(result) = refs.next().await {
+            if let Some((id, file)) = result {
+                found.insert(id, file);
+            }
+        }
+        found
+    }
+
     pub async fn graph(
         &self,
         scope: &AppUser,
