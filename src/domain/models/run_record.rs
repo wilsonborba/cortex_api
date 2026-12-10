@@ -41,6 +41,10 @@ pub struct StageRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCall {
+    /// Request-scoped measured cost; persisted in relational provider_call_usage,
+    /// never appended to the existing CouchDB run-document shape.
+    #[serde(skip)]
+    pub provider_cost_nanodollars: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

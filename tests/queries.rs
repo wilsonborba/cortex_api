@@ -85,6 +85,7 @@ impl ModelDriver for Driver {
                 inspection: None,
                 text: "first\nsecond\nthird\nfourth\nfifth".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: "queries".into(),

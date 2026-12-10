@@ -156,6 +156,40 @@ fn requested_tool_protocol(
         _ => Err(InvalidToolProtocol),
     }
 }
+fn requested_provider(
+    headers: &HeaderMap,
+) -> Result<Option<crate::domain::models::provider::ProviderRequest>, ProcessNumber> {
+    let names = [
+        "x-cortex-provider",
+        "x-cortex-provider-model",
+        "x-cortex-provider-key",
+    ];
+    if names.iter().all(|name| !headers.contains_key(*name)) {
+        return Ok(None);
+    }
+    if names
+        .iter()
+        .any(|name| headers.get_all(*name).iter().count() != 1)
+    {
+        return Err(process_numbers::INVALID_DATA);
+    }
+    let value = |name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(process_numbers::INVALID_DATA)
+    };
+    if value("x-cortex-provider")? != "openrouter" {
+        return Err(process_numbers::PROVIDER_MODEL);
+    }
+    crate::domain::models::provider::ProviderRequest::openrouter(
+        value("x-cortex-provider-model")?.to_owned(),
+        value("x-cortex-provider-key")?.to_owned(),
+    )
+    .map(Some)
+    .ok_or(process_numbers::INVALID_DATA)
+}
+
 async fn create(
     State(runtime): State<Arc<ChatRuntime>>,
     context: CallerContext,
@@ -182,11 +216,27 @@ async fn create(
             process_numbers::INVALID_DATA,
         ));
     }
+    let provider = requested_provider(&headers)
+        .map_err(|process| response::error(StatusCode::BAD_REQUEST, process))?;
+    if provider.is_some() && caller.user_id.is_none() {
+        return Err(response::error(
+            StatusCode::UNAUTHORIZED,
+            process_numbers::PROVIDER_UNAUTHORIZED,
+        ));
+    }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
+    turn.provider_request = provider;
     turn.tools_enabled = tools_requested;
     turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
     turn.decision_tool = accepted_tools == Some("mapped-v3");
-    Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
+    let external = turn.provider_request.is_some();
+    let mut response = respond(&runtime, turn, stream, "Chat created", accepted_tools).await;
+    if external {
+        response
+            .headers_mut()
+            .insert("x-cortex-provider-accepted", "openrouter".parse().unwrap());
+    }
+    Ok(response)
 }
 async fn next(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -248,11 +298,27 @@ async fn next(
             process_numbers::INVALID_DATA,
         ));
     }
+    let provider = requested_provider(&headers)
+        .map_err(|process| response::error(StatusCode::BAD_REQUEST, process))?;
+    if provider.is_some() && caller.user_id.is_none() {
+        return Err(response::error(
+            StatusCode::UNAUTHORIZED,
+            process_numbers::PROVIDER_UNAUTHORIZED,
+        ));
+    }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
+    turn.provider_request = provider;
     turn.tools_enabled = tools_requested;
     turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
     turn.decision_tool = accepted_tools == Some("mapped-v3");
-    Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
+    let external = turn.provider_request.is_some();
+    let mut response = respond(&runtime, turn, stream, "Input accepted", accepted_tools).await;
+    if external {
+        response
+            .headers_mut()
+            .insert("x-cortex-provider-accepted", "openrouter".parse().unwrap());
+    }
+    Ok(response)
 }
 
 /// x-uuid must own the chat and the output (10.4.5). Returns true for a
@@ -752,6 +818,31 @@ async fn action_progress(
 #[cfg(test)]
 mod tool_protocol_tests {
     use super::*;
+
+    #[test]
+    fn provider_headers_require_one_explicit_complete_selection() {
+        let mut headers = HeaderMap::new();
+        assert!(requested_provider(&headers).unwrap().is_none());
+        headers.insert("x-cortex-provider", "openrouter".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+        headers.insert("x-cortex-provider-model", "fixture/model".parse().unwrap());
+        headers.insert(
+            "x-cortex-provider-key",
+            "synthetic-provider-key".parse().unwrap(),
+        );
+        let request = requested_provider(&headers).unwrap().unwrap();
+        assert_eq!(request.model, "fixture/model");
+        assert_eq!(request.key(), "synthetic-provider-key");
+        headers.append("x-cortex-provider-key", "another-key".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+        headers.remove("x-cortex-provider-key");
+        headers.insert(
+            "x-cortex-provider-key",
+            "synthetic-provider-key".parse().unwrap(),
+        );
+        headers.insert("x-cortex-provider", "unknown-provider".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+    }
 
     #[test]
     fn mapped_protocol_is_explicit_and_unknown_values_are_rejected() {

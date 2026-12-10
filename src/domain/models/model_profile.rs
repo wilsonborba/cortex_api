@@ -94,7 +94,13 @@ impl ModelProfile {
     pub const fn context_tokens(self, config: &Config) -> u64 {
         match self {
             Self::CortexT0 => config.model_context_tokens,
-            Self::Bonsai25Uncensored | Self::Bonsai25Official => 8192,
+            Self::Bonsai25Uncensored | Self::Bonsai25Official => {
+                if config.model_context_tokens < 8192 {
+                    config.model_context_tokens
+                } else {
+                    8192
+                }
+            }
         }
     }
 

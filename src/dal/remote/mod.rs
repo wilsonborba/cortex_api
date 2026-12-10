@@ -21,3 +21,5 @@ pub mod timing;
 pub mod web_page;
 
 pub mod loyalty;
+
+pub mod openrouter;

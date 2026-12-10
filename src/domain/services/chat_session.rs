@@ -41,16 +41,35 @@ pub(crate) fn prepare(
     files: &[SessionFile],
     now: DateTime<Utc>,
 ) -> Result<PreparedInput, ProcessNumber> {
-    let profile = input.model_id.unwrap_or_else(|| {
-        if config.bonsai_enabled {
-            ModelProfile::default()
-        } else {
-            ModelProfile::legacy_default()
+    prepare_with_provider(config, scope, session, input, files, now, None)
+}
+fn prepare_with_provider(
+    config: &Config,
+    scope: AppUser,
+    session: Uuid,
+    input: NextInput,
+    files: &[SessionFile],
+    now: DateTime<Utc>,
+    provider: Option<&crate::domain::models::provider::ProviderModel>,
+) -> Result<PreparedInput, ProcessNumber> {
+    let model_id = if let Some(provider) = provider {
+        if input.model_id.is_some() {
+            return Err(process_numbers::INVALID_DATA);
         }
-    });
-    if profile.uses_prism() && !config.bonsai_enabled {
-        return Err(process_numbers::MODEL_UNAVAILABLE);
-    }
+        provider.id.clone()
+    } else {
+        let profile = input.model_id.unwrap_or_else(|| {
+            if config.bonsai_enabled {
+                ModelProfile::default()
+            } else {
+                ModelProfile::legacy_default()
+            }
+        });
+        if profile.uses_prism() && !config.bonsai_enabled {
+            return Err(process_numbers::MODEL_UNAVAILABLE);
+        }
+        profile.id().to_owned()
+    };
     if (input.text.trim().is_empty() && input.file_ids.is_empty())
         || input.file_ids.len() != files.len()
         || input
@@ -96,7 +115,7 @@ pub(crate) fn prepare(
             use_memory: input.use_memory,
             memory_topic: input.memory_topic,
             thinking: input.thinking,
-            model_id: profile.id().into(),
+            model_id,
             created_at: now,
         },
         output: ChatOutput {
@@ -120,6 +139,16 @@ pub fn new_permanent(
     files: &[SessionFile],
     now: DateTime<Utc>,
 ) -> Result<PreparedInput, ProcessNumber> {
+    new_permanent_with_provider(config, caller, body, files, now, None)
+}
+pub fn new_permanent_with_provider(
+    config: &Config,
+    caller: &Caller,
+    body: NewChat,
+    files: &[SessionFile],
+    now: DateTime<Utc>,
+    provider: Option<&crate::domain::models::provider::ProviderModel>,
+) -> Result<PreparedInput, ProcessNumber> {
     if caller.app_id != body.app_id || !config.allowed_apps.contains(&body.app_id.as_str()) {
         return Err(process_numbers::UNKNOWN_APP);
     }
@@ -129,13 +158,14 @@ pub fn new_permanent(
     }
     let session = Uuid::now_v7();
     let title = title(config, &body.text, files);
-    let mut prepared = prepare(
+    let mut prepared = prepare_with_provider(
         config,
         caller.storage_scope(),
         session,
         body.input(),
         files,
         now,
+        provider,
     )?;
     let model_id = prepared.input.model_id.clone();
     prepared.new_chat = Some(Chat {
@@ -160,22 +190,115 @@ pub fn continue_permanent(
     files: &[SessionFile],
     now: DateTime<Utc>,
 ) -> Result<PreparedInput, ProcessNumber> {
+    continue_permanent_with_provider(config, caller, chat, body, files, now, None)
+}
+pub fn continue_permanent_with_provider(
+    config: &Config,
+    caller: &Caller,
+    chat: &Chat,
+    body: NextInput,
+    files: &[SessionFile],
+    now: DateTime<Utc>,
+    provider: Option<&crate::domain::models::provider::ProviderModel>,
+) -> Result<PreparedInput, ProcessNumber> {
     if chat.app_id != caller.app_id || chat.user_id != caller.user_id.as_deref().unwrap_or_default()
     {
         return Err(process_numbers::NOT_FOUND);
     }
     let mut body = body;
-    let persisted_model =
-        ModelProfile::from_id(&chat.model_id).ok_or(process_numbers::MODEL_UNAVAILABLE)?;
-    body.model_id = Some(body.model_id.unwrap_or(persisted_model));
-    prepare(
+    if provider.is_none() && body.model_id.is_none() {
+        body.model_id =
+            Some(ModelProfile::from_id(&chat.model_id).ok_or(process_numbers::MODEL_UNAVAILABLE)?);
+    }
+    prepare_with_provider(
         config,
         caller.storage_scope(),
         chat.session_id,
         body,
         files,
         now,
+        provider,
     )
+}
+
+#[cfg(test)]
+mod provider_identity_tests {
+    use super::*;
+    #[test]
+    fn external_identity_is_prepared_directly_and_keeps_owner_scope() {
+        use crate::domain::models::provider::ProviderModel;
+        let model = ProviderModel {
+            id: "openrouter:fixture/model".into(),
+            name: "Fixture".into(),
+            provider: "openrouter",
+            context_tokens: 8192,
+            max_output_tokens: 1024,
+            provider_context_tokens: 32768,
+            provider_max_output_tokens: Some(4096),
+            capabilities: vec!["text"],
+            supports_parallel_tool_control: false,
+            reasoning_effort_control: false,
+            reasoning_efforts: None,
+            reasoning_mandatory: false,
+            prompt_usd_per_token: None,
+            completion_usd_per_token: None,
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let now = Utc::now();
+        let body: NewChat = serde_json::from_value(
+            serde_json::json!({"app_id":"cortex","chat_origin":"cli","text":"Question"}),
+        )
+        .unwrap();
+        let prepared = new_permanent_with_provider(
+            &Config::default(),
+            &caller,
+            body.clone(),
+            &[],
+            now,
+            Some(&model),
+        )
+        .unwrap();
+        assert_eq!(prepared.input.model_id, model.id);
+        let chat = prepared.new_chat.unwrap();
+        assert_eq!(chat.model_id, model.id);
+        let next: NextInput =
+            serde_json::from_value(serde_json::json!({"text":"Next question"})).unwrap();
+        assert_eq!(
+            continue_permanent_with_provider(
+                &Config::default(),
+                &caller,
+                &chat,
+                next.clone(),
+                &[],
+                now,
+                Some(&model)
+            )
+            .unwrap()
+            .input
+            .model_id,
+            model.id
+        );
+        let foreign = Caller {
+            user_id: Some("other".into()),
+            ..caller
+        };
+        assert!(
+            continue_permanent_with_provider(
+                &Config::default(),
+                &foreign,
+                &chat,
+                next,
+                &[],
+                now,
+                Some(&model)
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

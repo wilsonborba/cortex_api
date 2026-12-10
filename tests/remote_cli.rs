@@ -1,6 +1,7 @@
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
+    response::IntoResponse,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -91,6 +92,7 @@ impl ModelDriver for StubDriver {
                 inspection: None,
                 text: String::new(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
@@ -124,13 +126,16 @@ impl ModelDriver for ProfileRecordingDriver {
         _: watch::Receiver<bool>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
-            let profile = output.profile();
+            let profile = output
+                .local_profile()
+                .expect("fixture expects a local model");
             let _ = self.profiles.send(profile);
             let now = chrono::Utc::now();
             Ok(CallOutcome {
                 inspection: None,
                 text: "synthetic child result".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
@@ -402,7 +407,14 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
     let store = Arc::new(
         RunStore::new(
             &config,
-            reqwest::Url::parse("http://127.0.0.1:1/runs").unwrap(),
+            reqwest::Url::parse(
+                if std::env::var("CORTEX_STAGING_QA").as_deref() == Ok("true") {
+                    "http://127.0.0.1:18004/runs"
+                } else {
+                    "http://127.0.0.1:1/runs"
+                },
+            )
+            .unwrap(),
             "u".into(),
             "p".into(),
         )
@@ -446,7 +458,7 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
             repo: chats.clone(),
             hippocampus: hippocampus.clone(),
         },
-        runs: RunEvidence::new(store.clone()),
+        runs: RunEvidence::new(store.clone()).with_provider_usage(chats.pool.clone()),
         telemetry: TelemetryReads {
             store: store.clone(),
             timing: TimingStore::new(&config, cache.clone()),
@@ -3069,8 +3081,11 @@ async fn resumed_input_origin_is_verified_owner_scoped_and_survives_remote_clean
 }
 
 #[tokio::test]
-#[ignore = "actual Bonsai model staging endpoint; requires isolated test SQL/Valkey, real OS CLI and prism group"]
+#[ignore = "actual provider staging endpoint; requires isolated test SQL/Valkey and real OS CLI; local models need already-ready Prism"]
 async fn live_loopback_staging_model_harness() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cortex_api=warn,cortex_api::dal::remote::openrouter=debug")
+        .try_init();
     use cortex_api::domain::models::usage::{
         CallUsage, LedgerUnavailable, Share, UsageLedger, WaitingCall,
     };
@@ -3200,11 +3215,91 @@ async fn live_loopback_staging_model_harness() {
             .build()
             .unwrap(),
     });
-    let driver = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
+    let prism = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
         config.clone(),
-        queue,
+        queue.clone(),
         supervisor,
     ));
+    struct QaDriver {
+        prism: Arc<cortex_api::dal::remote::prism::Prism>,
+        queue: cortex_api::domain::services::balancer::Scheduler,
+    }
+    impl ModelDriver for QaDriver {
+        fn call<'a>(
+            &'a self,
+            output: &'a OutputModel,
+            input: CallInput,
+            events: mpsc::UnboundedSender<DriverEvent>,
+            cancel: watch::Receiver<bool>,
+        ) -> Pending<'a, Result<CallOutcome, DriverError>> {
+            if output.provider().is_some() {
+                Box::pin(cortex_api::dal::remote::openrouter::call(
+                    output,
+                    input,
+                    events,
+                    cancel,
+                    &self.queue,
+                ))
+            } else {
+                self.prism.call(output, input, events, cancel)
+            }
+        }
+    }
+    let driver = Arc::new(QaDriver { prism, queue });
+    // QA-only in-memory run documents, with relational usage in the isolated
+    // SQL schema. Neither production nor test CouchDB run data is modified.
+    type QaDocs = Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>;
+    let docs = QaDocs::default();
+    let run_router = axum::Router::new()
+        .route(
+            "/runs/_all_docs",
+            axum::routing::post(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let db = docs.lock().unwrap();
+                    let rows = body["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|key| {
+                            let id = key.as_str()?;
+                            Some(match db.get(id) {
+                                Some(value) => serde_json::json!({"id":id,"key":id,"doc":value}),
+                                None => serde_json::json!({"key":id,"error":"not_found"}),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    axum::Json(serde_json::json!({"rows":rows}))
+                },
+            ),
+        )
+        .route(
+            "/runs/{id}",
+            axum::routing::get(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    match docs.lock().unwrap().get(&id).cloned() {
+                        Some(value) => axum::Json(value).into_response(),
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            )
+            .put(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::extract::Path(id): axum::extract::Path<String>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    docs.lock().unwrap().insert(id, body);
+                    axum::Json(serde_json::json!({"ok":true}))
+                },
+            ),
+        )
+        .with_state(docs);
+    let run_listener = tokio::net::TcpListener::bind("127.0.0.1:18004")
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        axum::serve(run_listener, run_router).await.unwrap();
+    });
     let runs = cortex_api::domain::services::agent_runs::AgentRunService::new(
         Arc::new(PostgresAgentRunStore::new(pool.clone())),
         120_000,
