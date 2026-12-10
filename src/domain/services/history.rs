@@ -14,6 +14,7 @@ pub struct History {
     cache: RedisCache,
     limit: usize,
     lifetime: Lifetime,
+    compactions: Option<crate::dal::local::history_summaries::HistorySummaries>,
 }
 impl History {
     pub fn new(repo: Chats, cache: RedisCache, config: &Config) -> Result<Self, CacheError> {
@@ -22,7 +23,21 @@ impl History {
             cache,
             limit: config.history_cache_exchanges,
             lifetime: Lifetime::new(config.history_cache_ttl)?,
+            compactions: None,
         })
+    }
+    pub fn with_compaction_documents(
+        mut self,
+        documents: crate::dal::local::remote_documents::RemoteDocuments,
+    ) -> Self {
+        self.compactions = Some(crate::dal::local::history_summaries::HistorySummaries {
+            chats: self.repo.clone(),
+            documents,
+        });
+        self
+    }
+    pub fn compactions(&self) -> Option<&crate::dal::local::history_summaries::HistorySummaries> {
+        self.compactions.as_ref()
     }
     pub async fn recent(
         &self,
