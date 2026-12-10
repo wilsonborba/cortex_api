@@ -48,7 +48,7 @@ impl From<&Config> for ModelsData {
             } else {
                 ModelProfile::legacy_default().id()
             },
-            max_input_tokens: config.max_input_tokens(),
+            max_input_tokens: ModelProfile::legacy_default().max_input_tokens(config),
             estimate_rule: config.input_estimate_rule(),
         }
     }
