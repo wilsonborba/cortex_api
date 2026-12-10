@@ -96,7 +96,8 @@ pub fn app_router(services: AppServices) -> Router {
     let sync = crate::domain::services::user_sync::UserSyncHub::new(
         services.chats.clone(),
         Some(cache.clone()),
-    );
+    )
+    .with_model_config(services.config.clone());
     let output_action_runtime = services.runtime.clone();
     let output_action_service = services.agent_runs.clone();
     let output_action_remote_cli = services.remote_cli.clone();

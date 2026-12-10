@@ -72,6 +72,8 @@ pub struct UserChatDefaults {
     pub needs_web: bool,
     pub web_mode: String,
     pub cli_auto_update: bool,
+    /// Optional model preference; credentials remain device-local.
+    pub model_id: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -85,6 +87,7 @@ impl UserChatDefaults {
             needs_web: false,
             web_mode: "fast".into(),
             cli_auto_update: false,
+            model_id: None,
             updated_at: Utc::now(),
         }
     }
@@ -115,6 +118,8 @@ pub struct UserChatDefaultsPatch {
     pub needs_web: Option<bool>,
     pub web_mode: Option<WebMode>,
     pub cli_auto_update: Option<bool>,
+    #[serde(default, with = "double_option")]
+    pub model_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
@@ -219,5 +224,79 @@ pub fn resolve_turn_settings(
         thinking,
         needs_web,
         web_mode,
+    }
+}
+
+#[cfg(test)]
+mod account_model_tests {
+    use super::*;
+    #[test]
+    fn omission_preserves_model_null_clears_and_legacy_defaults_remain_identical() {
+        let old: UserChatDefaultsPatch = serde_json::from_str(r#"{"thinking":true}"#).unwrap();
+        assert_eq!(old.model_id, None);
+        let clear: UserChatDefaultsPatch = serde_json::from_str(r#"{"model_id":null}"#).unwrap();
+        assert_eq!(clear.model_id, Some(None));
+        let set: UserChatDefaultsPatch =
+            serde_json::from_str(r#"{"model_id":"openrouter:openai/gpt-4.1-mini"}"#).unwrap();
+        assert_eq!(
+            set.model_id.as_ref().unwrap().as_deref(),
+            Some("openrouter:openai/gpt-4.1-mini")
+        );
+        let defaults = UserChatDefaults::with_default_values("fixture");
+        assert_eq!(defaults.model_id, None);
+        assert_eq!(defaults.memory_scope, "local");
+        assert_eq!(defaults.effort, "low");
+    }
+}
+
+/// A model supplied by this request wins. An external account preference never
+/// falls back to a local model when this device supplied no provider credential.
+pub fn default_model_profile(
+    default: Option<&str>,
+    explicit: Option<crate::domain::models::model_profile::ModelProfile>,
+    has_provider: bool,
+) -> Result<
+    Option<crate::domain::models::model_profile::ModelProfile>,
+    crate::core::process_numbers::ProcessNumber,
+> {
+    if explicit.is_some() || has_provider {
+        return Ok(explicit);
+    }
+    match default {
+        None => Ok(None),
+        Some(id) if id.starts_with("openrouter:") => {
+            Err(crate::core::process_numbers::PROVIDER_UNAUTHORIZED)
+        }
+        Some(id) => crate::domain::models::model_profile::ModelProfile::from_id(id)
+            .map(Some)
+            .ok_or(crate::core::process_numbers::PROVIDER_MODEL),
+    }
+}
+#[cfg(test)]
+mod model_default_resolution_tests {
+    use super::*;
+    use crate::domain::models::model_profile::ModelProfile;
+    #[test]
+    fn no_missing_key_or_retired_default_can_select_another_model() {
+        assert_eq!(default_model_profile(None, None, false).unwrap(), None);
+        assert_eq!(
+            default_model_profile(Some("cortex-t0"), None, false).unwrap(),
+            Some(ModelProfile::CortexT0)
+        );
+        assert!(default_model_profile(Some("openrouter:example/model"), None, false).is_err());
+        assert!(default_model_profile(Some("retired-profile"), None, false).is_err());
+        assert_eq!(
+            default_model_profile(
+                Some("openrouter:example/model"),
+                Some(ModelProfile::CortexT0),
+                false
+            )
+            .unwrap(),
+            Some(ModelProfile::CortexT0)
+        );
+        assert_eq!(
+            default_model_profile(Some("openrouter:example/model"), None, true).unwrap(),
+            None
+        );
     }
 }
