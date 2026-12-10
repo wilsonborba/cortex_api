@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "repository": "wilsonborba/cortex_cli",
+  "commit": "a484f869ee3c84fda205d14208b9c58d8201b449",
+  "manifest": "scripts/command-safety/bundle-source.json",
+  "policy": "CLI is authoritative; API snapshot changes must match this exact public commit."
+}

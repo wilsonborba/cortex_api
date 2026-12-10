@@ -20,3 +20,5 @@ pub mod research_sources;
 pub mod provider_usage;
 
 pub mod history_summaries;
+
+pub mod command_safety;
