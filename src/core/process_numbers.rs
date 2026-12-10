@@ -286,7 +286,7 @@ pub const ANDROID_RELEASE_CONFLICT: ProcessNumber = ProcessNumber {
 };
 pub const TOOL_NO_PROGRESS: ProcessNumber = ProcessNumber {
     number: 1069,
-    message: "The model repeated failed tool actions without making progress",
+    message: "The model repeated tool actions without new progress",
 };
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
