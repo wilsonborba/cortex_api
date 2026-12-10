@@ -1298,6 +1298,37 @@ impl RemoteCliStore for PostgresRemoteCliStore {
             .await
             .map_err(|_| RemoteCliError::Unavailable)?;
 
+            if kind == RemoteEventKind::Progress
+                && stage.as_deref() == Some("accept")
+                && status.as_deref() == Some("started")
+            {
+                // Match the accepted output, bound owned chat and exact prompt.
+                // Never infer a device from the current session or from text alone.
+                sqlx::query(
+                    "INSERT INTO chat_input_origins(input_id, origin)
+                     SELECT input.input_id, command.prompt_source
+                     FROM remote_cli_sessions remote
+                     JOIN remote_cli_commands command USING(session_id)
+                     JOIN chats chat ON chat.session_id=remote.chat_session_id
+                         AND chat.user_id=remote.owner_user AND chat.app_id='cortex'
+                     JOIN chat_inputs input ON input.session_id=chat.session_id
+                         AND input.text=command.prompt_text
+                     JOIN chat_outputs output ON output.input_id=input.input_id
+                         AND output.session_id=input.session_id
+                     WHERE remote.session_id=$1 AND remote.owner_user=$2
+                         AND output.output_id::text=$3 AND command.seq=$4
+                         AND command.kind='prompt' AND command.prompt_source IN ('phone','web')
+                     ON CONFLICT(input_id) DO NOTHING",
+                )
+                .bind(sid)
+                .bind(caller)
+                .bind(&turn_id)
+                .bind(command_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| RemoteCliError::Unavailable)?;
+            }
+
             tx.commit().await.map_err(|_| RemoteCliError::Unavailable)?;
             Ok(RemoteCliEvent {
                 id: new_ctrl_seq as u64,
