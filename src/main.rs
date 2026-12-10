@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::sync::Arc::new(
             cortex_api::dal::local::remote_cli::PostgresRemoteCliStore::new(
                 chat_pool.clone(),
-                remote_documents,
+                remote_documents.clone(),
             ),
         ),
         cortex_api::dal::remote::cache::RedisCache::from_environment(),
@@ -171,7 +171,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_remote_cli(remote_cli.clone());
         let runtime = std::sync::Arc::new(ChatRuntime {
             history: History::new(chats.clone(), RedisCache::from_environment(), &config)
-                .map_err(|_| "The history cache config is not valid")?,
+                .map_err(|_| "The history cache config is not valid")?
+                .with_compaction_documents(remote_documents.clone()),
             files: FileProxy {
                 hippocampus: hippocampus.clone(),
                 extractor: DocumentExtractor::new(&config),

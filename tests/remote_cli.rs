@@ -436,7 +436,19 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
         shield: shield.clone(),
     };
     let runtime = Arc::new(ChatRuntime {
-        history: History::new(chats.clone(), cache.clone(), &config).unwrap(),
+        history: {
+            let history = History::new(chats.clone(), cache.clone(), &config).unwrap();
+            if std::env::var("CORTEX_STAGING_QA").as_deref() == Ok("true") {
+                history.with_compaction_documents(
+                    cortex_api::dal::local::remote_documents::RemoteDocuments::new(
+                        cortex_api::dal::remote::runs::RunDatabase::Test,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                history
+            }
+        },
         files: FileProxy {
             hippocampus: hippocampus.clone(),
             extractor: DocumentExtractor::new(&config),

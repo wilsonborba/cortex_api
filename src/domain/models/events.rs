@@ -35,6 +35,8 @@ pub enum StepName {
     ChunksSelected,
     #[serde(rename = "context.budget")]
     ContextBudget,
+    #[serde(rename = "history.compacting")]
+    HistoryCompacting,
     #[serde(rename = "context.reduced")]
     ContextReduced,
     #[serde(rename = "tool.repeat.blocked")]
@@ -62,6 +64,7 @@ impl StepName {
             Self::WebSearch => "Searching the web",
             Self::WebPageRead => "Reading the web page",
             Self::ChunksSelected => "Text parts selected",
+            Self::HistoryCompacting => "Summarizing earlier conversation",
             Self::ContextBudget => "Context fits the model budget",
             Self::ContextReduced => "Some earlier context did not fit; see context details",
             Self::ToolRepeatBlocked => "Repeated action was not dispatched",
@@ -155,8 +158,13 @@ pub enum ThinkingRole {
 }
 #[derive(Clone)]
 pub enum CallStreamRole {
+    /// Internal generated context; never a public token/thinking stream.
+    Context,
     Answer,
-    Thinking { role: ThinkingRole, round: u8 },
+    Thinking {
+        role: ThinkingRole,
+        round: u8,
+    },
     Queries,
 }
 #[derive(Clone)]
