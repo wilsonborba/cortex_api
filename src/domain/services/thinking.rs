@@ -58,7 +58,13 @@ fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> b
                     if args.iter().any(|arg| {
                         matches!(
                             *arg,
-                            "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf"
+                            "-ok"
+                                | "-okdir"
+                                | "-delete"
+                                | "-fprint"
+                                | "-fprint0"
+                                | "-fprintf"
+                                | "-fls"
                         )
                     }) {
                         return false;
@@ -112,21 +118,14 @@ fn repeated_observation<'a>(
                     && !tool_result_failed(&exchange.output))
         })
         .map_or(0, |index| index + 1);
-    let observations = history[boundary..]
-        .iter()
-        .filter(|exchange| {
-            exchange.request.name == request.name
-                && exchange.request.arguments == request.arguments
-                && !tool_result_failed(&exchange.output)
-        })
-        .collect::<Vec<_>>();
-    let latest = *observations.last()?;
-    (observations
-        .iter()
-        .filter(|exchange| exchange.output == latest.output)
-        .count()
-        >= 2)
-        .then_some(latest)
+    let mut observations = history[boundary..].iter().rev().filter(|exchange| {
+        exchange.request.name == request.name
+            && exchange.request.arguments == request.arguments
+            && !tool_result_failed(&exchange.output)
+    });
+    let latest = observations.next()?;
+    let previous = observations.next()?;
+    (latest.output == previous.output).then_some(latest)
 }
 
 fn bounded_tool_output(text: &str, max_excerpt_bytes: usize) -> String {
@@ -2036,6 +2035,24 @@ mod child_budget_tests {
             repeated_observation(&history, &read).is_none(),
             "new evidence can be observed again"
         );
+        history.push(observed.clone());
+        assert!(
+            repeated_observation(&history, &read).is_none(),
+            "A,B,A is changing evidence, not two unchanged reads"
+        );
+        history.push(ToolExchange {
+            request: read.clone(),
+            output: "Not executed: synthetic blocked observation".into(),
+        });
+        assert!(
+            repeated_observation(&history, &read).is_none(),
+            "synthetic blocked entries are excluded"
+        );
+        history.push(observed.clone());
+        assert!(
+            repeated_observation(&history, &read).is_some(),
+            "the latest two actual observations now agree"
+        );
         history.push(ToolExchange {
             request: ToolRequest {
                 name: ToolName::ReplaceFileContent,
@@ -2047,6 +2064,12 @@ mod child_budget_tests {
         let mut mutating = read.clone();
         mutating.arguments = serde_json::json!({"cwd":".","argv":["find",".","-delete"]});
         assert!(!observation_request(&mutating));
+        mutating.arguments =
+            serde_json::json!({"cwd":".","argv":["find",".","-fls","listing.txt"]});
+        assert!(
+            !observation_request(&mutating),
+            "GNU find -fls writes a file"
+        );
         mutating.arguments =
             serde_json::json!({"cwd":".","argv":["find",".","-exec","stat","-c","%s","{}","+"]});
         assert!(observation_request(&mutating));
