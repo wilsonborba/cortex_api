@@ -1,0 +1,24 @@
+name: Paired command worker source parity
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate snapshot and read authoritative pin
+        id: source
+        run: |
+          python3 -I scripts/command-safety/verify_bundle.py
+          python3 -c 'import json; from pathlib import Path; p=json.loads(Path("scripts/command-safety/source.json").read_text()); assert p["repository"] == "wilsonborba/cortex_cli"; assert len(p["commit"]) == 40 and all(c in "0123456789abcdef" for c in p["commit"]); print("commit="+p["commit"])' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: wilsonborba/cortex_cli
+          ref: ${{ steps.source.outputs.commit }}
+          path: authoritative-cli
+      - name: Compare shared protocol, supervisor and worker bytes
+        run: python3 -I scripts/command-safety/verify_bundle.py --source-dir authoritative-cli
