@@ -51,3 +51,5 @@ pub mod inspection;
 pub mod settings;
 
 pub mod provider;
+
+pub mod command_safety;
