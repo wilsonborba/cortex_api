@@ -1,3 +1,8 @@
+## 2.13.6
+
+- Compare the two most recent actual successful observations when detecting unchanged reads. A,B,A remains eligible because the latest evidence changed; synthetic blocked results never count as observations.
+- Exclude GNU `find -fls`, which writes a listing file, from the observation classifier. Classification never grants permission to execute a command.
+
 ## 2.13.5
 
 - Detect unchanged successful filesystem observations across the whole turn, including explicit `find -exec stat` reader commands. Further identical observations are blocked after two equal results; file changes, explicit decisions and other successful command effects permit a fresh observation window.
