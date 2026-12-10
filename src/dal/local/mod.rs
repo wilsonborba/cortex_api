@@ -16,3 +16,5 @@ pub mod output_inspection;
 pub mod remote_cli;
 pub mod remote_documents;
 pub mod research_sources;
+
+pub mod provider_usage;

@@ -39,6 +39,8 @@ pub enum StepName {
     ContextReduced,
     #[serde(rename = "tool.repeat.blocked")]
     ToolRepeatBlocked,
+    #[serde(rename = "tool.parallel.deferred")]
+    ToolParallelDeferred,
     #[serde(rename = "thinking.step")]
     ThinkingStep,
     #[serde(rename = "thinking.stopped")]
@@ -63,6 +65,7 @@ impl StepName {
             Self::ContextBudget => "Context fits the model budget",
             Self::ContextReduced => "Some earlier context did not fit; see context details",
             Self::ToolRepeatBlocked => "Repeated action was not dispatched",
+            Self::ToolParallelDeferred => "Additional parallel requests were deferred",
             Self::ThinkingStep => "Thinking step",
             Self::ThinkingStopped => "Thinking stopped by the user",
         }

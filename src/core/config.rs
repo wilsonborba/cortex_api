@@ -125,6 +125,9 @@ pub struct Config {
     /// T1 is opt-in through the service environment; no model is loaded at startup.
     pub bonsai_enabled: bool,
     pub model_context_tokens: u64,
+    /// External BYOK context cap, independent of the local runtime allocation.
+    /// Provider metadata and any remaining per-agent budget can reduce it.
+    pub openrouter_context_tokens: u64,
     pub ollama_keep_alive: String,
     pub ollama_connect_timeout: std::time::Duration,
     pub ollama_max_frame_bytes: usize,
@@ -321,6 +324,7 @@ impl Default for Config {
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             bonsai_enabled: false,
             model_context_tokens: 8192,
+            openrouter_context_tokens: 32768,
             ollama_keep_alive: "2m".into(),
             ollama_connect_timeout: std::time::Duration::from_secs(5),
             ollama_max_frame_bytes: 1024 * 1024,
@@ -421,8 +425,7 @@ impl Config {
         } else {
             0
         };
-        self.model_context_tokens
-            .min(context_tokens)
+        context_tokens
             .saturating_sub(self.answer_token_reserve.min(output_tokens))
             .saturating_sub(notes)
             .saturating_sub(call_tokens)

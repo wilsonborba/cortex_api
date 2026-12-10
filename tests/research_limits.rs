@@ -60,6 +60,7 @@ impl ModelDriver for NoDriver {
                 inspection: None,
                 text: "rust query".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,

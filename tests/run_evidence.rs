@@ -199,6 +199,7 @@ async fn doubled_output_writes_one_typed_record_without_private_stage_data() {
     let (s, store, task) = server().await;
     let now = chrono::Utc::now();
     let call = ModelCall {
+        provider_cost_nanodollars: None,
         images: None,
         audio: None,
         role: "answer".into(),

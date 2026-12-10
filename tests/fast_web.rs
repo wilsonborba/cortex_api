@@ -145,6 +145,7 @@ impl ModelDriver for AnswerDouble {
                 inspection: None,
                 text: "Bangkok is the capital.".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: "answer".into(),

@@ -162,6 +162,7 @@ impl ModelDriver for Driver {
                 inspection: None,
                 text: "rust memory\nrust safety\nrust borrowing\nrust pointers".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: "queries".into(),

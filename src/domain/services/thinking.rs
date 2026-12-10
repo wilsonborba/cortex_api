@@ -269,6 +269,38 @@ impl Thinking {
         instruction: &str,
         max_tokens: u32,
     ) -> Result<CallInput, DriverError> {
+        let exchange_tokens = |exchange: &ToolExchange| {
+            tool_exchange_tokens(&self.config, exchange).saturating_add(
+                input.model.provider().map_or(0, |selection| {
+                    selection.continuation_bytes(exchange.request.call_id)
+                }),
+            )
+        };
+        let context_error = || {
+            if let Some(selection) = input.model.provider() {
+                tracing::warn!(
+                    model = %selection.model.id,
+                    advertised_context_tokens = selection.model.provider_context_tokens,
+                    effective_context_tokens = selection.model.context_tokens,
+                    remaining_turn_tokens = input.budget.as_ref().map(|budget| budget.remaining()),
+                    required_continuation_bytes = tool_history.last().map_or(0, |exchange| selection.continuation_bytes(exchange.request.call_id)),
+                    retained_native_exchanges = usize::from(!tool_history.is_empty()),
+                    older_ledger_actions = tool_history.len().saturating_sub(1),
+                    "OpenRouter required context does not fit"
+                );
+            }
+            if input.model.provider().is_some_and(|selection| {
+                tool_history
+                    .iter()
+                    .any(|exchange| selection.continuation_bytes(exchange.request.call_id) > 0)
+            }) {
+                DriverError::Provider(
+                    crate::domain::models::provider::ProviderFailure::ContextLimit,
+                )
+            } else {
+                DriverError::InvalidInput
+            }
+        };
         let will_send_tools = role == "answer" && input.tools_enabled && input.prefix.is_none();
         let mut system = format!("{}\n{instruction}", context.system);
         // The same count as context assembly: Cortex's own instructions at the
@@ -287,10 +319,7 @@ impl Thinking {
                     .estimate_fixed_tokens(&format!("\n{}", self.config.tool_instruction)),
             );
         }
-        let context_tokens = self
-            .config
-            .model_context_tokens
-            .min(input.model.context_tokens(&self.config));
+        let context_tokens = input.model.context_tokens(&self.config);
         let remaining = input
             .budget
             .as_ref()
@@ -320,7 +349,7 @@ impl Thinking {
             .min(self.config.answer_token_reserve.max(1))
             .min(total_budget.saturating_sub(required_prompt_tokens));
         if output_reserve == 0 {
-            return Err(DriverError::InvalidInput);
+            return Err(context_error());
         }
         let render = |cap: usize| {
             let notes: Vec<_> = if cap == 0 {
@@ -365,13 +394,10 @@ impl Thinking {
             ))
         };
         let recent_minimum = tool_history.last().map_or(0, |recent| {
-            tool_exchange_tokens(
-                &self.config,
-                &ToolExchange {
-                    request: recent.request.clone(),
-                    output: String::new(),
-                },
-            )
+            exchange_tokens(&ToolExchange {
+                request: recent.request.clone(),
+                output: String::new(),
+            })
         });
         if base_tokens
             .saturating_add(output_reserve)
@@ -386,7 +412,7 @@ impl Thinking {
                 output_reserve,
                 context.reserved_notes_tokens > 0,
             )
-            .map_err(|_| DriverError::InvalidInput)?;
+            .map_err(|_| context_error())?;
             if minimal.prompt != context.prompt || minimal.system != context.system {
                 return self.call_input_using_context(
                     input,
@@ -398,7 +424,7 @@ impl Thinking {
                     max_tokens,
                 );
             }
-            return Err(DriverError::InvalidInput);
+            return Err(context_error());
         }
         if let Some(recent) = tool_history.last() {
             let intact = ToolExchange {
@@ -406,7 +432,7 @@ impl Thinking {
                 output: recent.output.clone(),
             };
             let intact_tokens = base_tokens
-                .saturating_add(tool_exchange_tokens(&self.config, &intact))
+                .saturating_add(exchange_tokens(&intact))
                 .saturating_add(output_reserve)
                 .saturating_add(footer_reserve);
             let candidate = if intact_tokens <= total_budget {
@@ -421,7 +447,7 @@ impl Thinking {
                         output: bounded_tool_output(&recent.output, mid),
                     };
                     let used = base_tokens
-                        .saturating_add(tool_exchange_tokens(&self.config, &candidate))
+                        .saturating_add(exchange_tokens(&candidate))
                         .saturating_add(output_reserve)
                         .saturating_add(footer_reserve);
                     if used <= total_budget {
@@ -436,14 +462,14 @@ impl Thinking {
                 }
             };
             let used = base_tokens
-                .saturating_add(tool_exchange_tokens(&self.config, &candidate))
+                .saturating_add(exchange_tokens(&candidate))
                 .saturating_add(output_reserve)
                 .saturating_add(footer_reserve);
             if used > total_budget {
                 // The exact most recent function call is mandatory context. If it
                 // cannot fit beside the required question/workspace, reject this
                 // request explicitly instead of changing its arguments.
-                return Err(DriverError::InvalidInput);
+                return Err(context_error());
             }
             packed_history.push(candidate);
         }
@@ -468,9 +494,11 @@ impl Thinking {
                     .saturating_add(self.config.chat_template_token_reserve)
                     .saturating_add(prefix_tokens)
                     .saturating_add(tool_schema_tokens)
-                    .saturating_add(packed_history.iter().fold(0u64, |sum, item| {
-                        sum.saturating_add(tool_exchange_tokens(&self.config, item))
-                    }));
+                    .saturating_add(
+                        packed_history
+                            .iter()
+                            .fold(0u64, |sum, item| sum.saturating_add(exchange_tokens(item))),
+                    );
                 (ledger_tokens.saturating_add(output_reserve) <= total_budget).then_some(candidate)
             };
             let intact = older_tool_ledger_line(exchange, exchange.output.len());
@@ -529,7 +557,7 @@ impl Thinking {
             let (mut prompt, note_tokens) = render(cap);
             prompt.push_str(&ledger_suffix);
             let history_tokens = packed_history.iter().fold(0u64, |sum, exchange| {
-                sum.saturating_add(tool_exchange_tokens(&self.config, exchange))
+                sum.saturating_add(exchange_tokens(exchange))
             });
             note_tokens <= self.config.thinking_notes_token_reserve
                 && system_tokens
@@ -542,7 +570,7 @@ impl Thinking {
                     <= total_budget
         };
         if !note_fits(0) {
-            return Err(DriverError::InvalidInput);
+            return Err(context_error());
         }
         let (mut low, mut high) = (
             0,
@@ -564,7 +592,7 @@ impl Thinking {
         let (mut prompt, _) = render(low);
         prompt.push_str(&ledger_suffix);
         let history_tokens = packed_history.iter().fold(0u64, |sum, exchange| {
-            sum.saturating_add(tool_exchange_tokens(&self.config, exchange))
+            sum.saturating_add(exchange_tokens(exchange))
         });
         let prompt_tokens = system_tokens
             .saturating_add(self.config.estimate_tokens(&prompt))
@@ -576,7 +604,7 @@ impl Thinking {
             .saturating_sub(prompt_tokens)
             .min(context_tokens.saturating_sub(prompt_tokens));
         if output_allowance == 0 {
-            return Err(DriverError::InvalidInput);
+            return Err(context_error());
         }
         Ok(CallInput {
             role: role.into(),
@@ -619,14 +647,16 @@ impl Thinking {
             .call(input.model, call, tx, signal)
             .await
             .and_then(|outcome| {
-                if outcome.error.is_none()
-                    && let Some(budget) = &input.budget
-                {
+                if let Some(budget) = &input.budget {
                     let actual = outcome
                         .usage
                         .input_tokens
                         .saturating_add(outcome.usage.output_tokens);
-                    if !outcome.usage_measured || !budget.charge(actual) {
+                    if outcome.usage_measured {
+                        if !budget.charge(actual) {
+                            return Err(DriverError::InvalidInput);
+                        }
+                    } else if outcome.error.is_none() {
                         return Err(DriverError::InvalidInput);
                     }
                 }
@@ -768,9 +798,7 @@ impl Thinking {
             });
         }
         let system = "Extract only facts, figures, names, and exact quotes from the provided file excerpts that help answer the user's question. Be concise and state if nothing in the excerpts answers the question.".to_owned();
-        let context_limit = model
-            .context_tokens(&self.config)
-            .min(self.config.model_context_tokens);
+        let context_limit = model.context_tokens(&self.config);
         let mut selected = chunks.to_vec();
         let mut prompt = format!(
             "Question: {question}\nFile: {filename}\nExcerpts:\n{}",
@@ -868,9 +896,7 @@ impl Thinking {
             });
         }
         let system = "You are an independent verifier. Compare the Draft Answer against the Question and Evidence. If every claim aligns with Evidence or states clearly what is missing, reply exactly PASS. Otherwise reply with a concise bulleted list of corrections grounded strictly in Evidence.".to_owned();
-        let context_limit = model
-            .context_tokens(&self.config)
-            .min(self.config.model_context_tokens);
+        let context_limit = model.context_tokens(&self.config);
         let mut ev = evidence.to_vec();
         let build_prompt = |ev: &[ContextText]| {
             format!(
@@ -1242,6 +1268,17 @@ impl Thinking {
                 continue;
             }
             if let Some(request) = outcome.tool_request {
+                let deferred = input
+                    .model
+                    .provider()
+                    .map_or(0, |selection| selection.deferred_count(request.call_id));
+                if deferred > 0 {
+                    let mut step =
+                        StepProgress::new(StageName::Answer, StepName::ToolParallelDeferred);
+                    step.params
+                        .insert("deferred_count".into(), serde_json::json!(deferred));
+                    events.send(NativeEvent::Step(step));
+                }
                 accumulated_text.push_str(&outcome.text);
                 if !call.allow_tools {
                     return Err(DriverError::InvalidInput);
@@ -1262,6 +1299,13 @@ impl Thinking {
                             .output_tokens
                             .saturating_add(outcome.usage.output_tokens);
                         prior.total_ms = prior.total_ms.saturating_add(outcome.usage.total_ms);
+                        prior.provider_cost_nanodollars = match (
+                            prior.provider_cost_nanodollars,
+                            outcome.usage.provider_cost_nanodollars,
+                        ) {
+                            (Some(prior), Some(next)) => prior.checked_add(next),
+                            _ => None,
+                        };
                         prior.finished_at = outcome.usage.finished_at;
                         prior
                     }
@@ -1426,6 +1470,13 @@ impl Thinking {
                     .output_tokens
                     .saturating_add(outcome.usage.output_tokens);
                 prior.total_ms = prior.total_ms.saturating_add(outcome.usage.total_ms);
+                prior.provider_cost_nanodollars = match (
+                    prior.provider_cost_nanodollars,
+                    outcome.usage.provider_cost_nanodollars,
+                ) {
+                    (Some(prior), Some(next)) => prior.checked_add(next),
+                    _ => None,
+                };
                 prior.finished_at = outcome.usage.finished_at;
                 outcome.usage = prior;
             }
@@ -1513,7 +1564,7 @@ mod child_budget_tests {
                 let _ = events.send(DriverEvent::ModelLoading {
                     model: "synthetic-t0".into(),
                 });
-                *self.profile.lock().unwrap() = Some(output.profile());
+                *self.profile.lock().unwrap() = output.local_profile();
                 let role = input.role.clone();
                 let model = output.model_id().to_owned();
                 *self.input.lock().unwrap() = Some(input);
@@ -1552,6 +1603,7 @@ mod child_budget_tests {
             inspection: None,
             text: "bounded reply".into(),
             usage: ModelCall {
+                provider_cost_nanodollars: None,
                 images: Some(0),
                 audio: None,
                 role: "answer".into(),
@@ -1986,6 +2038,203 @@ mod child_budget_tests {
                 .iter()
                 .any(|x| x.output.starts_with("Not executed:"))
         );
+    }
+
+    #[tokio::test]
+    async fn measured_incomplete_outcome_keeps_usage_cost_and_charges_the_budget() {
+        let config = Config::default();
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("fixture".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+        let context = AssembledContext {
+            question: "Question".into(),
+            system: "System".into(),
+            prompt: "Question: Question".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let mut partial = outcome(true, 16, 8);
+        partial.text = "Partial fixture answer".into();
+        partial.error = Some(DriverError::Provider(
+            crate::domain::models::provider::ProviderFailure::OutputLimit,
+        ));
+        partial.usage.provider_cost_nanodollars = Some(1234);
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([partial])),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, driver);
+        let (events, mut receiver, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (_cancel, cancel) = watch::channel(false);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        let budget = Arc::new(TokenBudget::new(32768));
+        let mut input = make_thinking_input(&model, &context, budget.clone());
+        input.tools_enabled = true;
+        let answer = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut results,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "Partial fixture answer");
+        assert_eq!(
+            answer.error,
+            Some(DriverError::Provider(
+                crate::domain::models::provider::ProviderFailure::OutputLimit
+            ))
+        );
+        assert_eq!(answer.usage.provider_cost_nanodollars, Some(1234));
+        assert_eq!(budget.used(), 24);
+        drop(events);
+        forwarder.await.unwrap();
+        assert!(
+            std::iter::from_fn(|| receiver.try_recv().ok())
+                .all(|event| !matches!(event.event, NativeEvent::ToolCall(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_resume_context_is_budgeted_before_another_provider_request() {
+        use crate::domain::models::{
+            provider::*,
+            tools::{ToolName, ToolRequest},
+        };
+        let config = Config {
+            model_context_tokens: 8192,
+            answer_token_reserve: 128,
+            thinking_notes_token_reserve: 0,
+            ..Config::default()
+        };
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("fixture".into()),
+            is_admin: false,
+        };
+        let metadata = ProviderModel {
+            id: "openrouter:fixture/model".into(),
+            name: "Fixture".into(),
+            provider: "openrouter",
+            context_tokens: 8192,
+            max_output_tokens: 128,
+            provider_context_tokens: 32768,
+            provider_max_output_tokens: Some(4096),
+            capabilities: vec!["text", "tool-calls", "reasoning"],
+            supports_parallel_tool_control: false,
+            reasoning_effort_control: true,
+            reasoning_efforts: None,
+            reasoning_mandatory: true,
+            prompt_usd_per_token: None,
+            completion_usd_per_token: None,
+        };
+        let selection = ProviderSelection::new(
+            ProviderRequest::openrouter("fixture/model".into(), "synthetic-key".into()).unwrap(),
+            Arc::new(metadata),
+        );
+        let request = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd":".","argv":["pwd"]}),
+            reason: None,
+        };
+        selection
+            .remember_tool(
+                request.call_id,
+                ProviderContinuation {
+                    calls: vec![ProviderWireCall {
+                        id: "call_fixture".into(),
+                        name: "run_command".into(),
+                        arguments: request.arguments.to_string(),
+                    }],
+                    selected_argument_bytes: request.arguments.to_string().len(),
+                    assistant_content: String::new(),
+                    reasoning: None,
+                    reasoning_details: vec![
+                        serde_json::json!({"type":"reasoning.encrypted","data":"x".repeat(10000)}),
+                    ],
+                },
+            )
+            .unwrap();
+        let model = OutputModel::for_provider(&caller, uuid::Uuid::now_v7(), selection);
+        let context = AssembledContext {
+            question: "Measure the fixture".into(),
+            system: "System".into(),
+            prompt: "Question: Measure the fixture".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let mut next = outcome(true, 16, 8);
+        next.tool_request = Some(request);
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([next])),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let thinking = Thinking::new(&config, driver.clone());
+        let (events, mut event_rx, forwarder) =
+            crate::domain::services::events::channel(&config, None);
+        let (result_tx, mut results) = mpsc::unbounded_channel();
+        let control = ToolControl::new(result_tx);
+        let listener_control = control.clone();
+        let listener = tokio::spawn(async move {
+            let mut count = 0;
+            while let Some(event) = event_rx.recv().await {
+                if let NativeEvent::ToolCall(request) = event.event {
+                    count += 1;
+                    listener_control
+                        .submit(ToolResult::output(
+                            request.call_id,
+                            request.name,
+                            "fixture evidence".into(),
+                        ))
+                        .unwrap();
+                }
+            }
+            count
+        });
+        let (_cancel, cancel) = watch::channel(false);
+        let mut input = make_thinking_input(&model, &context, Arc::new(TokenBudget::new(32768)));
+        input.tools_enabled = true;
+        let result = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut results,
+            )
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(DriverError::Provider(ProviderFailure::ContextLimit))
+        );
+        assert_eq!(
+            driver.calls.lock().unwrap().len(),
+            1,
+            "private continuation must be counted before another paid provider request"
+        );
+        drop(events);
+        forwarder.await.unwrap();
+        assert_eq!(listener.await.unwrap(), 1);
     }
 
     #[test]
