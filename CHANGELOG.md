@@ -1,3 +1,8 @@
+## 2.13.1
+
+- Preserve verified Remote Phone/Web input provenance in owner-scoped history. Accept receipts must match the command, exact prompt and bound owned chat. PostgreSQL operational metadata survives Remote session cleanup and is deleted with the owning chat. Legacy and local origins remain unspecified (#28).
+- Explicit migration 0022 creates and backfills the operational provenance table; registered document schemas are unchanged.
+
 # Changelog
 
 
