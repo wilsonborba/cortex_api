@@ -2624,7 +2624,7 @@ InvocationID=
         let runner = Arc::new(MockSystemdRunner::new(UnitStatus::default()));
         let supervisor = PrismSupervisor::with_runner(runner);
         let config = Config {
-            prism_url: "http://192.168.1.100:49100".into(),
+            prism_url: "http://192.168.1.100:29100".into(),
             ..Config::default()
         };
         let (_cancel_tx, mut cancel) = watch::channel(false);
@@ -2684,6 +2684,29 @@ InvocationID=
                 .lines()
                 .any(|line| line.starts_with("LLAMA_ARG_API_KEY_FILE="))
         );
+    }
+
+    #[test]
+    fn both_launcher_profiles_use_the_api_port_outside_the_host_ephemeral_range() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../deploy/prism/manifest.json")).unwrap();
+        let port = manifest["service"]["fixed_port"].as_u64().unwrap();
+        assert!((1024..32768).contains(&port));
+        assert_eq!(
+            crate::core::config::Config::default().prism_url,
+            format!("http://127.0.0.1:{port}")
+        );
+        let launcher = include_str!("../../../deploy/prism/prism-launch");
+        let ports: Vec<_> = launcher
+            .lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .strip_prefix("--port ")?
+                    .split_whitespace()
+                    .next()
+            })
+            .collect();
+        assert_eq!(ports, [port.to_string(), port.to_string()]);
     }
 
     #[test]

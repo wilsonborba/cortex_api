@@ -81,7 +81,7 @@ The production installer receives the verified runtime bundle and both pinned
 model files as explicit inputs before T1 is enabled. Their destinations are the
 versioned `/opt/prism/releases/` runtime (with `/opt/prism/current` as the stable
 alias), `/var/lib/prism/models/bonsai/` for model weights, and `/etc/prism/` for
-the pinned manifests. The service binds only to `127.0.0.1:49100`; no Prism API
+the pinned manifests. The service binds only to `127.0.0.1:29100`; no Prism API
 key is configured. `--prepare` and `--check` only stage and verify files; they do
 not install system users, change host paths, start the service, or load a model.
 
