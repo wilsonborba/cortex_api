@@ -1,3 +1,7 @@
+## 2.15.2
+
+- Probe Android release availability through the existing authenticated album metadata index, bounded to3seconds and2MiB, instead of opening the APK backing byte stream. Match the exact active key, SHA256, size and APK MIME; preserve GitHub fallback and verify actual download headers independently.
+
 ## 2.15.1
 
 - Include existing owner-checked operational phase/status/duration metadata in saved output history so clients can restore progress without executing tools. No note, reasoning or tool-result content is added to the durable run format.
