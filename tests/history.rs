@@ -105,6 +105,7 @@ async fn save_history_cache_loss_scope_and_earlier_files() {
         .unwrap();
     let mut newest = first.clone();
     let mut old_snapshot = None;
+    let mut continuation_boundary = None;
     for index in 1..25 {
         let body:NextInput=serde_json::from_value(serde_json::json!({"text":format!("question{index}"),"file_ids":if index==1{vec!["earlier-resource"]}else{vec![]}})).unwrap();
         let files = if index == 1 {
@@ -134,8 +135,84 @@ async fn save_history_cache_loss_scope_and_earlier_files() {
         if index == 23 {
             old_snapshot = cache.get(&key).await.unwrap();
         }
+        if index == 3 {
+            continuation_boundary = Some(prepared.output.output_id);
+        }
         newest = prepared;
     }
+    let window = history.recent_with_count(&scope, session).await.unwrap();
+    assert_eq!(window.completed_count, 25);
+    assert_eq!(window.exchanges.len(), 20);
+    let first_page = repo.page_inputs(&scope, session, None, 20).await.unwrap();
+    let second_page = repo
+        .page_inputs(
+            &scope,
+            session,
+            Some(first_page.last().unwrap().input_id),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page.len() + second_page.len(),
+        25,
+        "resume history stays complete beyond the model cache"
+    );
+    let (resume_context, mut coverage) =
+        cortex_api::domain::services::context::assemble_with_coverage(
+            &config,
+            ContextInput {
+                question: "resumed follow-up".into(),
+                history: window
+                    .exchanges
+                    .iter()
+                    .map(HistoryExchange::context)
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    coverage.set_history_total(window.completed_count, false);
+    assert_eq!(coverage.history_total, 25);
+    assert_eq!(coverage.history_fetched, 20);
+    assert_eq!(coverage.history_older_omitted, 5);
+    assert_eq!(
+        coverage.history_budget_omitted,
+        20 - resume_context.history.len()
+    );
+    assert!(coverage.reduced());
+    let before = repo
+        .history_count_before_output(&scope, session, continuation_boundary.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(before, 3);
+    assert_eq!(
+        repo.history_count_before_output(&scope, session, first.output.output_id)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.history_count_before_output(&scope, session, newest.output.output_id)
+            .await
+            .unwrap(),
+        24
+    );
+    // This source is older than the fetched cache. No future turns may leak
+    // into continuation context, and the three omitted eligible turns are known.
+    let (bounded, mut continuation) =
+        cortex_api::domain::services::context::assemble_with_coverage(
+            &config,
+            ContextInput {
+                question: "continue selected source".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    continuation.set_history_total(before, true);
+    assert_eq!(continuation.history_older_omitted, 3);
+    assert!(continuation.history_continuation_boundary);
+    assert!(!bounded.prompt.contains("answer24"));
     let recent = history.recent(&scope, session).await.unwrap();
     assert_eq!(recent.len(), 20);
     assert_eq!(recent[0].input, "question24");

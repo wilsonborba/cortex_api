@@ -24,7 +24,7 @@ use crate::{
     },
     domain::services::{
         chat_runtime::ChatRuntime,
-        remote_cli::{RemoteCliError, RemoteCliService, RemoteEventKind},
+        remote_cli::{RemoteCliError, RemoteCliService},
     },
     presentation::{
         UserId,
@@ -1124,12 +1124,10 @@ async fn create_output_action(
         let remote_session_text = remote_session.to_string();
         if let Err(error) = state
             .remote_cli
-            .post_cli_event(
+            .post_output_approval_request(
                 &remote_session_text,
                 &owner,
-                RemoteEventKind::ApprovalRequest,
                 event,
-                None,
                 now.timestamp_millis().max(0) as u64,
             )
             .await
