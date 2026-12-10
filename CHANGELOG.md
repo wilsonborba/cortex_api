@@ -1,5 +1,7 @@
 ## 2.15.0
 
+- Recover accepted temporary outputs by original owner and app without starting a model. Add separate no-store temporary chat/file cleanup routes; atomic scoped deletion preserves expiry fallback, signals live cancellation and prevents late completion from recreating context. Normal permanent routes are unchanged.
+
 - Compact old permanent conversation history under cache/history pressure with at most one measured no-tool model call per turn. Reuse source-bound checkpoints, retain the newest raw exchanges, preserve all original history, and reserve the main answer budget before auxiliary generation.
 - Migration 24 registers history_summary v1 and owner-scoped source-boundary/count/document references. Generated summary content uses the existing private schema-validated Couch store and cleanup queue. Temporary chats are excluded.
 - Keep continuation summaries and direct exchanges strictly before their source answer, including sources outside the recent cache. Failed, oversized or incomplete summaries retain prior checkpoints and report incomplete coverage; their measured usage/cost remain counted.

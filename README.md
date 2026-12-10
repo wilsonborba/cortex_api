@@ -180,3 +180,13 @@ Replay enforces session ownership and resolves only the documents referenced by 
 ### CLI prompt attachments
 
 The CLI command stream retains the ordered `file_ids` and can include `attachments` with `file_id`, `name`, `content_type` and `size_bytes`. These optional display fields come from the file's Hippocampus graph in the authenticated user's Cortex scope. The same fields are available under `input_attachments` in saved chat history. Missing metadata leaves the original association intact. File contents continue to use the authenticated `GET /files/{file_id}/content?app_id=cortex` route.
+
+### Accepted temporary output recovery and cleanup
+
+Trusted callers use the existing authenticated user identity and explicit app scope:
+
+- `GET /temporary/chats/{session_id}/outputs/{output_id}?app_id=annotations` reads an already accepted output. The envelope contains `temporary`, `app_id`, IDs, model, status, public text, timestamps and sources; it excludes the private input, thinking and file payloads. It cannot start a model.
+- `DELETE /temporary/chats/{session_id}?app_id=annotations` removes that scoped temporary context immediately and signals any live output controls. Missing, expired, foreign-owner and foreign-app records return 404. Repeated cleanup treats 404 as already absent; a late completion cannot recreate the record.
+- `DELETE /temporary/files/{file_id}?app_id=annotations` removes a separately uploaded temporary copy. Callers clean only copies they created after chat cleanup; originals and permanent files are untouched. File records have independent expiry and are not removed implicitly with a chat.
+
+These routes return `Cache-Control: no-store`. Reads, completions and deletes do not extend the original temporary TTL (3600 seconds); an accepted next input retains the existing renewal behavior. Persist accepted IDs from the `stage` SSE event with `stage=accept,status=started` before recovery. An interrupted or ambiguous start without those IDs must not be executed automatically again. Existing cancellation remains `PATCH /chats/{session_id}/outputs/{output_id}` with `{"status":"cancelled"}`; terminal conflicts require reading the existing result. Temporary processing does not enter permanent conversation history or global memory, and temporary OpenRouter calls remain explicitly unsupported before generation.

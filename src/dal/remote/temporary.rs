@@ -50,6 +50,22 @@ impl TemporaryStore {
             .await?;
         Ok(result.is_some())
     }
+    /// Remove only the exact owner-checked snapshot. A racing completion must
+    /// be re-read and scoped again; deleting never refreshes the expiry.
+    pub async fn remove(&self, id: Uuid, previous: &Snapshot) -> Result<bool, CacheError> {
+        let script = "if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end; return redis.call('DEL',KEYS[1])";
+        let removed: i64 = self
+            .cache
+            .execute(
+                redis::cmd("EVAL")
+                    .arg(script)
+                    .arg(1)
+                    .arg(CacheKey::TemporaryChat(id.to_string()).name())
+                    .arg(&previous.raw),
+            )
+            .await?;
+        Ok(removed == 1)
+    }
     /// A completion preserves the last input's TTL. An accepted input renews it.
     pub async fn replace(
         &self,
