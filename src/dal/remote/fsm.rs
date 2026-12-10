@@ -364,11 +364,67 @@ impl FsmMediaClient {
         expected_size_bytes: u64,
         filename: &str,
     ) -> Result<FsmApkMetadata, FsmReadError> {
-        let response = self.fetch_upstream(fsm_key).await?;
-        let metadata =
-            Self::inspect_headers(&response, expected_sha256, expected_size_bytes, filename)?;
-        drop(response);
-        Ok(metadata)
+        if !valid_fsm_media_key(fsm_key)
+            || !valid_sha256_hex(expected_sha256)
+            || expected_size_bytes == 0
+        {
+            return Err(FsmReadError::Unavailable);
+        }
+        // FSM GET media opens the backing Drive byte stream. Availability must
+        // use the existing authenticated album index instead of opening an APK.
+        // The timeout covers headers AND the bounded metadata body.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let response = self
+                .client
+                .get(self.config.album_url(ANDROID_RELEASE_ALBUM))
+                .bearer_auth(self.config.fsm_api_key.expose())
+                .send()
+                .await
+                .map_err(|_| FsmReadError::Unavailable)?;
+            match response.status() {
+                reqwest::StatusCode::OK => {}
+                reqwest::StatusCode::NOT_FOUND => return Err(FsmReadError::NotFound),
+                _ => return Err(FsmReadError::Unavailable),
+            }
+            const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
+            if response
+                .content_length()
+                .is_some_and(|n| n > MAX_INDEX_BYTES as u64)
+            {
+                return Err(FsmReadError::Unavailable);
+            }
+            let mut stream = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|_| FsmReadError::Unavailable)?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_INDEX_BYTES {
+                    return Err(FsmReadError::Unavailable);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let body: FsmAlbumListResponse =
+                serde_json::from_slice(&bytes).map_err(|_| FsmReadError::Unavailable)?;
+            let mut matches = body.items.into_iter().filter(|item| item.key == fsm_key);
+            let item = matches.next().ok_or(FsmReadError::NotFound)?;
+            if matches.next().is_some()
+                || !item.checksum_sha256.eq_ignore_ascii_case(expected_sha256)
+                || item.size_bytes != expected_size_bytes
+                || !valid_apk_mime(&item.content_type)
+            {
+                return Err(FsmReadError::Unavailable);
+            }
+            Ok(FsmApkMetadata {
+                content_type: item.content_type,
+                filename: sanitize_apk_filename(filename),
+                etag: expected_sha256.to_ascii_lowercase(),
+                size_bytes: item.size_bytes,
+            })
+        })
+        .await
+        .map_err(|_| FsmReadError::Unavailable)?
     }
 
     pub async fn stream_key(
@@ -529,7 +585,7 @@ impl FsmApkClient {
         &self.config
     }
 
-    /// Inspects FSM media status and headers without streaming the APK payload.
+    /// Inspects the authenticated bounded album index without opening an APK stream.
     pub async fn probe(&self) -> Result<FsmApkMetadata, FsmReadError> {
         self.media
             .probe_key(
