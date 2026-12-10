@@ -29,6 +29,13 @@ impl History {
         scope: &AppUser,
         session: Uuid,
     ) -> Result<Vec<HistoryExchange>, StorageError> {
+        Ok(self.recent_with_count(scope, session).await?.exchanges)
+    }
+    pub async fn recent_with_count(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+    ) -> Result<RecentHistory, StorageError> {
         // Always check SQL ownership and the immutable-completion count first.
         // A slow old cache write cannot hide a more recent completed exchange.
         let count = self
@@ -45,7 +52,10 @@ impl History {
             && cached.completed_count == count
             && cached.exchanges.len() <= self.limit
         {
-            return Ok(cached.exchanges);
+            return Ok(RecentHistory {
+                completed_count: count as u64,
+                exchanges: cached.exchanges,
+            });
         }
         let exchanges = self.repo.recent_history(scope, session, self.limit).await?;
         let cached = CachedHistory {
@@ -63,7 +73,10 @@ impl History {
                 self.lifetime,
             )
             .await;
-        Ok(exchanges)
+        Ok(RecentHistory {
+            completed_count: count as u64,
+            exchanges,
+        })
     }
     pub async fn files(
         &self,

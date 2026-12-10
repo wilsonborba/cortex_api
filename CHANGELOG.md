@@ -1,3 +1,8 @@
+## 2.13.2
+
+- Local CLI approvals no longer require phone Remote control. Execution-only sessions reserve, approve and claim actions using the existing owner-bound ledger; only phone-enabled sessions publish approval requests. Fixes the fresh-client ambiguous executor failure followed by tool idle timeout 1062.
+- Context diagnostics report the actual assembled budget, included and omitted history/source counts and bytes, and known earlier history beyond the cache. Continuations count history only before their source output. Fresh filesystem requests require fresh tool evidence.
+
 ## 2.13.1
 
 - Preserve verified Remote Phone/Web input provenance in owner-scoped history. Accept receipts must match the command, exact prompt and bound owned chat. PostgreSQL operational metadata survives Remote session cleanup and is deleted with the owning chat. Legacy and local origins remain unspecified (#28).

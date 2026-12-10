@@ -20,6 +20,12 @@ impl HistoryExchange {
         }
     }
 }
+/// Fetched candidates plus the owner-scoped SQL count before cache limiting.
+pub struct RecentHistory {
+    pub completed_count: u64,
+    pub exchanges: Vec<HistoryExchange>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedHistory {

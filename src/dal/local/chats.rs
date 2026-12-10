@@ -131,6 +131,26 @@ impl Chats {
     ) -> Result<Option<i64>, StorageError> {
         Ok(sqlx::query_scalar("SELECT (SELECT count(*) FROM chat_outputs o WHERE o.session_id=c.session_id AND o.status='done') FROM chats c WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3").bind(session).bind(&scope.app_id).bind(&scope.user_id).fetch_optional(&self.pool).await?)
     }
+    /// Eligible completed turns before a continuation's source input. Later
+    /// turns are intentionally outside its context and are not reported omitted.
+    pub async fn history_count_before_output(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        output: Uuid,
+    ) -> Result<u64, StorageError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chats c
+             JOIN chat_inputs boundary ON boundary.session_id=c.session_id
+             JOIN chat_outputs source ON source.input_id=boundary.input_id AND source.session_id=c.session_id
+             JOIN chat_inputs i ON i.session_id=c.session_id
+             JOIN chat_outputs o ON o.input_id=i.input_id AND o.session_id=c.session_id
+             WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3 AND source.output_id=$4
+             AND o.status='done' AND (i.created_at,i.input_id)<(boundary.created_at,boundary.input_id)"
+        ).bind(session).bind(&scope.app_id).bind(&scope.user_id).bind(output).fetch_one(&self.pool).await?;
+        Ok(count as u64)
+    }
+
     pub async fn recent_history(
         &self,
         scope: &AppUser,
