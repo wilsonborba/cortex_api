@@ -78,10 +78,14 @@ pub struct ChatWithMemory {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_mode_override: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AttachmentRef {
     pub file_id: String,
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 #[derive(Serialize)]
 pub struct ChatPage {
