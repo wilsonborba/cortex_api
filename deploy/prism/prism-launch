@@ -18,7 +18,7 @@ case "$PROFILE" in
     bonsai25-uncensored)
         exec /opt/prism/current/llama-server \
             --host 127.0.0.1 \
-            --port 49100 \
+            --port 29100 \
             --model /var/lib/prism/models/bonsai/bonsai25-atomicchat-uncensored-PTQ1_0.gguf \
             --alias bonsai25-uncensored \
             --ctx-size 8192 \
@@ -42,7 +42,7 @@ case "$PROFILE" in
     bonsai25-official)
         exec /opt/prism/current/llama-server \
             --host 127.0.0.1 \
-            --port 49100 \
+            --port 29100 \
             --model /var/lib/prism/models/bonsai/bonsai25-official-PTQ1_0-mtp.gguf \
             --alias bonsai25-official \
             --ctx-size 8192 \
