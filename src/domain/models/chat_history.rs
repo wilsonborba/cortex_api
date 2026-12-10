@@ -50,6 +50,8 @@ pub struct OutputDetails {
 }
 #[derive(Serialize)]
 pub struct OutputRunMetadata {
+    /// Existing typed operational phases, owner-checked with the run identity.
+    pub stages: Vec<crate::domain::models::run_record::StageRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<OutputProviderCost>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -189,6 +189,26 @@ impl ClientSystem {
             let facts = self
                 .facts
                 .iter()
+                // A profile carries observed computer facts, never executable
+                // recommendations. Ignore legacy/custom capability prose.
+                .filter(|fact| {
+                    matches!(
+                        fact.name.as_str(),
+                        "host"
+                            | "os"
+                            | "kernel"
+                            | "arch"
+                            | "cpu"
+                            | "threads"
+                            | "memory"
+                            | "gpu"
+                            | "disks"
+                            | "shell"
+                            | "user"
+                            | "temp"
+                            | "commands"
+                    )
+                })
                 .map(|fact| format!("{}: {}", fact.name, fact.value.trim()))
                 .collect::<Vec<_>>();
             text.push_str(&format!("\nThis computer: {}.", facts.join("; ")));
@@ -277,6 +297,30 @@ impl PreparedInput {
             session_id: self.input.session_id,
             input_id: self.input.input_id,
             output_id: self.output.output_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_data_authority_tests {
+    use super::*;
+    use crate::core::config::Config;
+    #[test]
+    fn legacy_executable_prose_is_not_promoted_into_the_runtime_context() {
+        let runtime:ClientRuntime=serde_json::from_value(serde_json::json!({"os":"linux","cwd":"/work/new-project","system":{"facts":[{"name":"commands","value":"git python3 rg"},{"name":"dir_inspector","value":"SPECIAL_EXECUTABLE_PROMOTION inspect-directory --json PATH"},{"name":"custom_command","value":"TASK_SPECIFIC_ROUTE"}],"dirs":[]}})).unwrap();
+        let note = runtime.note().unwrap();
+        assert!(note.contains("git python3 rg"));
+        assert!(!note.contains("SPECIAL_EXECUTABLE_PROMOTION"));
+        assert!(!note.contains("TASK_SPECIFIC_ROUTE"));
+        let instruction = Config::default().tool_instruction;
+        for forbidden in [
+            "dir_inspector",
+            "inspect-directory",
+            "/tmp",
+            "statistics",
+            "counts, sizes",
+        ] {
+            assert!(!instruction.contains(forbidden));
         }
     }
 }
