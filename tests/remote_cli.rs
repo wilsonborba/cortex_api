@@ -3198,7 +3198,14 @@ async fn live_loopback_staging_model_harness() {
         .await
         .unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
+    let qa_prism_url = std::env::var("CORTEX_STAGING_PRISM_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:29100".into());
+    assert!(
+        ["http://127.0.0.1:29100", "http://127.0.0.1:18005"].contains(&qa_prism_url.as_str()),
+        "only explicit loopback QA inference endpoints are permitted"
+    );
     let config = Config {
+        prism_url: qa_prism_url.clone(),
         hippocampus_url: "http://127.0.0.1:1".into(),
         bonsai_enabled: true,
         prism_server_path: "/opt/prism/current/llama-server".into(),
@@ -3220,6 +3227,7 @@ async fn live_loopback_staging_model_harness() {
     // stops, reconfigures or claims ownership of the shared model service.
     struct BorrowedRuntime {
         client: reqwest::Client,
+        base: String,
     }
     impl BorrowedRuntime {
         async fn ready(
@@ -3228,7 +3236,7 @@ async fn live_loopback_staging_model_harness() {
         ) -> Result<bool, DriverError> {
             let response = self
                 .client
-                .get("http://127.0.0.1:29100/v1/models")
+                .get(format!("{}/v1/models", self.base))
                 .send()
                 .await
                 .map_err(|_| DriverError::Ollama)?;
@@ -3272,6 +3280,7 @@ async fn live_loopback_staging_model_harness() {
         }
     }
     let supervisor = Arc::new(BorrowedRuntime {
+        base: qa_prism_url,
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
