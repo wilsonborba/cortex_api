@@ -1868,6 +1868,143 @@ mod child_budget_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn evidence_verifier_obeys_outer_cancel_and_absolute_deadline_without_dispatch() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+        for cancel_by_user in [true, false] {
+            struct BoundaryDriver {
+                replies: std::sync::Mutex<VecDeque<CallOutcome>>,
+                started: Arc<tokio::sync::Notify>,
+                stopped: Arc<AtomicBool>,
+            }
+            impl ModelDriver for BoundaryDriver {
+                fn call<'a>(
+                    &'a self,
+                    _: &'a OutputModel,
+                    input: CallInput,
+                    _: mpsc::UnboundedSender<DriverEvent>,
+                    mut cancel: watch::Receiver<bool>,
+                ) -> crate::domain::models::usage::Pending<'a, Result<CallOutcome, DriverError>>
+                {
+                    Box::pin(async move {
+                        if input.role == "critic_verify" {
+                            assert!(!input.allow_tools && !input.allow_decisions);
+                            self.started.notify_one();
+                            if !*cancel.borrow() {
+                                cancel.changed().await.unwrap();
+                            }
+                            self.stopped.store(true, Ordering::Release);
+                            let mut o = outcome(true, 16, 8);
+                            o.error = Some(DriverError::Cancelled);
+                            Ok(o)
+                        } else {
+                            self.replies
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .ok_or(DriverError::InvalidInput)
+                        }
+                    })
+                }
+            }
+            let config = Config {
+                answer_token_reserve: 128,
+                ..Config::default()
+            };
+            let caller = Caller {
+                app_id: "cortex".into(),
+                user_id: Some("fixture".into()),
+                is_admin: false,
+            };
+            let model = OutputModel::new(&caller, uuid::Uuid::now_v7(), false);
+            let context = AssembledContext {
+                question: "Confirm the observed service state".into(),
+                system: "System".into(),
+                prompt: "Question: Confirm the observed service state".into(),
+                system_personas: vec![],
+                texts: vec![],
+                workspace_context: None,
+                history: vec![],
+                estimated_input_tokens: 0,
+                reserved_output_tokens: 0,
+                reserved_notes_tokens: 0,
+            };
+            let mut first = outcome(true, 16, 8);
+            first.tool_request = Some(ToolRequest {
+                call_id: uuid::Uuid::now_v7(),
+                name: ToolName::RunCommand,
+                arguments: serde_json::json!({"cwd":".","argv":["fixture-observer"]}),
+                reason: None,
+            });
+            let started = Arc::new(tokio::sync::Notify::new());
+            let stopped = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(BoundaryDriver {
+                replies: std::sync::Mutex::new(VecDeque::from([first, outcome(true, 16, 8)])),
+                started: started.clone(),
+                stopped: stopped.clone(),
+            });
+            let service = Thinking::new(&config, driver);
+            let (events, mut receiver, forwarder) =
+                crate::domain::services::events::channel(&config, None);
+            let (tx, mut results) = mpsc::unbounded_channel();
+            let control = ToolControl::new(tx);
+            control.set_evidence_verification_required(true);
+            control.set_turn_deadline_after(Duration::from_secs(30));
+            let observer = control.clone();
+            let listener = tokio::spawn(async move {
+                let mut actions = 0;
+                while let Some(event) = receiver.recv().await {
+                    if let NativeEvent::ToolCall(request) = event.event {
+                        actions += 1;
+                        observer
+                            .submit(ToolResult::output(
+                                request.call_id,
+                                request.name,
+                                "exit code: 0\nstdout:\nstate=open\nstderr:\n".into(),
+                            ))
+                            .unwrap();
+                    }
+                }
+                actions
+            });
+            let event_copy = events.clone();
+            let (cancel_tx, cancel) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let mut input =
+                    make_thinking_input(&model, &context, Arc::new(TokenBudget::new(32768)));
+                input.tools_enabled = true;
+                service
+                    .answer_with_tools(
+                        &input,
+                        &ThinkingResult::default(),
+                        &event_copy,
+                        cancel,
+                        &control,
+                        &mut results,
+                    )
+                    .await
+            });
+            started.notified().await;
+            if cancel_by_user {
+                cancel_tx.send(true).unwrap();
+                assert!(matches!(task.await.unwrap(), Err(DriverError::Cancelled)));
+            } else {
+                tokio::time::advance(Duration::from_secs(31)).await;
+                let answer = task.await.unwrap().unwrap();
+                assert!(answer.text.contains("task remains incomplete"));
+                assert_eq!(answer.usage.input_tokens, 48);
+            }
+            assert!(stopped.load(Ordering::Acquire));
+            drop(events);
+            forwarder.await.unwrap();
+            assert_eq!(
+                listener.await.unwrap(),
+                1,
+                "no tool dispatch while verifier is waiting or after cancellation"
+            );
+        }
+    }
+
     #[test]
     fn verification_receipts_bound_untrusted_results_with_exact_utf8_omission_ranges() {
         use crate::domain::models::tools::{ToolName, ToolRequest};
