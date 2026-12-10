@@ -1255,17 +1255,13 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
-            let auto_web = accepted.needs_web
-                || (accepted.effort == crate::domain::models::settings::EffortTier::High
-                    && turn.file_count == 0
-                    && !crate::domain::services::recall::is_self_contained_transform(
-                        &accepted.question,
-                        0,
-                    )
-                    && !(accepted.tools_enabled
-                        && crate::domain::services::recall::is_local_filesystem_query(
-                            &accepted.question,
-                        )));
+            let auto_web = web_requested(
+                accepted.needs_web,
+                accepted.tools_enabled,
+                accepted.effort,
+                turn.file_count,
+                &accepted.question,
+            );
             let result = self
                 .runtime
                 .web
@@ -2047,6 +2043,63 @@ impl ChatRuntime {
             });
         });
         done_rx
+    }
+}
+
+/// Tool sessions follow the declared web permission, independent of task words
+/// and paths. Existing automatic research for non-tool high-effort turns remains.
+fn web_requested(
+    explicit: bool,
+    tools: bool,
+    effort: crate::domain::models::settings::EffortTier,
+    files: u32,
+    question: &str,
+) -> bool {
+    explicit
+        || (!tools
+            && effort == crate::domain::models::settings::EffortTier::High
+            && files == 0
+            && !crate::domain::services::recall::is_self_contained_transform(question, 0))
+}
+#[cfg(test)]
+mod tool_web_permission_tests {
+    #[test]
+    fn mixed_online_local_requests_preserve_explicit_web_on_and_off() {
+        use crate::domain::models::settings::EffortTier;
+        for question in [
+            "Search online for the current format, then inspect the local file ./notes.txt",
+            "Measure the unseen directory /arbitrary/new-root",
+            "Rewrite this paragraph",
+        ] {
+            assert!(super::web_requested(
+                true,
+                true,
+                EffortTier::High,
+                0,
+                question
+            ));
+            assert!(!super::web_requested(
+                false,
+                true,
+                EffortTier::High,
+                0,
+                question
+            ));
+            assert!(super::web_requested(
+                true,
+                true,
+                EffortTier::Low,
+                1,
+                question
+            ));
+        }
+        assert!(super::web_requested(
+            false,
+            false,
+            EffortTier::High,
+            0,
+            "Compare current compiler releases"
+        ));
     }
 }
 
