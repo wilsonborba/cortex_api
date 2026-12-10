@@ -42,6 +42,7 @@ struct SyncState {
 #[derive(Clone)]
 pub struct UserSyncHub {
     chats: Chats,
+    config: crate::core::config::Config,
     cache: Option<RedisCache>,
     sender: broadcast::Sender<UserSyncEvent>,
     state: Arc<Mutex<SyncState>>,
@@ -52,10 +53,16 @@ impl UserSyncHub {
         let (sender, _) = broadcast::channel(128);
         Self {
             chats,
+            config: crate::core::config::Config::default(),
             cache,
             sender,
             state: Arc::new(Mutex::new(SyncState::default())),
         }
+    }
+
+    pub fn with_model_config(mut self, config: crate::core::config::Config) -> Self {
+        self.config = config;
+        self
     }
 
     pub fn cache(&self) -> Option<&RedisCache> {
@@ -108,6 +115,26 @@ impl UserSyncHub {
         user_id: &str,
         patch: &UserChatDefaultsPatch,
     ) -> Result<UserChatDefaults, ProcessNumber> {
+        if let Some(Some(id)) = patch.model_id.as_ref() {
+            if !crate::domain::models::provider::valid_model_id(id) {
+                return Err(process_numbers::INVALID_DATA);
+            }
+            let found = if id.starts_with("openrouter:") {
+                crate::dal::remote::openrouter::catalog(&self.config)
+                    .await
+                    .map_err(|_| process_numbers::PROVIDER_UNAVAILABLE)?
+                    .iter()
+                    .any(|model| model.id == *id)
+            } else {
+                crate::domain::models::model_catalog::ModelsData::from(&self.config)
+                    .models
+                    .iter()
+                    .any(|model| model.id == id)
+            };
+            if !found {
+                return Err(process_numbers::PROVIDER_MODEL);
+            }
+        }
         let updated = self
             .chats
             .upsert_user_defaults(user_id, patch)
