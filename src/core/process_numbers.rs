@@ -284,6 +284,10 @@ pub const ANDROID_RELEASE_CONFLICT: ProcessNumber = ProcessNumber {
     number: 1068,
     message: "The Android release version or active state conflicts with an existing release",
 };
+pub const TOOL_NO_PROGRESS: ProcessNumber = ProcessNumber {
+    number: 1069,
+    message: "The model repeated failed tool actions without making progress",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
     NOT_FOUND,
     WRONG_METHOD,
@@ -348,6 +352,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     EVENT_JOURNAL_UNAVAILABLE,
     TOOL_TURN_TIMEOUT,
     TOOL_IDLE_TIMEOUT,
+    TOOL_NO_PROGRESS,
     AUDIO_NO_SPEECH,
     REMOTE_CHAT_BINDING_CONFLICT,
     REMOTE_COMMAND_EXPIRED,
