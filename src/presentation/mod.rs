@@ -71,6 +71,7 @@ pub mod memory_graph;
 pub mod personas;
 pub mod remote_cli;
 pub mod telemetry_reads;
+pub mod temporary_outputs;
 pub mod user_sync;
 
 pub struct AppServices {
@@ -104,8 +105,13 @@ pub fn app_router(services: AppServices) -> Router {
         Some(service) => android_downloads::router_with_service(service),
         None => android_downloads::router(services.config.clone()),
     };
+    let temporary_router = temporary_outputs::router(
+        services.runtime.temporary.clone(),
+        services.runtime.controls.clone(),
+    );
     let routes = models::router(services.config.clone())
         .merge(android_router)
+        .merge(temporary_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
         .merge(chat_delete::router_with_sync(
