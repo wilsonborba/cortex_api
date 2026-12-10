@@ -1297,15 +1297,86 @@ impl StageServices<Turn> for Run {
         Box::pin(async move {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
+            let rt = &self.runtime;
+            let mut history = accepted.history.clone();
+            let mut summary = None;
+            let mut compaction_calls = vec![];
+            let mut compaction_notice = false;
+            if !accepted.temporary
+                && let Some(store) = rt.history.compactions()
+            {
+                let minimal = context::assemble(
+                    &rt.config,
+                    ContextInput {
+                        context_tokens: Some(accepted.model.context_tokens(&rt.config)),
+                        output_tokens: Some(accepted.model.max_output_tokens(&rt.config)),
+                        question: accepted.question.clone(),
+                        thinking: accepted.thinking,
+                        workspace_context: accepted.workspace_context.clone(),
+                        call_tokens: crate::domain::models::tools::answer_call_tokens(
+                            &rt.config,
+                            accepted.tools_enabled,
+                            accepted.decision_tool,
+                        ),
+                        ..Default::default()
+                    },
+                );
+                let protected = minimal.as_ref().map_or(u64::MAX, |context| {
+                    context
+                        .estimated_input_tokens
+                        .saturating_add(context.reserved_output_tokens)
+                        .saturating_add(context.reserved_notes_tokens)
+                        .saturating_add(crate::domain::models::tools::answer_call_tokens(
+                            &rt.config,
+                            accepted.tools_enabled,
+                            accepted.decision_tool,
+                        ))
+                });
+                let compacted = super::history_compaction::prepare(
+                    store,
+                    &rt.config,
+                    &rt.thinking,
+                    &turn.caller.storage_scope(),
+                    accepted.ids.session_id,
+                    accepted
+                        .continuation
+                        .as_ref()
+                        .map(|continuation| continuation.source.output_id),
+                    accepted.history_total_count,
+                    protected,
+                    &history,
+                    &accepted.model,
+                    turn.token_budget.clone(),
+                    &self.events,
+                    self.cancel.clone(),
+                )
+                .await;
+                history = compacted.exchanges;
+                summary = compacted.summary;
+                compaction_calls = compacted.calls;
+                compaction_notice = compacted.notice;
+            }
+            let mut files = std::mem::take(&mut turn.files);
+            let mut context_config = rt.config.clone();
+            let summary_source = summary
+                .as_ref()
+                .map(|summary| format!("history-summary:{}", summary.through_input_id));
+            if let Some(summary) = &summary {
+                context_config.history_context_tokens = context_config
+                    .history_context_tokens
+                    .saturating_sub(context_config.estimate_tokens(&summary.text));
+                files.insert(0,ContextText { label:format!("Lossy summary of {} earlier conversation turns; original messages retained",summary.covered_turn_count),
+                    source:summary_source.clone(),text:summary.text.clone() });
+            }
             let assembled = context::assemble_with_coverage(
-                &self.runtime.config,
+                &context_config,
                 ContextInput {
                     context_tokens: Some(accepted.model.context_tokens(&self.runtime.config)),
                     output_tokens: Some(accepted.model.max_output_tokens(&self.runtime.config)),
                     question: accepted.question.clone(),
                     thinking: accepted.thinking,
-                    history: accepted.history.clone(),
-                    files: std::mem::take(&mut turn.files),
+                    history,
+                    files,
                     workspace_context: accepted.workspace_context.clone(),
                     memories: std::mem::take(&mut turn.memories),
                     web: std::mem::take(&mut turn.web),
@@ -1320,12 +1391,25 @@ impl StageServices<Turn> for Run {
                 },
             );
             let Ok((assembled, mut coverage)) = assembled else {
-                return failed(turn, process_numbers::INPUT_TOKEN_LIMIT);
+                let mut value = failed(turn, process_numbers::INPUT_TOKEN_LIMIT);
+                value.output.calls = compaction_calls;
+                return value;
             };
             coverage.set_history_total(
                 accepted.history_total_count,
                 accepted.continuation.is_some(),
             );
+            if let Some(summary) = &summary {
+                let included = assembled
+                    .texts
+                    .iter()
+                    .find(|text| text.source.as_ref() == summary_source.as_ref());
+                coverage.set_history_summary(
+                    summary.covered_turn_count,
+                    included.is_some_and(|text| text.text == summary.text),
+                    included.is_some_and(|text| text.text != summary.text),
+                );
+            }
             let mut budget = StepProgress::new(
                 StageName::Assemble,
                 if coverage.reduced() {
@@ -1367,7 +1451,17 @@ impl StageServices<Turn> for Run {
                 self.events.send(NativeEvent::Sources(turn.sources.clone()));
             }
             turn.context = Some(Arc::new(assembled));
-            StageValue::ok(turn)
+            let mut value = StageValue::ok(turn);
+            value.output.calls = compaction_calls;
+            if compaction_notice {
+                value.status = StageStatus::Notice(process_numbers::HISTORY_COMPACTION_INCOMPLETE);
+                value.output.notices.push(SourceNotice {
+                    process: process_numbers::HISTORY_COMPACTION_INCOMPLETE,
+                    label: "history compaction".into(),
+                    source: None,
+                });
+            }
+            value
         })
     }
     fn think<'a>(&'a self, previous: &'a StageResult<Turn>) -> Pending<'a, StageValue<Turn>> {

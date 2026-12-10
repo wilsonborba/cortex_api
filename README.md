@@ -67,7 +67,7 @@ jailbreak detection guarantee is made. Missing model files fail closed.
 The authenticated chat route accepts an explicit OpenRouter selection with
 `x-cortex-provider: openrouter`, `x-cortex-provider-model: <provider/model>` and
 `x-cortex-provider-key: <BYOK key>`. All three headers must occur exactly once.
-Credentials remain request-scoped; callers must supply them again for a later
+Temporary OpenRouter turns are rejected before generation. Credentials remain request-scoped; callers must supply them again for a later
 turn. The API accepts no caller-selected provider endpoint. Apply migration 23
 before starting this version.
 
@@ -84,6 +84,29 @@ partially reported cost remain explicit, and the displayed sum covers the model
 calls in those output records. A provider output limit returns incomplete outcome
 1076 while preserving partial public text and measured usage/cost; unfinished
 tool arguments do not dispatch.
+
+## History compaction
+
+Permanent chats can reuse a lossy summary of older public inputs and final
+answers. Under cache/history pressure, one bounded model call processes an
+ordered prefix of whole exchanges, keeping the newest four exchanges raw.
+A checkpoint covers only its exact immutable source prefix; continuation
+requests exclude their source answer and all later content. Raw history is
+never replaced or deleted by compaction.
+
+Migration 24 declares the summary schema and relational ownership/source
+references before the private Couch payload is written. Failed writes use the
+existing cleanup reservation; deleting a chat queues its summary documents.
+Temporary chats do not create these checkpoints. Private thinking is excluded
+from compaction input and generated summary tokens are not public answer tokens.
+
+Compaction calls use the selected model, its context/output limits and remaining
+agent budget. The main answer keeps a protected reservation. At most 32 whole
+exchanges enter one call, and at most one call runs per turn; large histories can
+remain partially uncovered. An oversized source, incomplete generation or
+unavailable store leaves original records intact and produces a coverage notice.
+The client distinguishes raw, summarized and omitted turns. All measured calls
+and provider costs are included in normal run accounting.
 
 ## Optional Bonsai profiles
 
