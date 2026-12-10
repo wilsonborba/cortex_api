@@ -114,6 +114,14 @@ fn public_text(raw: &str, provider_key: Option<&str>) -> String {
         regex::Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)").expect("static PEM pattern")
     });
     let raw = PRIVATE_KEYS.replace_all(&raw, "[private key block withheld]");
+    // Header values must be removed before generic keyed-text patterns. A
+    // partial replacement of "Bearer"/"Basic" would leave opaque credentials
+    // without the prefix that downstream masking uses to recognize them.
+    static AUTH_HEADERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?im)(\b(?:proxy-)?authorization(?:[\\]*["'])?\s*:\s*)[^\r\n]*"#)
+            .expect("static authorization header pattern")
+    });
+    let raw = AUTH_HEADERS.replace_all(&raw, "${1}[redacted]");
     static QUOTED_SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(["']?(?:password|passwd|passphrase|secret|token|authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).expect("static quoted credential pattern")
     });
@@ -243,6 +251,8 @@ fn sensitive_path(path: &str) -> bool {
                 | "credentials"
                 | "credentials.json"
                 | "providers_api_keys.txt"
+                | "pwd.txt"
+                | "passwords.txt"
         )
         || name.ends_with(".pem")
         || name.ends_with(".key")
@@ -250,6 +260,7 @@ fn sensitive_path(path: &str) -> bool {
         || name.ends_with(".pfx")
         || name.starts_with("service-account")
         || name.contains("secret")
+        || path.starts_with(".ssh/")
         || path.contains("/.ssh/")
         || path.contains("/.aws/credentials")
         || path.contains("/.config/gcloud/")
@@ -284,6 +295,75 @@ fn sensitive_request(request: &ToolRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_authorization_headers_are_removed_before_keyed_redaction() {
+        for (raw, sentinel) in [
+            ("Authorization: Bearer OPAQUE-BEARER-42", "OPAQUE-BEARER-42"),
+            ("Authorization: Basic OPAQUE-BASIC-42", "OPAQUE-BASIC-42"),
+            (
+                "Authorization: Digest username=demo,response=OPAQUE-DIGEST-42",
+                "OPAQUE-DIGEST-42",
+            ),
+            (
+                "Proxy-Authorization: Bearer OPAQUE-PROXY-42",
+                "OPAQUE-PROXY-42",
+            ),
+            (
+                r#"{"Authorization":"Bearer OPAQUE-JSON-42"}"#,
+                "OPAQUE-JSON-42",
+            ),
+            (
+                r#"{"proxy-authorization":"Basic OPAQUE-PROXY-JSON-42"}"#,
+                "OPAQUE-PROXY-JSON-42",
+            ),
+            (
+                r#"["curl","-H","Authorization: Bearer OPAQUE-CURL-42"]"#,
+                "OPAQUE-CURL-42",
+            ),
+            (
+                r#"curl --proxy-header 'Proxy-Authorization: Digest response=OPAQUE-CURL-PROXY-42'"#,
+                "OPAQUE-CURL-PROXY-42",
+            ),
+            (
+                r#"{\"Authorization\":\"Bearer OPAQUE-ESCAPED-42\"}"#,
+                "OPAQUE-ESCAPED-42",
+            ),
+        ] {
+            let payload = PublicWorkPayload::new("Observed executor result", raw, None);
+            assert!(
+                !serde_json::to_string(&payload).unwrap().contains(sentinel),
+                "leaked {sentinel}"
+            );
+        }
+    }
+
+    #[test]
+    fn common_credential_files_and_relative_ssh_reads_withhold_unknown_contents() {
+        for path in [
+            "pwd.txt",
+            "passwords.txt",
+            ".ssh/config",
+            ".ssh/id_ed25519",
+            "./.ssh/known_hosts",
+            "/tmp/pwd.txt",
+        ] {
+            let request = ToolRequest {
+                call_id: uuid::Uuid::new_v4(),
+                name: crate::domain::models::tools::ToolName::ViewFile,
+                arguments: serde_json::json!({"path":path}),
+                reason: None,
+            };
+            let payload =
+                PublicWorkPayload::observed(&request, "OPAQUE-UNLABELLED-FILE-CONTENT", None);
+            assert!(
+                !serde_json::to_string(&payload)
+                    .unwrap()
+                    .contains("OPAQUE-UNLABELLED-FILE-CONTENT"),
+                "leaked {path}"
+            );
+        }
+    }
+
     #[test]
     fn shell_sensitive_reads_and_returned_json_argv_withhold_credentials() {
         let request = ToolRequest {

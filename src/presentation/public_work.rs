@@ -164,7 +164,7 @@ mod tests {
                     recorded_at: chrono::Utc::now(),
                     payload: PublicWorkPayload::new(
                         "Observed executor result",
-                        "Updated settings.ini\n@@ -2,1 +2,1 @@\n-development\n+production\n{\"api_key\":\"PRIVATE-JSON-KEY\"}\nCookie: one=PRIVATE-A; two=PRIVATE-B\n-----BEGIN PRIVATE KEY-----\nPRIVATE-PEM-BODY\n-----END PRIVATE KEY-----\n\x1b]52;c;PRIVATE-CLIPBOARD\x07",
+                        "Updated settings.ini\n@@ -2,1 +2,1 @@\n-development\n+production\n{\"api_key\":\"PRIVATE-JSON-KEY\"}\nCookie: one=PRIVATE-A; two=PRIVATE-B\n-----BEGIN PRIVATE KEY-----\nPRIVATE-PEM-BODY\n-----END PRIVATE KEY-----\n\x1b]52;c;PRIVATE-CLIPBOARD\x07\nAuthorization: Bearer OPAQUE-STREAM-AUTH\nProxy-Authorization: Basic OPAQUE-STREAM-PROXY",
                         None,
                     ),
                 }],
@@ -192,6 +192,8 @@ mod tests {
                 "PRIVATE-B",
                 "PRIVATE-PEM-BODY",
                 "PRIVATE-CLIPBOARD",
+                "OPAQUE-STREAM-AUTH",
+                "OPAQUE-STREAM-PROXY",
             ] {
                 assert!(!text.contains(private), "leaked {private}");
             }
