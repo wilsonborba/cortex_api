@@ -315,7 +315,7 @@ impl Default for Config {
             worker_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 18090),
             worker_timeout: std::time::Duration::from_secs(900),
             ollama_url: "http://127.0.0.1:11434".into(),
-            prism_url: "http://127.0.0.1:49100".into(),
+            prism_url: "http://127.0.0.1:29100".into(),
             prism_server_path: "/opt/prism/current/llama-server".into(),
             prism_profile_path: "/run/prism/profile".into(),
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),

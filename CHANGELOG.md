@@ -1,6 +1,10 @@
 # Changelog
 
 
+## v2.12.1 - 2026-12-10
+
+- Both Bonsai profiles listen on loopback port 29100. On the production host, the kernel can assign the former port 49100 to outgoing connections and prevent Prism from starting (Cortex error 1012, #160).
+
 ## v2.12.0 - 2026-12-10
 
 - Long pasted text fits a Bonsai turn. Cortex's own instructions and tool schemas are counted at their measured size (about 4.6 bytes per token with the Bonsai tokenizer) instead of 1 byte per token, which took about 3000 of the 8192 tokens in every CLI turn with tools. User and retrieved text keeps the safe count of 1 byte per token, because numbers and hashes can take one token per byte (#159).
