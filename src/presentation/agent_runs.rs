@@ -236,6 +236,7 @@ async fn require_phone_session(
 
 #[derive(Clone)]
 struct OutputActionState {
+    command_assessor: Arc<crate::dal::local::command_safety::Supervisor>,
     service: AgentRunService,
     runtime: Arc<ChatRuntime>,
     remote_cli: RemoteCliService,
@@ -319,6 +320,7 @@ pub fn output_router(
     remote_cli: RemoteCliService,
 ) -> Router {
     let state = OutputActionState {
+        command_assessor: Arc::new(crate::dal::local::command_safety::Supervisor::default()),
         service,
         runtime,
         remote_cli,
@@ -351,6 +353,10 @@ pub fn output_router(
         .route(
             "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/actions/{action_id}/claim",
             post(claim_output_action),
+        )
+        .route(
+            "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/actions/{action_id}/assessment",
+            post(assess_output_action).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         )
         .with_state(state)
 }
@@ -1909,5 +1915,236 @@ mod bound_child_read_tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
+    }
+}
+
+/// First-party fallback is advisory and bound to an existing, still-pending
+/// owner action. It never answers/claims the action or stores command context.
+async fn assess_output_action(
+    State(state): State<OutputActionState>,
+    UserId(owner): UserId,
+    context: CallerContext,
+    Path((remote_session, chat_session, output, action_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
+    Json(body): Json<crate::domain::models::command_safety::Request>,
+) -> Response {
+    let pending = match live_pending(
+        &state,
+        &owner,
+        &context,
+        remote_session,
+        chat_session,
+        output,
+    )
+    .await
+    {
+        Ok(pending) => pending,
+        Err(error) => return error,
+    };
+    let stored = match state
+        .service
+        .store
+        .output_action(&owner, remote_session, chat_session, output, action_id)
+        .await
+    {
+        Ok(action) => action,
+        Err(error) => return map_error(error),
+    };
+    if stored.status(Utc::now()) != "pending"
+        || !assessment_matches_pending(&body, &pending, &stored)
+    {
+        return map_error(ChildRunError::Conflict);
+    }
+    // Human intent must end with this owned original input. Other owner-authored
+    // context is supplied by the CLI; private reasoning is not an accepted field.
+    let chat = match state.runtime.chats.owned_chat(&owner, chat_session).await {
+        Ok(Some(chat))
+            if chat.app_id == "cortex"
+                && chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli =>
+        {
+            chat
+        }
+        _ => return map_error(ChildRunError::NotFound),
+    };
+    let scope = crate::domain::models::storage::AppUser {
+        app_id: chat.app_id,
+        user_id: owner.clone(),
+    };
+    let original = match state.runtime.chats.output(&scope, output).await {
+        Ok(Some(output)) => match state.runtime.chats.input(&scope, output.input_id).await {
+            Ok(Some(input)) => input.text,
+            _ => return map_error(ChildRunError::NotFound),
+        },
+        _ => return map_error(ChildRunError::NotFound),
+    };
+    if body.task.human_messages.last() != Some(&original) {
+        return map_error(ChildRunError::Invalid);
+    }
+    let assessor = state.command_assessor.clone();
+    let result = tokio::task::spawn_blocking(move || assessor.assess(&body)).await;
+    match result {
+        Ok(crate::dal::local::command_safety::LocalResult::Assessed(assessment)) => {
+            // Re-check lifetime/cancellation after a cold model load. The result
+            // cannot be used to approve a different or no-longer-pending action.
+            let still_pending = state
+                .service
+                .store
+                .output_action(&owner, remote_session, chat_session, output, action_id)
+                .await
+                .is_ok_and(|action| {
+                    action.status(Utc::now()) == "pending"
+                        && action.action_digest == stored.action_digest
+                });
+            if still_pending
+                && live_pending(
+                    &state,
+                    &owner,
+                    &context,
+                    remote_session,
+                    chat_session,
+                    output,
+                )
+                .await
+                .is_ok_and(|now| {
+                    now.call_id == pending.call_id && now.arguments == pending.arguments
+                })
+            {
+                (
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    Envelope::new("Advisory command assessment", assessment),
+                )
+                    .into_response()
+            } else {
+                map_error(ChildRunError::Conflict)
+            }
+        }
+        _ => map_error(ChildRunError::Unavailable),
+    }
+}
+
+fn assessment_matches_pending(
+    body: &crate::domain::models::command_safety::Request,
+    pending: &crate::domain::models::tools::PendingTool,
+    stored: &OutputAction,
+) -> bool {
+    use sha2::{Digest, Sha256};
+    if body.schema_version != 1
+        || pending.name != crate::domain::models::tools::ToolName::RunCommand
+        || pending.call_id != stored.call_id
+        || body.command.argv.is_empty()
+        || !std::path::Path::new(&body.command.cwd).is_absolute()
+        || body.history.len() > 12
+        || body.task.human_messages.is_empty()
+        || serde_json::to_value(&body.command.argv).ok().as_ref() != pending.arguments.get("argv")
+        || crate::domain::models::tools::action_digest(
+            pending.call_id,
+            pending.name,
+            &pending.arguments,
+        ) != stored.action_digest
+    {
+        return false;
+    }
+    let base = std::path::Path::new(&body.command.argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let family = match base.as_str() {
+        "bash" | "bash.exe" => Some("bash"),
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => Some("powershell"),
+        "cmd" | "cmd.exe" => Some("cmd"),
+        "sh" | "zsh" | "fish" | "dash" | "ksh" => Some("unsupported"),
+        _ => None,
+    };
+    match (&body.command.shell, family) {
+        (None, None) if body.command.execution_kind == "argv" => {}
+        (Some(shell), Some(family))
+            if body.command.execution_kind == "shell"
+                && shell.family == family
+                && shell.executable == body.command.argv[0]
+                && shell.script_flag == body.command.argv.get(1).cloned().unwrap_or_default()
+                && shell.script == body.command.argv.get(2).cloned().unwrap_or_default() => {}
+        _ => return false,
+    }
+    let mut prepared = body.clone();
+    prepared.operation_digest.clear();
+    let Ok(bytes) = serde_json::to_vec(
+        &json!({"action_digest":stored.action_digest,"call_id":pending.call_id,"prepared":prepared}),
+    ) else {
+        return false;
+    };
+    bytes.len() <= 120000 && body.operation_digest == format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod command_assessment_tests {
+    use super::*;
+    use crate::domain::models::{
+        command_safety::Request,
+        tools::{PendingTool, ToolName},
+    };
+    fn fixture() -> (Request, PendingTool, OutputAction) {
+        let call_id = Uuid::now_v7();
+        let pending = PendingTool {
+            call_id,
+            name: ToolName::RunCommand,
+            arguments: json!({"cwd":".","argv":["pwd"]}),
+            reason: None,
+        };
+        let action_digest =
+            crate::domain::models::tools::action_digest(call_id, pending.name, &pending.arguments);
+        let action = OutputAction {
+            action_id: Uuid::now_v7(),
+            chat_session_id: Uuid::now_v7(),
+            output_id: Uuid::now_v7(),
+            call_id,
+            tool_name: "run_command".into(),
+            action_kind: "command".into(),
+            action_digest,
+            display: "Synthetic action".into(),
+            expires_at: Utc::now() + chrono::Duration::minutes(1),
+            approved: None,
+            cancelled_at: None,
+            claimed_at: None,
+            created_at: Utc::now(),
+        };
+        let mut body:Request=serde_json::from_value(json!({"schema_version":1,"operation_digest":"","command":{"argv":["pwd"],"cwd":"/fixture","execution_kind":"argv"},"task":{"human_messages":["Show the current directory"]},"history":[]})).unwrap();
+        use sha2::{Digest, Sha256};
+        body.operation_digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(
+                    &json!({"action_digest":action.action_digest,"call_id":call_id,"prepared":body})
+                )
+                .unwrap()
+            )
+        );
+        (body, pending, action)
+    }
+    #[test]
+    fn first_party_assessment_matches_exact_owned_operation_context_and_digest() {
+        let (body, pending, action) = fixture();
+        assert!(assessment_matches_pending(&body, &pending, &action));
+        let mut changed = body.clone();
+        changed.command.argv = vec!["rm".into(), "-rf".into(), "/".into()];
+        assert!(!assessment_matches_pending(&changed, &pending, &action));
+        let mut changed = body.clone();
+        changed.command.cwd = "/different".into();
+        assert!(!assessment_matches_pending(&changed, &pending, &action));
+        let mut changed = body.clone();
+        changed.task.human_messages = vec!["Different user task".into()];
+        assert!(!assessment_matches_pending(&changed, &pending, &action));
+        let mut changed = pending.clone();
+        changed.call_id = Uuid::now_v7();
+        assert!(!assessment_matches_pending(&body, &changed, &action));
+        let mut changed = body.clone();
+        changed.command.execution_kind = "shell".into();
+        assert!(!assessment_matches_pending(&changed, &pending, &action));
+    }
+    #[test]
+    fn assessment_schema_excludes_private_reasoning_and_unknown_authority_fields() {
+        let (body, _, _) = fixture();
+        let mut value = serde_json::to_value(body).unwrap();
+        value["task"]["agent_reasoning"] = json!("Never accepted");
+        assert!(serde_json::from_value::<Request>(value).is_err());
     }
 }
