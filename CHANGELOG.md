@@ -1,3 +1,8 @@
+## 2.15.1
+
+- Remove task-specific directory-inspector recommendations and filesystem path/word heuristics. Tool-enabled turns use the same schema/result/approval/recovery harness for every task; web use follows the explicit web setting instead of path matching.
+- Runtime profiles admit declared computer facts only. Legacy custom executable recommendation prose is excluded, including older clients' directory-inspector promotion. The explicitly invoked CLI utility remains compatible and is not proof of general harness acceptance.
+
 ## 2.15.0
 
 - Recover accepted temporary outputs by original owner and app without starting a model. Add separate no-store temporary chat/file cleanup routes; atomic scoped deletion preserves expiry fallback, signals live cancellation and prevents late completion from recreating context. Normal permanent routes are unchanged.

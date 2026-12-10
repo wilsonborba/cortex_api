@@ -1262,10 +1262,7 @@ impl StageServices<Turn> for Run {
                         &accepted.question,
                         0,
                     )
-                    && !(accepted.tools_enabled
-                        && crate::domain::services::recall::is_local_filesystem_query(
-                            &accepted.question,
-                        )));
+                    && !accepted.tools_enabled);
             let result = self
                 .runtime
                 .web
