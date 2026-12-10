@@ -309,7 +309,7 @@ async fn fake_hippocampus_and_runs() -> (Log, String) {
                             Json(json!({
                                 "data": {
                                     "truncated": false,
-                                    "node": {"id": node, "label": name, "metadata": {"content_type": ct}},
+                                    "node": {"id": node, "node_type":"file", "label": name, "metadata": {"content_type": ct}},
                                     "nodes": [
                                         {"id": format!("mem-{id}"), "node_type": "memory", "label": name, "metadata": {"workspace_id": "cortex", "app_id": "cortex", "user_uuid_id": "alice", "content": text}},
                                         {"id": node, "node_type": "file", "label": name, "metadata": {"content_type": ct}}
@@ -675,6 +675,13 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
         "Web chat must hydrate input_attachments"
     );
 
+    let files = attachments
+        .values()
+        .find_map(|value| value.as_array().filter(|rows| rows.len() == 4))
+        .unwrap();
+    assert_eq!(files[0]["name"], "big_doc.txt");
+    assert_eq!(files[0]["content_type"], "text/plain");
+
     // 4. Self-contained Thai translation skips global memory search!
     log.lock().unwrap().clear();
     let (status, _) = json_call(
@@ -793,4 +800,52 @@ async fn multi_file_settings_transform_high_harness_and_delete_sync() {
         .execute(&database::connect(Target::Test).await.unwrap())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn replay_exposes_only_owner_scoped_file_metadata_in_command_order() {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    let app = Router::new().route("/api/v1/graph/nodes/{node}", get(
+        |Path(node): Path<String>, Query(q): Query<HashMap<String,String>>| async move {
+            if q["user_uuid_id"] != "alice" || !matches!(node.as_str(),"resource:a" | "resource:b") {
+                return (StatusCode::NOT_FOUND, Json(json!({})));
+            }
+            assert_eq!(q["app_id"],"cortex");
+            let name = if node == "resource:a" { "a.doc" } else { "b.doc" };
+            let resource = json!({"id":node,"node_type":"file","label":name,
+                "metadata":{"size_bytes":1450,"content_type":"application/msword","uri":"fixture://internal"}});
+            (StatusCode::OK, Json(json!({"data":{"node":resource,"nodes":[resource],"edges":[]}})))
+        }
+    ));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let config = Config {
+        hippocampus_url: address,
+        ..Config::default()
+    };
+    let svc = RemoteCliService::default().with_file_metadata(Hippocampus::new(&config).unwrap());
+    let session = svc
+        .register("alice", "test", "linux", 1)
+        .await
+        .unwrap()
+        .session_id;
+    let ids = vec!["b".to_owned(), "unavailable".to_owned(), "a".to_owned()];
+    svc.send_prompt(&session, "alice", "Compare", ids.clone(), Some("phone"), 2)
+        .await
+        .unwrap();
+    assert!(svc.cli_commands_since(&session, "bob", 0).await.is_err());
+    for _ in 0..2 {
+        let (events, _) = svc.cli_commands_since(&session, "alice", 0).await.unwrap();
+        assert_eq!(events[0].payload["file_ids"], json!(ids));
+        assert_eq!(
+            events[0].payload["attachments"],
+            json!([
+                {"file_id":"b","name":"b.doc","content_type":"application/msword","size_bytes":1450},
+                {"file_id":"a","name":"a.doc","content_type":"application/msword","size_bytes":1450}
+            ])
+        );
+    }
+    server.abort();
 }
