@@ -62,7 +62,7 @@ impl StepName {
             Self::ChunksSelected => "Text parts selected",
             Self::ContextBudget => "Context fits the model budget",
             Self::ContextReduced => "Some earlier context did not fit; see context details",
-            Self::ToolRepeatBlocked => "Repeated failed action was not dispatched",
+            Self::ToolRepeatBlocked => "Repeated action was not dispatched",
             Self::ThinkingStep => "Thinking step",
             Self::ThinkingStopped => "Thinking stopped by the user",
         }
