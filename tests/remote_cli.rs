@@ -955,6 +955,23 @@ async fn tool_progress_keeps_a_waiting_decision_alive() {
         )
         .await;
         assert_ne!(other_owner, StatusCode::OK);
+        let active=runtime.controls.get(output).unwrap();
+        active.tools.clear_pending(call);
+        let delegated_call=Uuid::now_v7();
+        assert!(active.tools.set_pending(cortex_api::domain::models::tools::PendingTool{call_id:delegated_call,name:cortex_api::domain::models::tools::ToolName::InvokeSubagent,arguments:json!({"role":"validator","task":"Inspect synthetic project","context":null}),reason:None}));
+        let (status,body)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_eq!(status,StatusCode::OK,"{body}");assert_eq!(body["data"]["state"],"awaiting_delegation");
+        let before=active.tools.progress_receiver().borrow().clone();
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("other-owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"wrong owner cannot refresh the lease");
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":Uuid::now_v7(),"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"wrong call cannot refresh the lease");
+        active.tools.set_turn_deadline_after(Duration::from_millis(1));tokio::time::sleep(Duration::from_millis(5)).await;
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"expired lease cannot be extended");
+        let children:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_children").fetch_one(&pool).await.unwrap();
+        let actions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_output_actions").fetch_one(&pool).await.unwrap();
+        assert_eq!((children,actions),(0,0),"progress never creates/claims actions or starts delegated work");
     }
     .await;
     pool.close().await;
