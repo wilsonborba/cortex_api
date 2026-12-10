@@ -374,6 +374,8 @@ pub struct ToolControl {
     result_tx: mpsc::UnboundedSender<ToolResult>,
     progress_tx: tokio::sync::watch::Sender<Option<(Uuid, tokio::time::Instant)>>,
     deadline: Arc<Mutex<tokio::time::Instant>>,
+    evidence_verification_required: Arc<std::sync::atomic::AtomicBool>,
+    evidence_verification_handled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ToolControl {
@@ -381,6 +383,8 @@ impl ToolControl {
         let now = tokio::time::Instant::now();
         let (progress_tx, _) = tokio::sync::watch::channel(None);
         Self {
+            evidence_verification_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            evidence_verification_handled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(None)),
             result_tx,
             progress_tx,
@@ -395,6 +399,26 @@ impl ToolControl {
 
     pub fn turn_deadline(&self) -> tokio::time::Instant {
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_evidence_verification_required(&self, required: bool) {
+        self.evidence_verification_required
+            .store(required, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn evidence_verification_required(&self) -> bool {
+        self.evidence_verification_required
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn mark_evidence_verification_handled(&self) {
+        self.evidence_verification_handled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn evidence_verification_handled(&self) -> bool {
+        self.evidence_verification_handled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn remaining_ms(&self) -> u64 {
