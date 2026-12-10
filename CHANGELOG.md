@@ -1,3 +1,8 @@
+## 2.16.0
+
+- Add an optional scalar model preference to existing account defaults (migration25), with explicit clearing and current-catalog validation. New requests with no explicit model honor it; a missing provider key or retired profile never silently selects another provider. Existing explicit selections, saved conversations and other defaults retain their behavior.
+- Add authenticated, bounded, non-generating OpenRouter credential validation through the existing Cortex provider adapter. Fixed upstream GET /key; no key/account metadata is returned, persisted or logged. Guided clients can verify replacements before changing a working device key.
+
 ## 2.15.2
 
 - Probe Android release availability through the existing authenticated album metadata index, bounded to3seconds and2MiB, instead of opening the APK backing byte stream. Match the exact active key, SHA256, size and APK MIME; preserve GitHub fallback and verify actual download headers independently.

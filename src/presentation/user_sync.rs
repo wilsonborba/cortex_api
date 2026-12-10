@@ -41,7 +41,11 @@ pub fn router(sync: UserSyncHub) -> Router {
 
 fn failure(process: ProcessNumber) -> Response {
     let status = match process.number {
-        n if n == process_numbers::INVALID_DATA.number => StatusCode::BAD_REQUEST,
+        n if n == process_numbers::INVALID_DATA.number
+            || n == process_numbers::PROVIDER_MODEL.number =>
+        {
+            StatusCode::BAD_REQUEST
+        }
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     response::error(status, process)

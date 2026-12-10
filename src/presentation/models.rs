@@ -8,7 +8,7 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 #[derive(serde::Deserialize, Default)]
 struct ModelsQuery {
@@ -24,10 +24,45 @@ pub fn router(config: Config) -> Router {
             },
             Some(_) => response::error(StatusCode::BAD_REQUEST, process_numbers::PROVIDER_MODEL),
         }
-    })).with_state(config)
+    })).route("/providers/openrouter/validate",post(validate_provider_key)).with_state(config)
 }
 impl IntoResponse for InputTooLarge {
     fn into_response(self) -> Response {
         response::error(StatusCode::BAD_REQUEST, process_numbers::INPUT_TOKEN_LIMIT)
+    }
+}
+
+async fn validate_provider_key(
+    crate::presentation::UserId(_user): crate::presentation::UserId,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let key = if headers.get_all("x-cortex-provider-key").iter().count() == 1 {
+        headers
+            .get("x-cortex-provider-key")
+            .and_then(|h| h.to_str().ok())
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        return response::error(StatusCode::BAD_REQUEST, process_numbers::INVALID_DATA);
+    };
+    match crate::dal::remote::openrouter::validate_key(key).await {
+        Ok(()) => {
+            let mut response = Envelope::new(
+                "OpenRouter key verified without starting a model",
+                serde_json::json!({"provider":"openrouter","verified":true,"model_started":false}),
+            )
+            .into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(error) => response::error(
+            StatusCode::BAD_REQUEST,
+            crate::presentation::model_error::number(error)
+                .unwrap_or(process_numbers::PROVIDER_UNAVAILABLE),
+        ),
     }
 }
