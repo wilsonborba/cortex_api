@@ -27,6 +27,7 @@ fn record(mode: WebMode, thinking: bool, total_ms: u64) -> RunRecord {
             time_ms: 1,
         }],
         calls: vec![ModelCall {
+            provider_cost_nanodollars: None,
             images: None,
             audio: None,
             role: "answer".into(),

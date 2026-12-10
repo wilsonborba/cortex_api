@@ -106,7 +106,11 @@ impl ModelDriver for Model {
                 .lock()
                 .unwrap()
                 .push(input.images.clone());
-            self.profiles.lock().unwrap().push(output.profile());
+            self.profiles.lock().unwrap().push(
+                output
+                    .local_profile()
+                    .expect("fixture expects a local model"),
+            );
             self.roles.lock().unwrap().push(input.role.clone());
             self.prefixes.lock().unwrap().push(input.prefix.clone());
             self.images.lock().unwrap().push((
@@ -170,6 +174,7 @@ impl ModelDriver for Model {
                 inspection,
                 text,
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
@@ -259,7 +264,11 @@ impl ModelDriver for PrismBackedFixtureDriver {
         events: mpsc::UnboundedSender<DriverEvent>,
         cancel: watch::Receiver<bool>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
-        if output.profile().uses_prism() {
+        if output
+            .local_profile()
+            .expect("fixture expects a local model")
+            .uses_prism()
+        {
             self.prism.call(output, input, events, cancel)
         } else {
             self.t0.call(output, input, events, cancel)

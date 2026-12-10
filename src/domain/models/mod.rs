@@ -49,3 +49,5 @@ pub mod exchange_memory;
 pub mod harness;
 pub mod inspection;
 pub mod settings;
+
+pub mod provider;

@@ -130,6 +130,7 @@ impl ModelDriver for RecordingModel {
                 tokens_per_second: Some(10.0),
                 tool_request: None,
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
