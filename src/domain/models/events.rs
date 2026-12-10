@@ -33,6 +33,10 @@ pub enum StepName {
     WebPageRead,
     #[serde(rename = "chunks.selected")]
     ChunksSelected,
+    #[serde(rename = "context.budget")]
+    ContextBudget,
+    #[serde(rename = "context.reduced")]
+    ContextReduced,
     #[serde(rename = "thinking.step")]
     ThinkingStep,
     #[serde(rename = "thinking.stopped")]
@@ -54,6 +58,8 @@ impl StepName {
             Self::WebSearch => "Searching the web",
             Self::WebPageRead => "Reading the web page",
             Self::ChunksSelected => "Text parts selected",
+            Self::ContextBudget => "Context fits the model budget",
+            Self::ContextReduced => "Some earlier context did not fit; see context details",
             Self::ThinkingStep => "Thinking step",
             Self::ThinkingStopped => "Thinking stopped by the user",
         }
