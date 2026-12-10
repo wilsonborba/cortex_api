@@ -1,3 +1,10 @@
+## 2.13.4
+
+- Once actual tool results exist, stop reinjecting stale pre-execution work notes. Retain the question and verified action observations.
+- Block repeated identical failed actions after two failures without progress, and immediately block replays of a possible partial outcome. Account for all provider calls; emit diagnostic tool.repeat.blocked and typed1069 if recovery makes no progress. A successful command or file edit permits a later legitimate retry.
+- Prefer the client's observed native directory-inspection command for filesystem statistics when advertised. Paths and tool choices remain provider-generated, with unchanged owner/approval/digest/claim/result protections.
+- An ignored loopback-only QA fixture uses isolated test SQL/Valkey, no production cache/memory writers, and borrows an already-ready model endpoint without lifecycle ownership. The production launch entry is unchanged.
+
 ## 2.13.3
 
 - Clarify that commands execute exact argv without implicit shell or glob expansion; shells must be explicitly requested and approved. Ask the agent to gather bounded measurements, distinguish inaccessible data from zero, resolve symbolic-link root semantics, avoid loops and check the request before summarizing its observations.
