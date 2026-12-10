@@ -1663,6 +1663,7 @@ mod local_session_tests {
 #[derive(Clone)]
 pub struct RemoteCliService {
     store: Arc<dyn RemoteCliStore>,
+    file_metadata: Option<crate::dal::remote::hippocampus::Hippocampus>,
     cache: RedisCache,
     reconnect_window_ms: u64,
     command_ttl_ms: u64,
@@ -1681,6 +1682,7 @@ impl RemoteCliService {
     pub fn new(store: Arc<dyn RemoteCliStore>, cache: RedisCache, config: &Config) -> Self {
         Self {
             store,
+            file_metadata: None,
             cache,
             reconnect_window_ms: config.remote_cli_reconnect_window.as_millis() as u64,
             command_ttl_ms: config.remote_cli_command_ttl.as_millis() as u64,
@@ -1699,6 +1701,7 @@ impl RemoteCliService {
     ) -> Self {
         Self {
             store,
+            file_metadata: None,
             cache,
             reconnect_window_ms,
             command_ttl_ms,
@@ -1706,6 +1709,14 @@ impl RemoteCliService {
             local_cli_tx: Arc::new(RwLock::new(HashMap::new())),
             local_ctrl_tx: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn with_file_metadata(
+        mut self,
+        source: crate::dal::remote::hippocampus::Hippocampus,
+    ) -> Self {
+        self.file_metadata = Some(source);
+        self
     }
 
     pub fn in_memory(reconnect_window_ms: u64, command_ttl_ms: u64, session_ttl_ms: u64) -> Self {
@@ -2154,10 +2165,47 @@ impl RemoteCliService {
     ) -> Result<(Vec<RemoteCliEvent>, broadcast::Receiver<u64>), RemoteCliError> {
         self.store.require_phone_control(session_id, caller).await?;
         let rx = Self::local_subscribe(&self.local_cli_tx, session_id).await;
-        let replay = self
+        let mut replay = self
             .store
             .cli_commands_since(session_id, caller, after_cursor)
             .await?;
+        if let Some(source) = &self.file_metadata {
+            let ids = replay
+                .iter()
+                .filter(|ev| ev.kind == RemoteEventKind::Prompt)
+                .filter_map(|ev| ev.payload["file_ids"].as_array())
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>();
+            if !ids.is_empty() {
+                let scope = crate::domain::models::storage::AppUser {
+                    app_id: "cortex".into(),
+                    user_id: caller.into(),
+                };
+                // Display metadata must never consume the 10-second command delivery window.
+                if let Ok(found) = tokio::time::timeout(
+                    Duration::from_millis(700),
+                    source.attachment_refs(&scope, ids),
+                )
+                .await
+                {
+                    for event in replay
+                        .iter_mut()
+                        .filter(|ev| ev.kind == RemoteEventKind::Prompt)
+                    {
+                        if let Some(ids) = event.payload["file_ids"].as_array() {
+                            let files: Vec<_> = ids
+                                .iter()
+                                .filter_map(|id| found.get(id.as_str()?))
+                                .collect();
+                            if !files.is_empty() {
+                                event.payload["attachments"] = serde_json::json!(files);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok((replay, rx))
     }
 
