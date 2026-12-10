@@ -91,6 +91,7 @@ impl TokenBudget {
     }
 }
 
+#[derive(Clone)]
 pub struct ThinkingInput<'a> {
     pub model: &'a OutputModel,
     pub context: &'a AssembledContext,
