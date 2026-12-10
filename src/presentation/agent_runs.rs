@@ -320,7 +320,7 @@ pub fn output_router(
     remote_cli: RemoteCliService,
 ) -> Router {
     let state = OutputActionState {
-        command_assessor: Arc::new(crate::dal::local::command_safety::Supervisor::default()),
+        command_assessor: Arc::new(crate::dal::local::command_safety::Supervisor::first_party()),
         service,
         runtime,
         remote_cli,
@@ -1920,12 +1920,19 @@ mod bound_child_read_tests {
 
 /// First-party fallback is advisory and bound to an existing, still-pending
 /// owner action. It never answers/claims the action or stores command context.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentContext {
+    human_message_count: u32,
+}
+
 async fn assess_output_action(
     State(state): State<OutputActionState>,
     UserId(owner): UserId,
     context: CallerContext,
     Path((remote_session, chat_session, output, action_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
-    Json(body): Json<crate::domain::models::command_safety::Request>,
+    Query(task_context): Query<AssessmentContext>,
+    Json(mut body): Json<crate::domain::models::command_safety::Request>,
 ) -> Response {
     let pending = match live_pending(
         &state,
@@ -1950,13 +1957,40 @@ async fn assess_output_action(
         Err(error) => return map_error(error),
     };
     if stored.status(Utc::now()) != "pending"
-        || !assessment_matches_pending(&body, &pending, &stored)
+        || !body.task.human_messages.is_empty()
+        || !(1..=1024).contains(&task_context.human_message_count)
     {
         return map_error(ChildRunError::Conflict);
     }
-    // Human intent must end with this owned original input. Other owner-authored
-    // context is supplied by the CLI; private reasoning is not an accepted field.
-    let chat = match state.runtime.chats.owned_chat(&owner, chat_session).await {
+    // Reuse original owner text already held by Cortex; it is never re-sent by
+    // the CLI. Reconstruct only history preceding this exact input, excluding
+    // later concurrent turns. Ambiguous/incomplete reconstruction fails closed.
+    let (task_chat, task_output) = match state
+        .service
+        .store
+        .child_for_output(&owner, remote_session, chat_session, output)
+        .await
+    {
+        Ok(Some(child)) => match (child.parent_chat_session_id, child.parent_output_id) {
+            (Some(chat), Some(output)) => (chat, output),
+            _ => return map_error(ChildRunError::Conflict),
+        },
+        Ok(None) => (chat_session, output),
+        Err(error) => return map_error(error),
+    };
+    if crate::presentation::chat_inputs::owned_output(
+        &state.runtime,
+        &context,
+        &owner,
+        task_chat,
+        task_output,
+    )
+    .await
+    .is_err()
+    {
+        return map_error(ChildRunError::NotFound);
+    }
+    let chat = match state.runtime.chats.owned_chat(&owner, task_chat).await {
         Ok(Some(chat))
             if chat.app_id == "cortex"
                 && chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli =>
@@ -1969,15 +2003,35 @@ async fn assess_output_action(
         app_id: chat.app_id,
         user_id: owner.clone(),
     };
-    let original = match state.runtime.chats.output(&scope, output).await {
+    let original = match state.runtime.chats.output(&scope, task_output).await {
         Ok(Some(output)) => match state.runtime.chats.input(&scope, output.input_id).await {
-            Ok(Some(input)) => input.text,
+            Ok(Some(input)) => input,
             _ => return map_error(ChildRunError::NotFound),
         },
         _ => return map_error(ChildRunError::NotFound),
     };
-    if body.task.human_messages.last() != Some(&original) {
-        return map_error(ChildRunError::Invalid);
+    let mut prior = match state
+        .runtime
+        .chats
+        .page_inputs(
+            &scope,
+            task_chat,
+            Some(original.input_id),
+            task_context.human_message_count - 1,
+        )
+        .await
+    {
+        Ok(prior) if prior.len() + 1 == task_context.human_message_count as usize => prior,
+        _ => return map_error(ChildRunError::Unavailable),
+    };
+    prior.reverse();
+    body.task.human_messages = prior
+        .into_iter()
+        .map(|input| input.text)
+        .chain(std::iter::once(original.text))
+        .collect();
+    if !assessment_matches_pending(&body, &pending, &stored) {
+        return map_error(ChildRunError::Conflict);
     }
     let assessor = state.command_assessor.clone();
     let result = tokio::task::spawn_blocking(move || assessor.assess(&body)).await;

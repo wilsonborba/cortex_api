@@ -62,14 +62,17 @@ pub struct ModelOutcome {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Assessment {
     pub schema_version: u8,
+    #[serde(default)]
+    pub worker_bundle_sha256: String,
     pub operation_digest: String,
     pub location: String,
     pub lancet: ModelOutcome,
     pub shellkeeper: ModelOutcome,
 }
 impl Assessment {
-    pub fn valid_for(&self, request: &Request, location: &str) -> bool {
+    pub fn valid_for(&self, request: &Request, location: &str, bundle_sha256: &str) -> bool {
         self.schema_version == 1
+            && self.worker_bundle_sha256 == bundle_sha256
             && self.operation_digest == request.operation_digest
             && self.location == location
             && self.lancet.model_id == "fingerthief/lancet-nano"
@@ -132,21 +135,27 @@ impl Assessment {
                 && self.shellkeeper.verdict.as_deref() == Some("unsafe")
     }
     pub fn summary(&self) -> String {
+        let location = match self.location.as_str() {
+            "local" => "this device",
+            "first_party" => "Cortex server fallback",
+            _ => "unknown",
+        };
+        let effects = match (self.lancet.status.as_str(), self.lancet.verdict.as_deref()) {
+            ("ok", Some("not_flagged")) => "not flagged",
+            ("ok", Some("review")) => "review requested",
+            ("ok", Some("risky")) => "risk flagged",
+            _ => "could not assess",
+        };
+        let context = match (
+            self.shellkeeper.status.as_str(),
+            self.shellkeeper.verdict.as_deref(),
+        ) {
+            ("ok", Some("safe")) => "no review flagged",
+            ("ok", Some("unsafe")) => "review required",
+            _ => "could not assess",
+        };
         format!(
-            "Command assessment · {} · effects: {} ({}) · task scope: {} ({})",
-            self.location,
-            self.lancet
-                .verdict
-                .as_deref()
-                .filter(|v| ["not_flagged", "review", "risky"].contains(v))
-                .unwrap_or("unassessed"),
-            self.lancet.status,
-            self.shellkeeper
-                .verdict
-                .as_deref()
-                .filter(|v| ["safe", "unsafe"].contains(v))
-                .unwrap_or("unassessed"),
-            self.shellkeeper.status
+            "Command assessment · {location} · effects (LANCET): {effects} · task/approval context (ShellKeeper): {context}. Your permissions still apply."
         )
     }
 }
