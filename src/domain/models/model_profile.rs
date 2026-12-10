@@ -105,11 +105,20 @@ impl ModelProfile {
         }
     }
 
+    /// The longest question this profile accepts in a turn without tools or
+    /// workspace context, counted with the published estimate rule. It is
+    /// exactly what the input guard accepts (cortex_api#159).
     pub fn max_input_tokens(self, config: &Config) -> u64 {
-        self.context_tokens(config)
-            .saturating_sub(config.system_budget_tokens())
-            .saturating_sub(self.max_output_tokens(config))
-            .saturating_sub(config.thinking_notes_token_reserve)
+        config
+            .answer_budget(
+                self.context_tokens(config),
+                self.max_output_tokens(config),
+                true,
+                crate::domain::models::tools::answer_call_tokens(config, false, false),
+            )
+            .saturating_sub(config.estimate_fixed_tokens(&config.system_instruction))
+            .saturating_sub(config.chat_template_token_reserve)
+            .saturating_sub(config.estimate_tokens(crate::domain::models::context::QUESTION_LABEL))
     }
 
     pub const fn legacy_default() -> Self {

@@ -195,9 +195,11 @@ fn oversized_sources_never_overflow_and_history_is_whole() {
                     + result.reserved_notes_tokens
                     <= 8192
             );
+            // Cortex's own system instruction counts at the fixed-text rate
+            // (cortex_api#159); the prompt keeps the safe rate.
             assert_eq!(
                 result.estimated_input_tokens,
-                config.estimate_tokens(&result.system)
+                cortex_api::domain::services::context::system_tokens(&config, &result.system)
                     + config.estimate_tokens(&result.prompt)
                     + config.chat_template_token_reserve
             );
@@ -233,7 +235,10 @@ fn personas_share_one_budget_and_named_precede_memories() {
 #[test]
 fn maximum_accepted_question_leaves_reserves_and_drops_optional_data() {
     let config = Config::default();
-    let question = "x".repeat((config.max_input_tokens() / config.question_copies) as usize);
+    let question = "x".repeat(
+        cortex_api::domain::models::model_profile::ModelProfile::legacy_default()
+            .max_input_tokens(&config) as usize,
+    );
     let mut data = ContextInput {
         question,
         thinking: true,
