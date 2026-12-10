@@ -1539,6 +1539,34 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         )
         .await;
         assert_eq!(wrong_owner_status, StatusCode::FORBIDDEN);
+
+        // A normal CLI uses an execution-only session. Its local approvals must
+        // work without enabling or publishing a phone-control stream.
+        let private_session = remote_cli.register_with_phone_control("owner", "local executor", "linux", false, chrono::Utc::now().timestamp_millis() as u64).await.unwrap().session_id;
+        let private_call = Uuid::now_v7();
+        test_tools.clear_pending(cancelled_call);
+        assert!(test_tools.set_pending(cortex_api::domain::models::tools::PendingTool {
+            call_id: private_call,
+            name: cortex_api::domain::models::tools::ToolName::RunCommand,
+            arguments: json!({"cwd":"/tmp", "argv":["ls","-la","/tmp"]}),
+            reason: Some("Inspect filesystem statistics".into()),
+        }));
+        let private_path = format!("/remote/sessions/{private_session}/outputs/{chat}/{output}/actions");
+        let (created, action) = json_req(&app, "POST", &private_path, Some("owner"), Some(json!({"call_id":private_call}))).await;
+        assert_eq!(created, StatusCode::CREATED, "{action}");
+        assert_eq!(action["data"]["status"], "pending");
+        let id = action["data"]["action_id"].as_str().unwrap();
+        let digest = action["data"]["action_digest"].as_str().unwrap();
+        let (answered, answer) = json_req(&app, "POST", &format!("{private_path}/{id}/answer"), Some("owner"), Some(json!({"approved":true}))).await;
+        assert_eq!(answered, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["status"], "approved");
+        let claim = json!({"call_id":private_call,"action_digest":digest});
+        let (claimed, receipt) = json_req(&app, "POST", &format!("{private_path}/{id}/claim"), Some("owner"), Some(claim.clone())).await;
+        assert_eq!(claimed, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["data"]["status"], "claimed");
+        let (duplicate, _) = json_req(&app, "POST", &format!("{private_path}/{id}/claim"), Some("owner"), Some(claim)).await;
+        assert_eq!(duplicate, StatusCode::CONFLICT, "private sessions retain at-most-once claims");
+        assert!(matches!(remote_cli.ctrl_events_since(&private_session, "owner", 0).await, Err(cortex_api::domain::services::remote_cli::RemoteCliError::NotFound)));
     }
     .await;
     pool.close().await;
