@@ -96,9 +96,13 @@ impl ModelProfile {
             Self::CortexT0 => config.model_context_tokens,
             Self::Bonsai25Uncensored | Self::Bonsai25Official => {
                 if config.model_context_tokens < 8192 {
-                    config.model_context_tokens
+                    if config.model_context_tokens < config.bonsai_context_tokens {
+                        config.model_context_tokens
+                    } else {
+                        config.bonsai_context_tokens
+                    }
                 } else {
-                    8192
+                    config.bonsai_context_tokens
                 }
             }
         }
@@ -150,7 +154,7 @@ impl ModelProfile {
             },
             Self::Bonsai25Uncensored | Self::Bonsai25Official => ModelCapabilityProfile {
                 model_id: self.id(),
-                context_tokens: 8192,
+                context_tokens: 16_384,
                 max_output_tokens: 2048,
                 default_bytes_per_token: 3,
                 supports_native_tools: true,
@@ -167,9 +171,143 @@ impl ModelProfile {
     pub fn calibrated_config(self, base: &Config) -> Config {
         let caps = self.capability_profile();
         let mut cfg = base.clone();
-        cfg.token_estimate_bytes_per_token =
-            base.token_estimate_bytes_per_token.max(caps.default_bytes_per_token);
+        if base.bench_ablation.measured_bpt_calibration {
+            cfg.token_estimate_bytes_per_token = base
+                .token_estimate_bytes_per_token
+                .max(caps.default_bytes_per_token);
+        }
         cfg
+    }
+}
+
+/// Controlled ablation switches (`CORTEX_BENCH_ABLATION=A..G`, default `F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HarnessAblationLevel {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessAblationProfile {
+    pub level: HarnessAblationLevel,
+    pub use_persistent_ledger: bool,
+    pub hierarchical_tool_discovery: bool,
+    pub command_doc_cache: bool,
+    pub active_command_probe: bool,
+    pub measured_bpt_calibration: bool,
+    pub compact_tool_schemas: bool,
+    pub task_state_ledger: bool,
+    pub max_iterations_boost: usize,
+}
+
+impl Default for HarnessAblationProfile {
+    fn default() -> Self {
+        Self::for_level(HarnessAblationLevel::F)
+    }
+}
+
+impl HarnessAblationProfile {
+    pub fn from_env() -> Self {
+        match std::env::var("CORTEX_BENCH_ABLATION")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("A") | Some("a") => Self::for_level(HarnessAblationLevel::A),
+            Some("B") | Some("b") => Self::for_level(HarnessAblationLevel::B),
+            Some("C") | Some("c") => Self::for_level(HarnessAblationLevel::C),
+            Some("D") | Some("d") => Self::for_level(HarnessAblationLevel::D),
+            Some("E") | Some("e") => Self::for_level(HarnessAblationLevel::E),
+            Some("G") | Some("g") => Self::for_level(HarnessAblationLevel::G),
+            _ => Self::for_level(HarnessAblationLevel::F),
+        }
+    }
+
+    pub const fn for_level(level: HarnessAblationLevel) -> Self {
+        match level {
+            HarnessAblationLevel::A => Self {
+                level,
+                use_persistent_ledger: false,
+                hierarchical_tool_discovery: false,
+                command_doc_cache: false,
+                active_command_probe: false,
+                measured_bpt_calibration: false,
+                compact_tool_schemas: false,
+                task_state_ledger: false,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::B => Self {
+                level,
+                use_persistent_ledger: false,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: false,
+                active_command_probe: false,
+                measured_bpt_calibration: false,
+                compact_tool_schemas: true,
+                task_state_ledger: false,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::C => Self {
+                level,
+                use_persistent_ledger: false,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: false,
+                active_command_probe: false,
+                measured_bpt_calibration: true,
+                compact_tool_schemas: true,
+                task_state_ledger: false,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::D => Self {
+                level,
+                use_persistent_ledger: false,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: true,
+                active_command_probe: false,
+                measured_bpt_calibration: true,
+                compact_tool_schemas: true,
+                task_state_ledger: true,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::E => Self {
+                level,
+                use_persistent_ledger: false,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: true,
+                active_command_probe: true,
+                measured_bpt_calibration: true,
+                compact_tool_schemas: true,
+                task_state_ledger: true,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::F => Self {
+                level,
+                use_persistent_ledger: true,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: true,
+                active_command_probe: true,
+                measured_bpt_calibration: true,
+                compact_tool_schemas: true,
+                task_state_ledger: true,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::G => Self {
+                level,
+                use_persistent_ledger: true,
+                hierarchical_tool_discovery: true,
+                command_doc_cache: true,
+                active_command_probe: true,
+                measured_bpt_calibration: true,
+                compact_tool_schemas: true,
+                task_state_ledger: true,
+                max_iterations_boost: 2,
+            },
+        }
     }
 }
 
@@ -231,7 +369,7 @@ mod tests {
     #[test]
     fn bonsai_capability_profile_spec_settings() {
         let caps = ModelProfile::Bonsai25Uncensored.capability_profile();
-        assert_eq!(caps.context_tokens, 8192);
+        assert_eq!(caps.context_tokens, 16_384);
         assert_eq!(caps.max_output_tokens, 2048);
         assert_eq!(caps.default_bytes_per_token, 3);
         assert_eq!(caps.max_tool_iterations, 6);
@@ -243,5 +381,19 @@ mod tests {
         let base = crate::core::config::Config::default();
         let cal = ModelProfile::Bonsai25Uncensored.calibrated_config(&base);
         assert_eq!(cal.token_estimate_bytes_per_token, 3);
+        assert_eq!(ModelProfile::Bonsai25Uncensored.context_tokens(&base), 16_384);
+    }
+
+    #[test]
+    fn ablation_profiles_toggle_features_deterministically() {
+        use super::{HarnessAblationLevel, HarnessAblationProfile};
+        let a = HarnessAblationProfile::for_level(HarnessAblationLevel::A);
+        let d = HarnessAblationProfile::for_level(HarnessAblationLevel::D);
+        let f = HarnessAblationProfile::for_level(HarnessAblationLevel::F);
+        let g = HarnessAblationProfile::for_level(HarnessAblationLevel::G);
+        assert!(!a.use_persistent_ledger && !a.command_doc_cache && !a.measured_bpt_calibration);
+        assert!(!d.use_persistent_ledger && d.command_doc_cache && d.task_state_ledger);
+        assert!(f.use_persistent_ledger && f.active_command_probe && f.max_iterations_boost == 0);
+        assert!(g.use_persistent_ledger && g.max_iterations_boost == 2);
     }
 }
