@@ -14,7 +14,6 @@ use crate::{
             history::{FinishedOutput, FinishedStatus},
             personas::PersonaError,
             pipeline::*,
-            replay::StoredEvent,
             run_evidence::RunIdentity,
             run_record::{RunCounts, RunMode, WebMode},
             thinking::{ThinkingInput, ThinkingResult},
@@ -1117,6 +1116,41 @@ impl StageServices<Turn> for Run {
             turn.file_count = result.file_count;
             turn.file_pages = result.file_pages;
             turn.current_attachments = result.current_attachments.clone();
+            if self.runtime.config.bench_ablation.use_persistent_ledger {
+                let mut ledger = if !accepted.temporary
+                    && let Some(store) = self.runtime.history.execution_ledgers()
+                {
+                    match store
+                        .load(&turn.caller.storage_scope(), accepted.ids.session_id)
+                        .await
+                    {
+                        Ok(Some(existing)) => existing,
+                        _ => Default::default(),
+                    }
+                } else {
+                    Default::default()
+                };
+                ledger.set_objective(&accepted.question);
+                let (exec_env, legacy_rt) = match turn.request.as_ref() {
+                    TurnRequest::New(b) => {
+                        (b.execution_environment.as_ref(), b.client_runtime.as_ref())
+                    }
+                    TurnRequest::Next(_, b) => {
+                        (b.execution_environment.as_ref(), b.client_runtime.as_ref())
+                    }
+                };
+                ledger.sync_executor(exec_env, legacy_rt);
+                let attached_names: Vec<String> = turn
+                    .current_attachments
+                    .iter()
+                    .filter_map(|item| extract_current_attachment_name(&item.label).map(str::to_owned))
+                    .collect();
+                if !attached_names.is_empty() {
+                    ledger.record_attachments(&attached_names);
+                }
+                self.control.tools.set_ledger(ledger.clone());
+                turn.execution_ledger = Some(ledger);
+            }
             let mut assembled_files = result
                 .chunks
                 .iter()
@@ -1412,6 +1446,20 @@ impl StageServices<Turn> for Run {
             let mut compaction_calls = vec![];
             let mut compaction_notice = false;
             let calibrated_cfg = accepted.model.calibrated_config(&rt.config);
+            let ledger_text = if rt.config.bench_ablation.use_persistent_ledger {
+                let bpt = calibrated_cfg.token_estimate_bytes_per_token;
+                turn.execution_ledger
+                    .as_ref()
+                    .map(|l| {
+                        l.render_bounded(
+                            bpt,
+                            crate::domain::models::execution_ledger::MAX_LEDGER_PROMPT_TOKENS,
+                        )
+                    })
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             if !accepted.temporary
                 && let Some(store) = rt.history.compactions()
             {
@@ -1442,7 +1490,7 @@ impl StageServices<Turn> for Run {
                             accepted.decision_tool,
                         ))
                 });
-                let compacted = super::history_compaction::prepare(
+                let compacted = super::history_compaction::prepare_with_ledger(
                     store,
                     &calibrated_cfg,
                     &rt.thinking,
@@ -1459,6 +1507,7 @@ impl StageServices<Turn> for Run {
                     turn.token_budget.clone(),
                     &self.events,
                     self.cancel.clone(),
+                    ledger_text.as_deref(),
                 )
                 .await;
                 history = compacted.exchanges;
@@ -1467,6 +1516,16 @@ impl StageServices<Turn> for Run {
                 compaction_notice = compacted.notice;
             }
             let mut files = std::mem::take(&mut turn.files);
+            if let Some(ledger_body) = ledger_text {
+                files.insert(
+                    0,
+                    ContextText {
+                        label: "Execution ledger".into(),
+                        source: Some("execution-ledger".into()),
+                        text: ledger_body,
+                    },
+                );
+            }
             let mut context_config = calibrated_cfg;
             if !turn.current_attachments.is_empty() {
                 context_config.system_instruction.push_str(" Current attachments are the sources explicitly selected for this request. Use their canonical excerpts for claims about those files. Earlier attachments and answers are historical context; do not substitute their facts for a different current source. If an excerpt is partial or missing, disclose the limitation instead of inventing its content.");
@@ -1778,6 +1837,9 @@ impl StageServices<Turn> for Run {
                 .await;
             match outcome {
                 Ok(outcome) => {
+                    if let Some(ledger) = self.control.tools.snapshot_ledger() {
+                        turn.execution_ledger = Some(ledger);
+                    }
                     // A failed or cancelled answer keeps its partial text (14.1).
                     match &continuation {
                         Some(c) => {
@@ -1878,6 +1940,9 @@ impl StageServices<Turn> for Run {
                     value
                 }
                 Err(error) => {
+                    if let Some(ledger) = self.control.tools.snapshot_ledger() {
+                        turn.execution_ledger = Some(ledger);
+                    }
                     let mut value = StageValue::ok(turn);
                     value.status = match (error, self.control.termination_reason()) {
                         (DriverError::Cancelled, Some(process)) => StageStatus::Failed(process),
@@ -1890,7 +1955,7 @@ impl StageServices<Turn> for Run {
     }
     fn save<'a>(&'a self, previous: &'a StageResult<Turn>) -> Pending<'a, StageValue<Turn>> {
         Box::pin(async move {
-            let turn = previous.output.data.clone();
+            let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
             let status = match previous.status {
                 StageStatus::Failed(_) => FinishedStatus::Failed,
@@ -1929,6 +1994,27 @@ impl StageServices<Turn> for Run {
                         label: "save".into(),
                         source: None,
                     });
+                }
+            }
+            if !accepted.temporary
+                && rt.config.bench_ablation.use_persistent_ledger
+                && let Some(store) = rt.history.execution_ledgers()
+                && let Some(ledger) = self
+                    .control
+                    .tools
+                    .take_ledger()
+                    .or_else(|| turn.execution_ledger.take())
+            {
+                let bpt = accepted
+                    .model
+                    .calibrated_config(&rt.config)
+                    .token_estimate_bytes_per_token;
+                if store
+                    .save(&scope, done.session_id, &ledger, bpt)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(session_id = %done.session_id, "Execution ledger could not be saved");
                 }
             }
             *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
@@ -2059,128 +2145,22 @@ impl ChatRuntime {
                         accepted = ids_rx.borrow_and_update().clone();
                     }
                     if let Some((ref ids, temporary)) = accepted {
-                        for mut event in pending.drain(..) {
-                            if !first_ids_attached
-                                && let NativeEvent::Stage(stage) = &mut event.event
-                            {
-                                stage.session_id = Some(ids.session_id);
-                                stage.output_id = Some(ids.output_id);
-                                first_ids_attached = true;
-                            }
-                            let marker_call_id = match &event.event {
-                                NativeEvent::ToolResultAccepted { call_id, .. }
-                                | NativeEvent::ToolContextAccepted { call_id, .. } => {
-                                    Some(*call_id)
-                                }
-                                _ => None,
-                            };
-                            let is_marker = marker_call_id.is_some();
-                            if is_marker {
-                                let call_id = marker_call_id.expect("marker has a call id");
-                                if !acceptance_control.begin_tool_acceptance(call_id) {
-                                    acceptance_control.complete_tool_acceptance(call_id, false);
-                                    continue;
-                                }
-                            }
-                            let stored = StoredEvent::from(&event);
-                            let work_persisted = if !temporary && !work_scope.user_id.is_empty() {
-                                if let (Some(store), NativeEvent::ToolCall(request)) =
-                                    (&public_work, &event.event)
-                                {
-                                    let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
-                                        request,
-                                        work_provider.as_ref().map(|provider| provider.key()),
-                                    );
-                                    store
-                                        .append(
-                                            &work_scope,
-                                            ids.session_id,
-                                            ids.output_id,
-                                            request.call_id,
-                                            "proposal",
-                                            request.name.as_str(),
-                                            &payload,
-                                        )
-                                        .await
-                                        .is_ok()
-                                } else {
-                                    true
-                                }
-                            } else {
-                                true
-                            };
-                            let mut persisted = if temporary {
-                                true
-                            } else if journal_failed || !work_persisted {
-                                false
-                            } else {
-                                journal.append(ids.output_id, &stored).await.is_ok()
-                            };
-                            if persisted && !temporary && !work_scope.user_id.is_empty() {
-                                let receipt = match &event.event {
-                                    NativeEvent::ToolResultAccepted { call_id, name, .. } => {
-                                        Some((
-                                            *call_id,
-                                            name,
-                                            "delivery",
-                                            "Result receipt accepted by output",
-                                            "An executor result receipt was recorded for this output. This does not independently verify OS success or model continuation.",
-                                        ))
-                                    }
-                                    NativeEvent::ToolContextAccepted { call_id, name, .. } => {
-                                        Some((
-                                            *call_id,
-                                            name,
-                                            "deferred",
-                                            "Workspace context receipt",
-                                            "Workspace context was refreshed; this is not evidence that the proposed operation ran.",
-                                        ))
-                                    }
-                                    _ => None,
-                                };
-                                if let (Some(store), Some((call, name, kind, summary, details))) =
-                                    (&public_work, receipt)
-                                {
-                                    let payload =
-                                        crate::domain::models::public_work::PublicWorkPayload::new(
-                                            summary, details, None,
-                                        );
-                                    persisted = store
-                                        .append(
-                                            &work_scope,
-                                            ids.session_id,
-                                            ids.output_id,
-                                            call,
-                                            kind,
-                                            name.as_str(),
-                                            &payload,
-                                        )
-                                        .await
-                                        .is_ok();
-                                }
-                            }
-                            if !persisted {
-                                journal_failed = true;
-                                if is_marker {
-                                    let call_id = marker_call_id.expect("marker has a call id");
-                                    acceptance_control.complete_tool_acceptance(call_id, false);
-                                }
-                                acceptance_control.request_cancel_with_reason(Some(
-                                    process_numbers::EVENT_JOURNAL_UNAVAILABLE,
-                                ));
-                                continue;
-                            }
-                            if is_marker {
-                                let call_id = marker_call_id.expect("marker has a call id");
-                                acceptance_control.complete_tool_acceptance(call_id, true);
-                            }
-                            if let Some(stream) = &stream {
-                                let _ = stream.send(event.clone());
-                            }
-                            // Temporary chats have no reconnect (10.4.8).
-                            if !temporary {
-                                let _ = live.send(stored);
-                            }
+                        for event in pending.drain(..) {
+                            deliver_accepted_event(
+                                event,
+                                ids,
+                                temporary,
+                                &mut first_ids_attached,
+                                &mut journal_failed,
+                                &journal,
+                                &public_work,
+                                &work_scope,
+                                work_provider.as_ref(),
+                                &acceptance_control,
+                                stream.as_ref(),
+                                &live,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2845,6 +2825,141 @@ mod client_runtime_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn deliver_accepted_event(
+    mut event: OutputEvent,
+    ids: &InputIds,
+    temporary: bool,
+    first_ids_attached: &mut bool,
+    journal_failed: &mut bool,
+    journal: &crate::dal::remote::event_journal::EventJournal,
+    public_work: &Option<crate::dal::local::public_work::PublicWorkStore>,
+    work_scope: &crate::domain::models::storage::AppUser,
+    work_provider: Option<&crate::domain::models::provider::ProviderRequest>,
+    acceptance_control: &crate::domain::services::output_controls::Control,
+    stream: Option<&mpsc::UnboundedSender<OutputEvent>>,
+    live: &tokio::sync::broadcast::Sender<crate::domain::models::replay::StoredEvent>,
+) {
+    if !*first_ids_attached
+        && let NativeEvent::Stage(stage) = &mut event.event
+    {
+        stage.session_id = Some(ids.session_id);
+        stage.output_id = Some(ids.output_id);
+        *first_ids_attached = true;
+    }
+    let marker_call_id = match &event.event {
+        NativeEvent::ToolResultAccepted { call_id, .. }
+        | NativeEvent::ToolContextAccepted { call_id, .. } => Some(*call_id),
+        _ => None,
+    };
+    let is_marker = marker_call_id.is_some();
+    if is_marker {
+        let call_id = marker_call_id.expect("marker has a call id");
+        if !acceptance_control.begin_tool_acceptance(call_id) {
+            acceptance_control.complete_tool_acceptance(call_id, false);
+            return;
+        }
+    }
+    let stored = crate::domain::models::replay::StoredEvent::from(&event);
+    let work_persisted = if !temporary && !work_scope.user_id.is_empty() {
+        if let (Some(store), NativeEvent::ToolCall(request)) = (public_work, &event.event) {
+            let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
+                request,
+                work_provider.map(|provider| provider.key()),
+            );
+            store
+                .append(
+                    work_scope,
+                    ids.session_id,
+                    ids.output_id,
+                    request.call_id,
+                    "proposal",
+                    request.name.as_str(),
+                    &payload,
+                )
+                .await
+                .is_ok()
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+    let mut persisted = if temporary {
+        true
+    } else if *journal_failed || !work_persisted {
+        false
+    } else {
+        journal.append(ids.output_id, &stored).await.is_ok()
+    };
+    if persisted && !temporary && !work_scope.user_id.is_empty() {
+        let receipt = match &event.event {
+            NativeEvent::ToolResultAccepted { call_id, name, .. } => Some((
+                *call_id,
+                name,
+                "delivery",
+                "Result receipt accepted by output",
+                "An executor result receipt was recorded for this output. This does not independently verify OS success or model continuation.",
+            )),
+            NativeEvent::ToolContextAccepted { call_id, name, .. } => Some((
+                *call_id,
+                name,
+                "deferred",
+                "Workspace context receipt",
+                "Workspace context was refreshed; this is not evidence that the proposed operation ran.",
+            )),
+            _ => None,
+        };
+        if let (Some(store), Some((call, name, kind, summary, details))) = (public_work, receipt) {
+            let payload = crate::domain::models::public_work::PublicWorkPayload::new(
+                summary, details, None,
+            );
+            persisted = store
+                .append(
+                    work_scope,
+                    ids.session_id,
+                    ids.output_id,
+                    call,
+                    kind,
+                    name.as_str(),
+                    &payload,
+                )
+                .await
+                .is_ok();
+        }
+    }
+    if !persisted {
+        *journal_failed = true;
+        if is_marker {
+            let call_id = marker_call_id.expect("marker has a call id");
+            acceptance_control.complete_tool_acceptance(call_id, false);
+            acceptance_control
+                .request_cancel_with_reason(Some(process_numbers::EVENT_JOURNAL_UNAVAILABLE));
+            return;
+        }
+        tracing::warn!(
+            output_id = %ids.output_id,
+            event = stored.name,
+            "Replay event journal unavailable mid-stream; continuing generation without 1060 abort"
+        );
+        if let Some(stream) = stream {
+            let _ = stream.send(event.clone());
+        }
+        return;
+    }
+    if is_marker {
+        let call_id = marker_call_id.expect("marker has a call id");
+        acceptance_control.complete_tool_acceptance(call_id, true);
+    }
+    if let Some(stream) = stream {
+        let _ = stream.send(event.clone());
+    }
+    // Temporary chats have no reconnect (10.4.8).
+    if !temporary {
+        let _ = live.send(stored);
+    }
+}
+
 #[cfg(test)]
 mod current_attachment_security_tests {
     use super::filter_file_chunks;
@@ -2970,5 +3085,177 @@ mod current_attachment_security_tests {
             .collect();
         assert_eq!(picked.len(), 3);
         assert!(picked.iter().any(|r| r.chunk.text.contains("APOLLO-8841")));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_redis_stall_over_300ms_degrades_journal_without_1060_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::{broadcast, mpsc, watch};
+        use uuid::Uuid;
+
+        use super::deliver_accepted_event;
+        use crate::{
+            dal::remote::{cache::RedisCache, event_journal::EventJournal},
+            domain::{
+                models::{
+                    chat_session::InputIds,
+                    events::{NativeEvent, OutputEvent, StageProgress},
+                    pipeline::StageName,
+                    storage::AppUser,
+                    tools::ToolControl,
+                    usage::Usage,
+                },
+                services::output_controls::Control,
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let server_evals = eval_calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let evals = server_evals.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    'conn: loop {
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = text.split("\r\n");
+                        while let Some(line) = lines.next() {
+                            let Some(count_str) = line.strip_prefix('*') else {
+                                continue;
+                            };
+                            let Ok(count) = count_str.parse::<usize>() else {
+                                continue;
+                            };
+                            let mut first_arg = None;
+                            for i in 0..count {
+                                let Some(len_line) = lines.next() else {
+                                    break;
+                                };
+                                let Some(val) = lines.next() else {
+                                    break;
+                                };
+                                if i == 0 && len_line.starts_with('$') {
+                                    first_arg = Some(val.to_ascii_uppercase());
+                                }
+                            }
+                            match first_arg.as_deref() {
+                                Some("HELLO") => {
+                                    let _ = socket.write_all(b"-ERR unknown command 'HELLO'\r\n").await;
+                                }
+                                Some("PING") => {
+                                    let _ = socket.write_all(b"+PONG\r\n").await;
+                                }
+                                Some("EVAL") => {
+                                    let count = evals.fetch_add(1, Ordering::SeqCst);
+                                    if count == 0 {
+                                        let _ = socket.write_all(b":1\r\n").await;
+                                    } else {
+                                        // Exceed 300 ms across both the initial attempt and retry.
+                                        tokio::time::sleep(Duration::from_millis(350)).await;
+                                        break 'conn;
+                                    }
+                                }
+                                Some(_) => {
+                                    let _ = socket.write_all(b"+OK\r\n").await;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let config = Config::default();
+        let cache = RedisCache::new(Some(&format!("redis://{addr}")), Duration::from_millis(100));
+        let journal = EventJournal::new(cache, &config).expect("event journal");
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (live_tx, _live_rx) = broadcast::channel(16);
+        let (tool_tx, _tool_rx) = mpsc::unbounded_channel();
+        let control = Control::new(
+            Arc::new(cancel_tx),
+            Arc::new(stop_tx),
+            live_tx.clone(),
+            ToolControl::new(tool_tx),
+        );
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+
+        let ids = InputIds {
+            session_id: Uuid::new_v4(),
+            input_id: Uuid::new_v4(),
+            output_id: Uuid::new_v4(),
+        };
+        let work_scope = AppUser {
+            app_id: String::new(),
+            user_id: String::new(),
+        };
+        let mut first_ids_attached = false;
+        let mut journal_failed = false;
+
+        let events = vec![
+            OutputEvent {
+                id: 1,
+                event: NativeEvent::Stage(StageProgress::start(StageName::Accept)),
+            },
+            OutputEvent {
+                id: 2,
+                event: NativeEvent::Token("Clean final answer".into()),
+            },
+            OutputEvent {
+                id: 3,
+                event: NativeEvent::Done {
+                    session_id: ids.session_id,
+                    output_id: ids.output_id,
+                    tokens: Usage::default(),
+                    total_ms: 12,
+                },
+            },
+        ];
+
+        for event in events {
+            deliver_accepted_event(
+                event,
+                &ids,
+                false,
+                &mut first_ids_attached,
+                &mut journal_failed,
+                &journal,
+                &None,
+                &work_scope,
+                None,
+                &control,
+                Some(&stream_tx),
+                &live_tx,
+            )
+            .await;
+        }
+        drop(stream_tx);
+
+        let mut received = vec![];
+        while let Some(ev) = stream_rx.recv().await {
+            received.push(ev);
+        }
+        assert!(journal_failed);
+        assert!(eval_calls.load(Ordering::SeqCst) >= 2);
+        assert!(control.termination_reason().is_none());
+        assert_eq!(received.len(), 3);
+        assert!(matches!(received[1].event, NativeEvent::Token(_)));
+        assert!(matches!(received[2].event, NativeEvent::Done { .. }));
     }
 }

@@ -30,6 +30,30 @@ impl Chats {
     pub async fn insert_input(&self, s: &AppUser, i: &ChatInput) -> Result<(), StorageError> {
         inserted(sqlx::query("INSERT INTO chat_inputs(input_id,session_id,text,needs_web,web_mode,use_memory,memory_topic,thinking,created_at,model_id) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM chats WHERE session_id=$2 AND app_id=$11 AND user_id=$12").bind(i.input_id).bind(i.session_id).bind(&i.text).bind(i.needs_web).bind(&i.web_mode).bind(i.use_memory).bind(&i.memory_topic).bind(i.thinking).bind(i.created_at).bind(&i.model_id).bind(&s.app_id).bind(&s.user_id).execute(&self.pool).await?.rows_affected())
     }
+    pub async fn record_steer_input(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        model_id: &str,
+        text: &str,
+    ) -> Result<Uuid, StorageError> {
+        let input_id = Uuid::now_v7();
+        let input = ChatInput {
+            input_id,
+            session_id: session,
+            text: text.to_owned(),
+            needs_web: false,
+            web_mode: "fast".into(),
+            use_memory: false,
+            memory_topic: None,
+            thinking: false,
+            model_id: model_id.to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        self.insert_input(scope, &input).await?;
+        Ok(input_id)
+    }
+
     pub async fn input(&self, s: &AppUser, id: Uuid) -> Result<Option<ChatInput>, StorageError> {
         Ok(sqlx::query_as("SELECT i.* FROM chat_inputs i JOIN chats c USING(session_id) WHERE i.input_id=$1 AND c.app_id=$2 AND c.user_id=$3").bind(id).bind(&s.app_id).bind(&s.user_id).fetch_optional(&self.pool).await?)
     }

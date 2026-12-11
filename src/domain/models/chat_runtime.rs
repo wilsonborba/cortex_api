@@ -88,6 +88,7 @@ pub struct Turn {
     pub file_count: u32,
     pub file_pages: u32,
     pub harness_plan_id: Option<Uuid>,
+    pub execution_ledger: Option<crate::domain::models::execution_ledger::ExecutionLedger>,
     pub context: Option<Arc<AssembledContext>>,
     pub used_memories: Vec<Memory>,
     pub thinking: Option<Arc<ThinkingResult>>,
@@ -118,6 +119,7 @@ impl Turn {
             file_count: 0,
             file_pages: 0,
             harness_plan_id: None,
+            execution_ledger: None,
             context: None,
             used_memories: vec![],
             thinking: None,
@@ -153,6 +155,7 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
         data.file_count = files.file_count;
         data.file_pages = files.file_pages;
         data.harness_plan_id = files.harness_plan_id;
+        data.execution_ledger = files.execution_ledger;
         for recalled in memory.files {
             if !data.files.iter().any(|existing| {
                 existing.label == recalled.label && existing.source == recalled.source

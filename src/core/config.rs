@@ -127,6 +127,10 @@ pub struct Config {
     /// T1 is opt-in through the service environment; no model is loaded at startup.
     pub bonsai_enabled: bool,
     pub model_context_tokens: u64,
+    /// Calibrated context size for Bonsai T1 variants (default 16384; supports
+    /// 8192, 16384, 24576, 32768 via CORTEX_BONSAI_CONTEXT_TOKENS).
+    pub bonsai_context_tokens: u64,
+    pub bench_ablation: crate::domain::models::model_profile::HarnessAblationProfile,
     /// External BYOK context cap, independent of the local runtime allocation.
     /// Provider metadata and any remaining per-agent budget can reduce it.
     pub openrouter_context_tokens: u64,
@@ -185,6 +189,28 @@ impl Config {
         })
     }
 
+    pub fn cache_operation_timeout_from_env() -> std::time::Duration {
+        let ms = std::env::var("CORTEX_CACHE_OP_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1500, |v| v.clamp(50, 30_000));
+        std::time::Duration::from_millis(ms)
+    }
+
+    pub fn shield_threshold_from_env() -> Option<f32> {
+        std::env::var("CORTEX_SHIELD_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+    }
+
+    pub fn bonsai_context_tokens_from_env() -> Option<u64> {
+        std::env::var("CORTEX_BONSAI_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| matches!(*v, 8192 | 16_384 | 24_576 | 32_768))
+    }
+
     pub fn production() -> Self {
         let mut config = Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8003),
@@ -196,6 +222,15 @@ impl Config {
         };
         config.bonsai_enabled = std::env::var("CORTEX_BONSAI_ENABLED")
             .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+        if let Some(threshold) = Self::shield_threshold_from_env() {
+            config.shield_threshold = threshold;
+        }
+        if let Some(bonsai_ctx) = Self::bonsai_context_tokens_from_env() {
+            config.bonsai_context_tokens = bonsai_ctx;
+        }
+        config.cache_operation_timeout = Self::cache_operation_timeout_from_env();
+        config.bench_ablation =
+            crate::domain::models::model_profile::HarnessAblationProfile::from_env();
         if let Ok(candidate) = std::env::var("CORTEX_PRISM_URL")
             && let Ok(url) = url::Url::parse(&candidate)
             && url.scheme() == "http"
@@ -328,6 +363,8 @@ impl Default for Config {
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             bonsai_enabled: false,
             model_context_tokens: 8192,
+            bonsai_context_tokens: 16_384,
+            bench_ablation: crate::domain::models::model_profile::HarnessAblationProfile::default(),
             openrouter_context_tokens: 32768,
             ollama_keep_alive: "2m".into(),
             ollama_connect_timeout: std::time::Duration::from_secs(5),
@@ -367,7 +404,7 @@ impl Default for Config {
             run_test_database: "cortex_runs_test".into(),
             document_timeout: std::time::Duration::from_secs(5),
             database_connections: 5,
-            cache_operation_timeout: std::time::Duration::from_millis(250),
+            cache_operation_timeout: std::time::Duration::from_millis(1500),
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18003),
             android_apk: crate::dal::remote::fsm::AndroidReleaseState::Unconfigured,
             fsm_service: None,

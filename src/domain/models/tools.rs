@@ -492,12 +492,20 @@ pub struct ToolControl {
     deadline: Arc<Mutex<tokio::time::Instant>>,
     evidence_verification_required: Arc<std::sync::atomic::AtomicBool>,
     evidence_verification_handled: Arc<std::sync::atomic::AtomicBool>,
+    execution_tx: tokio::sync::watch::Sender<crate::domain::models::events::ExecutionState>,
+    steer_queue: Arc<Mutex<std::collections::VecDeque<crate::domain::models::events::SteerCommand>>>,
+    abort_pending_tx: tokio::sync::watch::Sender<bool>,
+    ledger: Arc<Mutex<Option<crate::domain::models::execution_ledger::ExecutionLedger>>>,
 }
 
 impl ToolControl {
     pub fn new(result_tx: mpsc::UnboundedSender<ToolResult>) -> Self {
         let now = tokio::time::Instant::now();
         let (progress_tx, _) = tokio::sync::watch::channel(None);
+        let (execution_tx, _) = tokio::sync::watch::channel(
+            crate::domain::models::events::ExecutionState::Running,
+        );
+        let (abort_pending_tx, _) = tokio::sync::watch::channel(false);
         Self {
             evidence_verification_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             evidence_verification_handled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -505,7 +513,89 @@ impl ToolControl {
             result_tx,
             progress_tx,
             deadline: Arc::new(Mutex::new(now + std::time::Duration::from_secs(900))),
+            execution_tx,
+            steer_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            abort_pending_tx,
+            ledger: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_execution_state(&self, state: crate::domain::models::events::ExecutionState) {
+        self.execution_tx.send_replace(state);
+    }
+
+    pub fn execution_state(&self) -> crate::domain::models::events::ExecutionState {
+        *self.execution_tx.borrow()
+    }
+
+    pub fn execution_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::domain::models::events::ExecutionState> {
+        self.execution_tx.subscribe()
+    }
+
+    pub fn push_steer(&self, cmd: crate::domain::models::events::SteerCommand) -> bool {
+        let trimmed = cmd.text.trim();
+        if trimmed.is_empty()
+            || cmd.text.len() > 2000
+            || cmd.text.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return false;
+        }
+        let abort_pending = matches!(
+            cmd.mode,
+            crate::domain::models::events::SteerMode::ReplanAbortPending
+        );
+        {
+            let mut queue = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= 16 {
+                queue.pop_front();
+            }
+            queue.push_back(cmd);
+        }
+        if abort_pending {
+            let _ = self.abort_pending_tx.send(true);
+        }
+        true
+    }
+
+    pub fn drain_steers(&self) -> Vec<crate::domain::models::events::SteerCommand> {
+        let mut queue = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    }
+
+    pub fn abort_pending_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.abort_pending_tx.subscribe()
+    }
+
+    pub fn clear_abort_pending(&self) {
+        let _ = self.abort_pending_tx.send(false);
+    }
+
+    pub fn set_ledger(&self, ledger: crate::domain::models::execution_ledger::ExecutionLedger) {
+        *self.ledger.lock().unwrap_or_else(|e| e.into_inner()) = Some(ledger);
+    }
+
+    pub fn take_ledger(&self) -> Option<crate::domain::models::execution_ledger::ExecutionLedger> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn snapshot_ledger(
+        &self,
+    ) -> Option<crate::domain::models::execution_ledger::ExecutionLedger> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn update_ledger<F>(&self, f: F)
+    where
+        F: FnOnce(&mut crate::domain::models::execution_ledger::ExecutionLedger),
+    {
+        let mut guard = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = guard.get_or_insert_with(Default::default);
+        f(ledger);
     }
 
     pub fn set_turn_deadline_after(&self, duration: std::time::Duration) {
