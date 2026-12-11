@@ -82,6 +82,10 @@ fn prepare_with_provider(
             .client_runtime
             .as_ref()
             .is_some_and(|runtime| runtime.note().is_none())
+        || input
+            .execution_environment
+            .as_ref()
+            .is_some_and(|env| env.note().is_none())
     {
         return Err(process_numbers::INVALID_DATA);
     }
