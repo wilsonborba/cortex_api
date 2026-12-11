@@ -1457,7 +1457,7 @@ impl StageServices<Turn> for Run {
             if !turn.current_attachments.is_empty() {
                 context_config.system_instruction.push_str(" Current attachments are the sources explicitly selected for this request. Use their canonical excerpts for claims about those files. Earlier attachments and answers are historical context; do not substitute their facts for a different current source. If an excerpt is partial or missing, disclose the limitation instead of inventing its content.");
                 if accepted.tools_enabled {
-                    context_config.system_instruction.push_str(" Current attachments are already supplied inline below; answer questions about them from the inline text without calling workspace tools for uploaded filenames.");
+                    context_config.system_instruction.push_str(" Uploaded attachments are not files in the local working directory; read their inline Current attachment excerpts below instead of calling view_file or run_command for their filenames.");
                 }
             }
             let summary_source = summary
@@ -1720,7 +1720,7 @@ impl StageServices<Turn> for Run {
                         label: "Inline attachments".into(),
                         source: None,
                         text: format!(
-                            "The attached file(s) [{}] are already extracted and shown inline under [Current attachment: ...] above. Read and compare them directly from those inline excerpts without calling workspace tools for those filenames.",
+                            "Uploaded attachments [{}] are not files in the local working directory; read their inline [Current attachment: ...] excerpts above instead of calling view_file or run_command for their filenames.",
                             attached_names.join(", ")
                         ),
                     });
