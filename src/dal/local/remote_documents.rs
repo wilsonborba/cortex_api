@@ -137,6 +137,41 @@ impl RemoteDocuments {
         Ok(payload)
     }
 
+    pub async fn store_execution_ledger(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        ledger: &crate::domain::models::execution_ledger::ExecutionLedger,
+    ) -> Result<(), Error> {
+        let encoded = serde_json::to_string(ledger).map_err(|_| Error::Unavailable)?;
+        if encoded.len() > 32_768 {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            "execution_ledger",
+            1,
+            id,
+            &json!({"schema_version": u64::from(ledger.schema_version), "ledger": encoded}),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_execution_ledger(
+        &self,
+        id: Uuid,
+        version: i32,
+    ) -> Result<crate::domain::models::execution_ledger::ExecutionLedger, Error> {
+        let payload = read_validated_document(&self.couch, "execution_ledger", 1, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let encoded = payload["ledger"].as_str().ok_or(Error::Unavailable)?;
+        serde_json::from_str(encoded).map_err(|_| Error::Unavailable)
+    }
+
     pub async fn upsert_chat_file_artifact(
         &self,
         pool: &PgPool,

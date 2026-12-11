@@ -175,10 +175,43 @@ pub enum CallStreamRole {
     },
     Queries,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentarySource {
+    HarnessGrounded,
+    ModelIntent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionState {
+    Paused,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    InjectNextStep,
+    ReplanAbortPending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerCommand {
+    pub text: String,
+    pub mode: SteerMode,
+}
+
 #[derive(Clone)]
 pub enum NativeEvent {
     Stage(StageProgress),
     Step(StepProgress),
+    Commentary {
+        text: String,
+        source: CommentarySource,
+        related_call_id: Option<Uuid>,
+    },
     Sources(Vec<Source>),
     Memories(Vec<Memory>),
     Thinking {
@@ -216,6 +249,7 @@ impl NativeEvent {
         match self {
             Self::Stage(_) => "stage",
             Self::Step(_) => "step",
+            Self::Commentary { .. } => "commentary",
             Self::Sources(_) => "sources",
             Self::Memories(_) => "memories",
             Self::Thinking { .. } => "thinking",
@@ -238,6 +272,7 @@ impl NativeEvent {
                 }
             }
             Self::Step(s) => s.step.message(),
+            Self::Commentary { .. } => "Execution commentary",
             Self::Sources(_) => "Sources found",
             Self::Memories(_) => "Memories used",
             Self::Thinking { .. } => "Thinking",
@@ -254,6 +289,15 @@ impl NativeEvent {
         match self {
             Self::Stage(s) => to_value(s).expect("stage serializes"),
             Self::Step(s) => to_value(s).expect("step serializes"),
+            Self::Commentary {
+                text,
+                source,
+                related_call_id,
+            } => json!({
+                "text": text,
+                "source": source,
+                "related_call_id": related_call_id,
+            }),
             Self::Sources(s) => json!({"sources":s}),
             Self::Memories(m) => json!({"memories":m}),
             Self::Thinking { role, round, text } => json!({"role":role,"round":round,"text":text}),
