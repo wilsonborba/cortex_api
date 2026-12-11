@@ -385,6 +385,10 @@ impl Prism {
         existing_permit: Option<crate::domain::services::balancer::Permit>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
+            let max_ctx = output
+                .local_profile()
+                .map_or(8192, |profile| profile.context_tokens(&self.config))
+                .clamp(1024, 32_768);
             if !self.config.bonsai_enabled
                 || !self.config.prism_url_is_loopback()
                 || !output
@@ -394,7 +398,7 @@ impl Prism {
                 || !input.temperature.is_finite()
                 || input.temperature < 0.0
                 || input.max_tokens == 0
-                || input.context_tokens > 8192
+                || u64::from(input.context_tokens) > max_ctx
                 || input.max_tokens > input.context_tokens
                 || input.allow_tools && !matches!(input.role.as_str(), "answer" | "tool_verify")
             {
@@ -413,7 +417,9 @@ impl Prism {
                 "add_generation_prompt": input.prefix.is_none(),
             });
             if input.allow_tools {
-                body["tools"] = if output.capability_profile().compact_tool_schemas {
+                body["tools"] = if output.capability_profile().compact_tool_schemas
+                    && self.config.bench_ablation.compact_tool_schemas
+                {
                     crate::domain::models::tools::compact_provider_definitions(
                         input.allow_decisions,
                     )

@@ -514,9 +514,12 @@ async fn events(
 struct OutputPatch {
     status: Option<String>,
     thinking: Option<bool>,
+    execution: Option<crate::domain::models::events::ExecutionState>,
+    steer: Option<crate::domain::models::events::SteerCommand>,
 }
 /// `{"status": "cancelled"}` stops the output (10.5). `{"thinking": false}`
-/// ends thinking and goes to the final answer (11).
+/// ends thinking and goes to the final answer (11). `execution` (`paused` |
+/// `running`) and `steer` control mid-execution tool boundaries.
 async fn control(
     State(runtime): State<Arc<ChatRuntime>>,
     UserId(user): UserId,
@@ -525,31 +528,95 @@ async fn control(
     Json(patch): Json<OutputPatch>,
 ) -> Result<Envelope<serde_json::Value>, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
-    let cancel = match (patch.status.as_deref(), patch.thinking) {
-        (Some("cancelled"), None) => true,
-        (None, Some(false)) => false,
+    enum Action {
+        Cancel,
+        StopThinking,
+        ExecutionOrSteer {
+            execution: Option<crate::domain::models::events::ExecutionState>,
+            steer: Option<crate::domain::models::events::SteerCommand>,
+        },
+    }
+    let action = match (
+        patch.status.as_deref(),
+        patch.thinking,
+        patch.execution,
+        patch.steer,
+    ) {
+        (Some("cancelled"), None, None, None) => Action::Cancel,
+        (None, Some(false), None, None) => Action::StopThinking,
+        (None, None, execution, steer) if execution.is_some() || steer.is_some() => {
+            Action::ExecutionOrSteer { execution, steer }
+        }
         _ => return Err(failure(process_numbers::INVALID_DATA)),
     };
-    owned_output(&runtime, &context, &user, session, output)
+    let temporary = owned_output(&runtime, &context, &user, session, output)
         .await
         .map_err(failure)?;
     let control = runtime
         .controls
         .get(output)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let data = json!({"session_id": session, "output_id": output});
-    if cancel {
-        control.request_cancel();
-        runtime
-            .agent_runs
-            .store
-            .cancel_output_actions(&user, session, output, chrono::Utc::now())
-            .await
-            .map_err(|_| failure(process_numbers::REMOTE_CLI_UNAVAILABLE))?;
-        Ok(Envelope::new("Output cancel sent", data))
-    } else {
-        let _ = control.stop_thinking.send(true);
-        Ok(Envelope::new("Thinking stop sent", data))
+    let mut data = json!({"session_id": session, "output_id": output});
+    match action {
+        Action::Cancel => {
+            control.request_cancel();
+            runtime
+                .agent_runs
+                .store
+                .cancel_output_actions(&user, session, output, chrono::Utc::now())
+                .await
+                .map_err(|_| failure(process_numbers::REMOTE_CLI_UNAVAILABLE))?;
+            Ok(Envelope::new("Output cancel sent", data))
+        }
+        Action::StopThinking => {
+            let _ = control.stop_thinking.send(true);
+            Ok(Envelope::new("Thinking stop sent", data))
+        }
+        Action::ExecutionOrSteer { execution, steer } => {
+            if let Some(cmd) = &steer {
+                if !control.push_steer(cmd.clone()) {
+                    return Err(failure(process_numbers::INVALID_DATA));
+                }
+                if !temporary
+                    && let Ok(Some(chat)) = runtime.chats.owned_chat(&user, session).await
+                {
+                    let scope = crate::domain::models::storage::AppUser {
+                        app_id: chat.app_id.clone(),
+                        user_id: user.clone(),
+                    };
+                    let mode_str = match cmd.mode {
+                        crate::domain::models::events::SteerMode::InjectNextStep => {
+                            "inject_next_step"
+                        }
+                        crate::domain::models::events::SteerMode::ReplanAbortPending => {
+                            "replan_abort_pending"
+                        }
+                    };
+                    let audit_text = format!("[steer:{mode_str}] {}", cmd.text.trim());
+                    let _ = runtime
+                        .chats
+                        .record_steer_input(&scope, session, &chat.model_id, &audit_text)
+                        .await;
+                }
+                if matches!(
+                    cmd.mode,
+                    crate::domain::models::events::SteerMode::ReplanAbortPending
+                ) {
+                    let _ = runtime
+                        .agent_runs
+                        .store
+                        .cancel_output_actions(&user, session, output, chrono::Utc::now())
+                        .await;
+                }
+                data["steer_accepted"] = json!(true);
+            }
+            if let Some(state) = execution {
+                control.set_execution_state(state);
+                control.emit_execution_state_commentary(state);
+                data["execution"] = json!(state);
+            }
+            Ok(Envelope::new("Output execution control updated", data))
+        }
     }
 }
 

@@ -69,7 +69,7 @@ mod tests {
         let enabled = ModelsData::from(&config);
         assert_eq!(enabled.models.len(), 3);
         assert_eq!(enabled.default_model_id, "bonsai25-uncensored");
-        assert_eq!(ModelProfile::Bonsai25Official.context_tokens(&config), 8192);
+        assert_eq!(ModelProfile::Bonsai25Official.context_tokens(&config), 16_384);
     }
 }
 
