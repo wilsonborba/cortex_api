@@ -39,6 +39,16 @@ impl History {
     pub fn compactions(&self) -> Option<&crate::dal::local::history_summaries::HistorySummaries> {
         self.compactions.as_ref()
     }
+    pub fn execution_ledgers(
+        &self,
+    ) -> Option<crate::dal::local::execution_ledgers::ExecutionLedgers> {
+        self.compactions.as_ref().map(|compactions| {
+            crate::dal::local::execution_ledgers::ExecutionLedgers {
+                chats: compactions.chats.clone(),
+                documents: compactions.documents.clone(),
+            }
+        })
+    }
     pub async fn recent(
         &self,
         scope: &AppUser,

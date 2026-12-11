@@ -281,6 +281,7 @@ use crate::domain::models::tools::{
 use std::collections::HashMap;
 
 const MAX_COMMAND_DOC_ENTRIES: usize = 64;
+const HIERARCHICAL_TOOL_INDEX: &str = "Tool categories: Workspace Read (view_file, grep_search) | Workspace Edit (replace_file_content) | System Execution (run_command with explicit cwd and argv).";
 
 #[derive(Clone, Default)]
 pub struct CommandDocCache {
@@ -288,12 +289,37 @@ pub struct CommandDocCache {
 }
 
 impl CommandDocCache {
-    pub fn record_failure(&self, program: &str, output: &str) -> Option<String> {
-        let hint = extract_usage_hint(output)?;
-        let key = program.trim().to_ascii_lowercase();
+    fn scope_key(os: &str, userland: &str, program: &str) -> String {
+        let os_k = os.trim().to_ascii_lowercase();
+        let ul_k = userland.trim().to_ascii_lowercase();
+        let prog_k = program.trim().to_ascii_lowercase();
+        if prog_k.is_empty() {
+            String::new()
+        } else {
+            format!("{os_k}:{ul_k}:{prog_k}")
+        }
+    }
+
+    pub fn record_failure_scoped(
+        &self,
+        os: &str,
+        userland: &str,
+        program: &str,
+        output: &str,
+        active_probe: bool,
+    ) -> Option<String> {
+        let hint = extract_usage_hint(output).or_else(|| {
+            if active_probe {
+                os_dialect_usage_hint(os, userland, program).map(str::to_owned)
+            } else {
+                None
+            }
+        })?;
+        let key = Self::scope_key(os, userland, program);
         if !key.is_empty() {
             let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() >= MAX_COMMAND_DOC_ENTRIES && !map.contains_key(&key)
+            if map.len() >= MAX_COMMAND_DOC_ENTRIES
+                && !map.contains_key(&key)
                 && let Some(first) = map.keys().next().cloned()
             {
                 map.remove(&first);
@@ -303,13 +329,40 @@ impl CommandDocCache {
         Some(hint)
     }
 
-    pub fn get(&self, program: &str) -> Option<String> {
-        let key = program.trim().to_ascii_lowercase();
+    pub fn get_scoped(&self, os: &str, userland: &str, program: &str) -> Option<String> {
+        let key = Self::scope_key(os, userland, program);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
+    }
+
+    pub fn record_failure(&self, program: &str, output: &str) -> Option<String> {
+        self.record_failure_scoped("default", "default", program, output, false)
+    }
+
+    pub fn get(&self, program: &str) -> Option<String> {
+        self.get_scoped("default", "default", program)
+    }
+}
+
+fn os_dialect_usage_hint(os: &str, userland: &str, program: &str) -> Option<&'static str> {
+    let os_lower = os.to_ascii_lowercase();
+    let ul_lower = userland.to_ascii_lowercase();
+    let prog = program.trim().to_ascii_lowercase();
+    let is_bsd = os_lower.contains("macos") || os_lower.contains("darwin") || ul_lower.contains("bsd");
+    let is_android = os_lower.contains("android") || ul_lower.contains("toybox") || ul_lower.contains("busybox");
+    match prog.as_str() {
+        "stat" if is_bsd => Some("BSD stat uses -f '%z %HT %N' (not GNU -c)."),
+        "stat" => Some("GNU/Toybox stat uses -c '%s %F %n'."),
+        "du" if is_bsd => Some("BSD du uses -sk or -sh (no -b flag)."),
+        "du" => Some("Use du -sh or du -sb for directory byte totals."),
+        "find" if is_bsd || is_android => Some("Use find <dir> -maxdepth 2 -type f (avoid GNU -printf)."),
+        "find" => Some("Use find <dir> -maxdepth 2 -printf '%y %s %p\\n'."),
+        "df" => Some("Use df -h <path> for filesystem capacity."),
+        "wc" => Some("Use wc -c <file> for exact byte size or wc -l for line count."),
+        _ => None,
     }
 }
 
@@ -480,6 +533,57 @@ fn uploaded_attachment_note_for_failed_call(
         name,
         matched_chunks.join("\n")
     ))
+}
+
+async fn wait_while_paused(
+    exec_rx: &mut watch::Receiver<crate::domain::models::events::ExecutionState>,
+    cancel: &watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> Result<(), DriverError> {
+    loop {
+        if *cancel.borrow() {
+            return Err(DriverError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(DriverError::ToolTurnTimeout);
+        }
+        if *exec_rx.borrow_and_update() == crate::domain::models::events::ExecutionState::Running {
+            return Ok(());
+        }
+        let cancel_rx = cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancelled(cancel_rx.clone()) => return Err(DriverError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(DriverError::ToolTurnTimeout),
+            res = exec_rx.changed() => {
+                if res.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn grounded_proposal_commentary(request: &crate::domain::models::tools::ToolRequest) -> String {
+    let target = crate::domain::models::execution_ledger::summarize_tool_target(request);
+    format!("Running {} on {}.", request.name.as_str(), target)
+}
+
+fn grounded_result_commentary(
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+) -> String {
+    let target = crate::domain::models::execution_ledger::summarize_tool_target(request);
+    if tool_result_failed(output) {
+        format!("Action {} on {} reported an error.", request.name.as_str(), target)
+    } else {
+        format!(
+            "Observed {} result on {} ({} bytes).",
+            request.name.as_str(),
+            target,
+            output.len()
+        )
+    }
 }
 
 fn build_task_state_ledger(
@@ -694,6 +798,12 @@ impl Thinking {
             crate::domain::services::context::system_tokens(cfg, &context.system)
                 .saturating_add(cfg.estimate_fixed_tokens(&format!("\n{instruction}")));
         if will_send_tools {
+            if cfg.bench_ablation.hierarchical_tool_discovery {
+                system.push('\n');
+                system.push_str(HIERARCHICAL_TOOL_INDEX);
+                system_tokens = system_tokens
+                    .saturating_add(cfg.estimate_fixed_tokens(&format!("\n{HIERARCHICAL_TOOL_INDEX}")));
+            }
             system.push('\n');
             system.push_str(&cfg.tool_instruction);
             system_tokens = system_tokens
@@ -706,7 +816,9 @@ impl Thinking {
             .map_or(u64::MAX, |budget| budget.remaining());
         let total_budget = context_tokens.min(remaining);
         let tool_schema_tokens = if will_send_tools {
-            if input.model.capability_profile().compact_tool_schemas {
+            if input.model.capability_profile().compact_tool_schemas
+                && cfg.bench_ablation.compact_tool_schemas
+            {
                 compact_provider_definition_tokens(cfg, input.decision_tool)
             } else {
                 tool_schema_tokens(cfg, input.decision_tool)
@@ -1659,12 +1771,17 @@ impl Thinking {
         let mut verification_boundary: Option<usize> = None;
         let mut verification_denials = 0usize;
         let caps = input.model.capability_profile();
+        let ablation = self.config.bench_ablation;
+        let max_iterations = caps.max_tool_iterations.saturating_add(ablation.max_iterations_boost);
         let mut effective_config = input.model.calibrated_config(&self.config);
         let mut repair_retries_used = 0usize;
         let mut repair_feedback: Option<String> = None;
         let mut doc_hints: Vec<String> = Vec::new();
+        let mut active_steers: Vec<String> = Vec::new();
         let mut suppressed_repeats = 0usize;
         let turn_deadline = tool_control.turn_deadline();
+        let mut execution_rx = tool_control.execution_receiver();
+        let mut abort_rx = tool_control.abort_pending_receiver();
         let verification_reserve = input.budget.as_ref().map_or(0, |budget| {
             input
                 .model
@@ -1672,6 +1789,21 @@ impl Thinking {
                 .min(budget.remaining() / 3)
         });
         loop {
+            wait_while_paused(&mut execution_rx, &cancel, turn_deadline).await?;
+            for cmd in tool_control.drain_steers() {
+                let text = cmd.text.trim().to_owned();
+                if !text.is_empty() {
+                    active_steers.push(text);
+                    if active_steers.len() > 4 {
+                        active_steers.remove(0);
+                    }
+                    events.send(NativeEvent::Commentary {
+                        text: "Applying user steering directive for next step.".into(),
+                        source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                        related_call_id: None,
+                    });
+                }
+            }
             // Leave a bounded portion of the existing high-effort budget for
             // observation-based checking instead of spending it all repeating
             // primary work. No extra allocation or changed account cap.
@@ -1697,7 +1829,7 @@ impl Thinking {
             // of inviting the same action indefinitely. This pass has no tool
             // definitions and cannot authorize or dispatch another operation.
             let iteration_budget_exhausted =
-                exchanges.len() >= caps.max_tool_iterations && verification_boundary.is_none();
+                exchanges.len() >= max_iterations && verification_boundary.is_none();
             let summarize_only = suppressed_repeats >= 2 || iteration_budget_exhausted;
             let mut final_instruction = if summarize_only {
                 format!(
@@ -1745,8 +1877,11 @@ impl Thinking {
                 pass_context.prompt = format!(
                     "{prefix}\nHistorical action observations (no new execution):{evidence}{suffix}"
                 );
-            } else if (!exchanges.is_empty() && caps.requires_explicit_task_state)
+            } else if (!exchanges.is_empty()
+                && caps.requires_explicit_task_state
+                && ablation.task_state_ledger)
                 || repair_feedback.is_some()
+                || !active_steers.is_empty()
             {
                 let suffix = format!("\nQuestion: {}", pass_context.question);
                 let prefix = pass_context
@@ -1754,12 +1889,18 @@ impl Thinking {
                     .strip_suffix(&suffix)
                     .unwrap_or(&pass_context.prompt);
                 let mut injected = String::new();
-                if !exchanges.is_empty() && caps.requires_explicit_task_state {
+                if !exchanges.is_empty()
+                    && caps.requires_explicit_task_state
+                    && ablation.task_state_ledger
+                {
                     injected.push_str(&build_task_state_ledger(
                         &pass_context.question,
                         &exchanges,
                         &doc_hints,
                     ));
+                }
+                if !active_steers.is_empty() {
+                    injected.push_str(&format!("\n[User steer]: {}", active_steers.join(" ; ")));
                 }
                 if let Some(feedback) = repair_feedback.take() {
                     injected.push_str(&feedback);
@@ -1858,7 +1999,11 @@ impl Thinking {
                 }
             };
             let outcome = outcome_res?;
-            if outcome.usage_measured && outcome.usage.input_tokens > 0 && sent_prompt_bytes > 0 {
+            if ablation.measured_bpt_calibration
+                && outcome.usage_measured
+                && outcome.usage.input_tokens > 0
+                && sent_prompt_bytes > 0
+            {
                 let measured_bpt = (sent_prompt_bytes as u64 / outcome.usage.input_tokens).clamp(2, 5);
                 effective_config.token_estimate_bytes_per_token =
                     caps.default_bytes_per_token.max(measured_bpt);
@@ -2013,6 +2158,39 @@ impl Thinking {
                     });
                     continue;
                 }
+                wait_while_paused(&mut execution_rx, &cancel, turn_deadline).await?;
+                let steered_before_dispatch = tool_control.drain_steers();
+                if !steered_before_dispatch.is_empty() {
+                    let mut abort_now = false;
+                    for cmd in steered_before_dispatch {
+                        if matches!(
+                            cmd.mode,
+                            crate::domain::models::events::SteerMode::ReplanAbortPending
+                        ) {
+                            abort_now = true;
+                        }
+                        let text = cmd.text.trim().to_owned();
+                        if !text.is_empty() {
+                            active_steers.push(text);
+                            if active_steers.len() > 4 {
+                                active_steers.remove(0);
+                            }
+                        }
+                    }
+                    if abort_now {
+                        tool_control.clear_abort_pending();
+                        events.send(NativeEvent::Commentary {
+                            text: "Pending tool action superseded by user steering; replanning.".into(),
+                            source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                            related_call_id: Some(request.call_id),
+                        });
+                        exchanges.push(ToolExchange {
+                            request,
+                            output: "Not executed: superseded by user steer (replan_abort_pending). Follow the updated steering instruction.".into(),
+                        });
+                        continue;
+                    }
+                }
                 if !tool_control.set_pending(PendingTool {
                     call_id: request.call_id,
                     name: request.name,
@@ -2021,11 +2199,20 @@ impl Thinking {
                 }) {
                     return Err(DriverError::InvalidInput);
                 }
+                tool_control.update_ledger(|ledger| {
+                    ledger.record_tool_proposal(&request);
+                });
+                events.send(NativeEvent::Commentary {
+                    text: grounded_proposal_commentary(&request),
+                    source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                    related_call_id: Some(request.call_id),
+                });
                 let mut progress = tool_control.progress_receiver();
                 let _ = progress.borrow_and_update();
                 events.send(NativeEvent::ToolCall(request.clone()));
                 let mut idle_deadline =
                     (Instant::now() + Duration::from_secs(120)).min(turn_deadline);
+                let mut superseded_by_steer = false;
                 let received = loop {
                     let now = Instant::now();
                     if now >= turn_deadline {
@@ -2034,9 +2221,19 @@ impl Thinking {
                     if now >= idle_deadline {
                         break Err(DriverError::ToolIdleTimeout);
                     }
+                    if *abort_rx.borrow_and_update() {
+                        superseded_by_steer = true;
+                        break Err(DriverError::Cancelled);
+                    }
                     tokio::select! {
                         biased;
                         _ = cancelled(cancel.clone()) => break Err(DriverError::Cancelled),
+                        _ = abort_rx.changed() => {
+                            if *abort_rx.borrow_and_update() {
+                                superseded_by_steer = true;
+                                break Err(DriverError::Cancelled);
+                            }
+                        }
                         _ = tokio::time::sleep_until(idle_deadline) => {
                             break Err(if idle_deadline >= turn_deadline {
                                 DriverError::ToolTurnTimeout
@@ -2060,6 +2257,28 @@ impl Thinking {
                     }
                 };
                 tool_control.clear_pending(request.call_id);
+                if superseded_by_steer {
+                    tool_control.clear_abort_pending();
+                    for cmd in tool_control.drain_steers() {
+                        let text = cmd.text.trim().to_owned();
+                        if !text.is_empty() {
+                            active_steers.push(text);
+                            if active_steers.len() > 4 {
+                                active_steers.remove(0);
+                            }
+                        }
+                    }
+                    events.send(NativeEvent::Commentary {
+                        text: "Active pending tool aborted by user steer; replanning.".into(),
+                        source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                        related_call_id: Some(request.call_id),
+                    });
+                    exchanges.push(ToolExchange {
+                        request,
+                        output: "Not executed: aborted by user steer (replan_abort_pending). Follow the updated steering instruction.".into(),
+                    });
+                    continue;
+                }
                 let result = received?;
                 if result.call_id != request.call_id || result.name != request.name {
                     return Err(DriverError::InvalidInput);
@@ -2068,14 +2287,28 @@ impl Thinking {
                     ToolResultPayload::Output(mut output) => {
                         if !tool_result_failed(&output) {
                             suppressed_repeats = 0;
-                        } else if let Some(program) = command_program_name(&request)
-                            && let Some(hint) = self.command_docs.record_failure(&program, &output)
-                            && !doc_hints.iter().any(|h| h == &hint)
+                        } else if ablation.command_doc_cache
+                            && let Some(program) = command_program_name(&request)
                         {
-                            if doc_hints.len() >= 2 {
-                                doc_hints.remove(0);
+                            let (exec_os, exec_ul) = tool_control
+                                .snapshot_ledger()
+                                .and_then(|l| l.executor)
+                                .map_or(("default".to_owned(), "default".to_owned()), |e| {
+                                    (e.os, e.userland)
+                                });
+                            if let Some(hint) = self.command_docs.record_failure_scoped(
+                                &exec_os,
+                                &exec_ul,
+                                &program,
+                                &output,
+                                ablation.active_command_probe,
+                            ) && !doc_hints.iter().any(|h| h == &hint)
+                            {
+                                if doc_hints.len() >= 2 {
+                                    doc_hints.remove(0);
+                                }
+                                doc_hints.push(format!("{program}: {hint}"));
                             }
-                            doc_hints.push(format!("{program}: {hint}"));
                         }
                         if let Some(note) = uploaded_attachment_note_for_failed_call(
                             &request,
@@ -2084,6 +2317,14 @@ impl Thinking {
                         ) {
                             output.push_str(&note);
                         }
+                        tool_control.update_ledger(|ledger| {
+                            ledger.record_tool_result(&request, &output);
+                        });
+                        events.send(NativeEvent::Commentary {
+                            text: grounded_result_commentary(&request, &output),
+                            source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                            related_call_id: Some(request.call_id),
+                        });
                         exchanges.push(ToolExchange { request, output })
                     }
                     ToolResultPayload::ContextRequired { context, .. } => {
@@ -5511,5 +5752,163 @@ mod child_budget_tests {
         )
         .expect("run_command missing uploaded attachment note");
         assert!(cmd_note.contains("Secret tag APOLLO-8841 is recorded here."));
+    }
+
+    #[test]
+    fn scoped_command_doc_cache_isolates_os_dialects_and_provides_active_probe() {
+        let cache = CommandDocCache::default();
+        assert!(
+            cache
+                .record_failure_scoped("macos", "bsd", "stat", "exit code: 1", true)
+                .is_some_and(|h| h.contains("-f"))
+        );
+        assert!(
+            cache
+                .record_failure_scoped("linux", "gnu", "stat", "exit code: 1", true)
+                .is_some_and(|h| h.contains("-c"))
+        );
+        assert!(cache.get_scoped("macos", "bsd", "stat").unwrap().contains("-f"));
+        assert!(cache.get_scoped("linux", "gnu", "stat").unwrap().contains("-c"));
+    }
+
+    #[tokio::test]
+    async fn execution_pause_resume_steer_and_grounded_commentary_work_at_tool_boundaries() {
+        use crate::domain::models::events::{ExecutionState, SteerCommand, SteerMode};
+
+        struct SteerThenFinishDriver {
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+        impl ModelDriver for SteerThenFinishDriver {
+            fn call<'a>(
+                &'a self,
+                _model: &'a OutputModel,
+                input: CallInput,
+                _events: mpsc::UnboundedSender<DriverEvent>,
+                _cancel: watch::Receiver<bool>,
+            ) -> crate::domain::models::usage::Pending<'a, Result<CallOutcome, DriverError>> {
+                Box::pin(async move {
+                    let mut calls = self.calls.lock().unwrap();
+                    calls.push(input.prompt.clone());
+                    let idx = calls.len();
+                    drop(calls);
+                    let now = chrono::Utc::now();
+                    let req = if idx == 1 {
+                        Some(
+                            crate::domain::models::tools::ToolRequest::from_provider(
+                                "view_file",
+                                serde_json::json!({"path": "first.txt"}),
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    Ok(CallOutcome {
+                        inspection: None,
+                        text: if idx == 1 {
+                            String::new()
+                        } else {
+                            "Steered completion ok.".into()
+                        },
+                        usage: crate::domain::models::run_record::ModelCall {
+                            provider_cost_nanodollars: None,
+                            images: None,
+                            audio: None,
+                            role: "answer".into(),
+                            model: "bonsai25-uncensored".into(),
+                            input_tokens: 40,
+                            output_tokens: 10,
+                            time_to_first_token_ms: Some(1),
+                            total_ms: 5,
+                            started_at: now,
+                            finished_at: now,
+                        },
+                        usage_measured: true,
+                        error: None,
+                        load_ms: 0,
+                        tokens_per_second: None,
+                        tool_request: req,
+                    })
+                })
+            }
+        }
+
+        let config = Config::default();
+        let driver = Arc::new(SteerThenFinishDriver {
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::Bonsai25Uncensored,
+            false,
+        );
+        let context = AssembledContext {
+            question: "check file".into(),
+            system: String::new(),
+            prompt: "Question: check file".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: None,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx.clone());
+        control.set_execution_state(ExecutionState::Paused);
+        let ctrl_clone = control.clone();
+        let unpause_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(ctrl_clone.push_steer(SteerCommand {
+                text: "Switch focus to second.txt".into(),
+                mode: SteerMode::ReplanAbortPending,
+            }));
+            ctrl_clone.set_execution_state(ExecutionState::Running);
+        });
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let outcome = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        let _ = unpause_task.await;
+        assert_eq!(outcome.text, "Steered completion ok.");
+        let calls = driver.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("[User steer]: Switch focus to second.txt"));
+        drop(calls);
+        drop(events);
+        let mut saw_commentary = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev.event, NativeEvent::Commentary { .. }) {
+                saw_commentary = true;
+            }
+        }
+        let _ = forwarder.await;
+        assert!(saw_commentary);
     }
 }
