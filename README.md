@@ -190,3 +190,27 @@ Trusted callers use the existing authenticated user identity and explicit app sc
 - `DELETE /temporary/files/{file_id}?app_id=annotations` removes a separately uploaded temporary copy. Callers clean only copies they created after chat cleanup; originals and permanent files are untouched. File records have independent expiry and are not removed implicitly with a chat.
 
 These routes return `Cache-Control: no-store`. Reads, completions and deletes do not extend the original temporary TTL (3600 seconds); an accepted next input retains the existing renewal behavior. Persist accepted IDs from the `stage` SSE event with `stage=accept,status=started` before recovery. An interrupted or ambiguous start without those IDs must not be executed automatically again. Existing cancellation remains `PATCH /chats/{session_id}/outputs/{output_id}` with `{"status":"cancelled"}`; terminal conflicts require reading the existing result. Temporary processing does not enter permanent conversation history or global memory, and temporary OpenRouter calls remain explicitly unsupported before generation.
+
+## Saved public work
+
+Permanent chats use the existing history setting to retain redacted public tool
+proposals and observed executor results, including actual diff hunks and command
+output. PostgreSQL migration26 registers `public_work` v1 and stores structural
+references/approval facts; immutable content uses the existing private CouchDB
+payload store. Apply the migration before starting the new writer. Temporary
+chats keep their existing cache-only behavior.
+
+`GET /chats/{session}/outputs/{output}/work?app_id=cortex&after=0&after_actions=0&limit=32`
+is an owner/app-scoped, finite, view-only replay; follow both returned cursors.
+JSON and finite SSE share the sanitized payload and `Cache-Control: no-store`.
+Reading never dispatches tools or attaches an executor. Each serialized page is
+bounded to96KiB; long individual results show explicit UTF-8 omission boundaries.
+Known credentials, sensitive file contents and terminal control strings are
+withheld before storage and replay. Provider reasoning is excluded.
+
+Approval, claim, observed result and delivery acknowledgement are distinct facts.
+Missing duration/results are labeled unavailable. Validated same-owner/app child
+links preserve failed child status and recorded results after executor expiry;
+traversal has depth/count/cycle guards. Legacy links/results are never inferred
+from text or timestamps. Deleting permanent history cascades these references
+and uses the existing durable private-document cleanup queue.
