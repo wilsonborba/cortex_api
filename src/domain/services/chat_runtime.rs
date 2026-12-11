@@ -1769,6 +1769,14 @@ impl StageServices<Turn> for Run {
     }
 }
 impl ChatRuntime {
+    pub fn public_work_store(&self) -> Option<crate::dal::local::public_work::PublicWorkStore> {
+        self.history
+            .compactions()
+            .map(|history| crate::dal::local::public_work::PublicWorkStore {
+                chats: self.chats.clone(),
+                documents: history.documents.clone(),
+            })
+    }
     /// Resolve `continue_from` of a permanent chat input from saved data only
     /// (cortex_api#125). The new input repeats the source question. Thinking
     /// and web search are off: the model continues the saved text.
@@ -1856,6 +1864,9 @@ impl ChatRuntime {
             let live = control.live.clone();
             let acceptance_control = control.clone();
             let journal = runtime.journal.clone();
+            let public_work = runtime.public_work_store();
+            let work_scope = caller.storage_scope();
+            let work_provider = turn.provider_request.clone();
             let deliver = tokio::spawn(async move {
                 let mut ids_rx = ids_rx;
                 let mut ids_open = true;
@@ -1903,13 +1914,82 @@ impl ChatRuntime {
                                 }
                             }
                             let stored = StoredEvent::from(&event);
-                            let persisted = if temporary {
+                            let work_persisted = if !temporary && !work_scope.user_id.is_empty() {
+                                if let (Some(store), NativeEvent::ToolCall(request)) =
+                                    (&public_work, &event.event)
+                                {
+                                    let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
+                                        request,
+                                        work_provider.as_ref().map(|provider| provider.key()),
+                                    );
+                                    store
+                                        .append(
+                                            &work_scope,
+                                            ids.session_id,
+                                            ids.output_id,
+                                            request.call_id,
+                                            "proposal",
+                                            request.name.as_str(),
+                                            &payload,
+                                        )
+                                        .await
+                                        .is_ok()
+                                } else {
+                                    true
+                                }
+                            } else {
                                 true
-                            } else if journal_failed {
+                            };
+                            let mut persisted = if temporary {
+                                true
+                            } else if journal_failed || !work_persisted {
                                 false
                             } else {
                                 journal.append(ids.output_id, &stored).await.is_ok()
                             };
+                            if persisted && !temporary && !work_scope.user_id.is_empty() {
+                                let receipt = match &event.event {
+                                    NativeEvent::ToolResultAccepted { call_id, name, .. } => {
+                                        Some((
+                                            *call_id,
+                                            name,
+                                            "delivery",
+                                            "Result receipt accepted by output",
+                                            "An executor result receipt was recorded for this output. This does not independently verify OS success or model continuation.",
+                                        ))
+                                    }
+                                    NativeEvent::ToolContextAccepted { call_id, name, .. } => {
+                                        Some((
+                                            *call_id,
+                                            name,
+                                            "deferred",
+                                            "Workspace context receipt",
+                                            "Workspace context was refreshed; this is not evidence that the proposed operation ran.",
+                                        ))
+                                    }
+                                    _ => None,
+                                };
+                                if let (Some(store), Some((call, name, kind, summary, details))) =
+                                    (&public_work, receipt)
+                                {
+                                    let payload =
+                                        crate::domain::models::public_work::PublicWorkPayload::new(
+                                            summary, details, None,
+                                        );
+                                    persisted = store
+                                        .append(
+                                            &work_scope,
+                                            ids.session_id,
+                                            ids.output_id,
+                                            call,
+                                            kind,
+                                            name.as_str(),
+                                            &payload,
+                                        )
+                                        .await
+                                        .is_ok();
+                                }
+                            }
                             if !persisted {
                                 journal_failed = true;
                                 if is_marker {

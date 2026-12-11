@@ -53,3 +53,4 @@ pub mod settings;
 pub mod provider;
 
 pub mod command_safety;
+pub mod public_work;
