@@ -39,6 +39,10 @@ pub enum StepName {
     HistoryCompacting,
     #[serde(rename = "context.reduced")]
     ContextReduced,
+    #[serde(rename = "tool.evidence.check")]
+    ToolEvidenceCheck,
+    #[serde(rename = "tool.verification.restricted")]
+    ToolVerificationRestricted,
     #[serde(rename = "tool.repeat.blocked")]
     ToolRepeatBlocked,
     #[serde(rename = "tool.parallel.deferred")]
@@ -67,6 +71,8 @@ impl StepName {
             Self::HistoryCompacting => "Summarizing earlier conversation",
             Self::ContextBudget => "Context fits the model budget",
             Self::ContextReduced => "Some earlier context did not fit; see context details",
+            Self::ToolVerificationRestricted => "Verification action was not dispatched",
+            Self::ToolEvidenceCheck => "Checking the answer against completed action results",
             Self::ToolRepeatBlocked => "Repeated action was not dispatched",
             Self::ToolParallelDeferred => "Additional parallel requests were deferred",
             Self::ThinkingStep => "Thinking step",
@@ -161,6 +167,8 @@ pub enum CallStreamRole {
     /// Internal generated context; never a public token/thinking stream.
     Context,
     Answer,
+    /// Prospective public answer, held until tool evidence verification completes.
+    Draft,
     Thinking {
         role: ThinkingRole,
         round: u8,
