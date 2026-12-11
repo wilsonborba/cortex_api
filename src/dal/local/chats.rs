@@ -209,6 +209,22 @@ impl Chats {
                 .await?,
         )
     }
+    pub async fn mark_remote_shared(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET remote_shared_at = COALESCE(remote_shared_at, $4) WHERE session_id=$1 AND app_id=$2 AND user_id=$3")
+            .bind(session)
+            .bind(&scope.app_id)
+            .bind(&scope.user_id)
+            .bind(at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_chats(
         &self,
         user: &str,

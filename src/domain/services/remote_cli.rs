@@ -2203,6 +2203,75 @@ impl RemoteCliService {
         Ok(ev)
     }
 
+    /// Server-side turn lifecycle bridge for Section 27: publishes a durable
+    /// `turn_lifecycle` progress event to phone-controlled sessions bound to
+    /// `chat_session_id` without modifying CLI online presence.
+    pub async fn publish_turn_lifecycle(
+        &self,
+        caller: &str,
+        chat_session_id: Uuid,
+        status: &str,
+        output_id: Option<Uuid>,
+        error_number: Option<u16>,
+        now_ms: u64,
+    ) {
+        if caller.trim().is_empty() {
+            return;
+        }
+        let Ok(sessions) = self
+            .store
+            .list_sessions(caller, now_ms, self.session_ttl_ms)
+            .await
+        else {
+            return;
+        };
+        let target = chat_session_id.to_string();
+        for rec in sessions
+            .into_iter()
+            .filter(|rec| rec.phone_control && rec.chat_session_id.as_deref() == Some(target.as_str()))
+        {
+            let message = match error_number {
+                Some(code) => format!("Turn {status} (error {code})"),
+                None => format!("Turn {status}"),
+            };
+            let (kind, mut payload) = match status {
+                "done" | "failed" | "cancelled" => (
+                    RemoteEventKind::TurnEnd,
+                    serde_json::json!({
+                        "status": status,
+                        "message": message,
+                    }),
+                ),
+                _ => (
+                    RemoteEventKind::Progress,
+                    serde_json::json!({
+                        "stage": "turn_lifecycle",
+                        "status": status,
+                        "message": message,
+                    }),
+                ),
+            };
+            if let Some(oid) = output_id {
+                payload["turn_id"] = serde_json::json!(oid.to_string());
+            }
+            if let Ok(ev) = self
+                .store
+                .post_cli_event(
+                    &rec.session_id,
+                    caller,
+                    kind,
+                    &payload,
+                    None,
+                    now_ms,
+                    self.session_ttl_ms,
+                )
+                .await
+            {
+                self.notify_ctrl(&rec.session_id, ev.id).await;
+            }
+        }
+    }
+
     pub async fn expire_pending_commands(&self, now_ms: u64) -> Result<usize, RemoteCliError> {
         let touched = self.store.expire_pending_commands(now_ms).await?;
         let count = touched.len();
