@@ -159,7 +159,7 @@ impl ModelProfile {
                 default_bytes_per_token: 3,
                 supports_native_tools: true,
                 parallel_tool_calls: false,
-                max_tool_iterations: 6,
+                max_tool_iterations: 8,
                 max_repair_retries_per_turn: 2,
                 compact_tool_schemas: true,
                 requires_explicit_task_state: true,
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(caps.context_tokens, 16_384);
         assert_eq!(caps.max_output_tokens, 2048);
         assert_eq!(caps.default_bytes_per_token, 3);
-        assert_eq!(caps.max_tool_iterations, 6);
+        assert_eq!(caps.max_tool_iterations, 8);
         assert_eq!(caps.max_repair_retries_per_turn, 2);
         assert!(caps.compact_tool_schemas);
         assert!(caps.requires_explicit_task_state);
