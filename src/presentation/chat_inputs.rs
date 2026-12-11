@@ -34,6 +34,10 @@ pub fn router(runtime: Arc<ChatRuntime>) -> Router {
         .route("/chats", post(create))
         .route("/chats/{session_id}/inputs", post(next))
         .route(
+            "/chats/{session_id}/outputs/{output_id}/work",
+            get(super::public_work::get),
+        )
+        .route(
             "/chats/{session_id}/outputs/{output_id}/events",
             get(events),
         )
@@ -607,6 +611,43 @@ async fn tool_result(
         ToolResultValue::Output(value) => {
             if value.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
                 return Err(failure(process_numbers::INVALID_DATA));
+            }
+            if !temporary {
+                let chat = runtime
+                    .chats
+                    .owned_chat(&user, session)
+                    .await
+                    .map_err(|_| failure(process_numbers::HISTORY_FAILED))?
+                    .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_FOUND))?;
+                if let Some(store) = runtime.public_work_store() {
+                    let provider = control.provider_request();
+                    let request = crate::domain::models::tools::ToolRequest {
+                        call_id: pending.call_id,
+                        name: pending.name,
+                        arguments: pending.arguments.clone(),
+                        reason: None,
+                    };
+                    let payload = crate::domain::models::public_work::PublicWorkPayload::observed(
+                        &request,
+                        &value.output,
+                        provider.as_ref().map(|provider| provider.key()),
+                    );
+                    store
+                        .append(
+                            &crate::domain::models::storage::AppUser {
+                                app_id: chat.app_id,
+                                user_id: user.clone(),
+                            },
+                            session,
+                            output,
+                            body.call_id,
+                            "observed",
+                            body.name.as_str(),
+                            &payload,
+                        )
+                        .await
+                        .map_err(|_| failure(process_numbers::EVENT_JOURNAL_UNAVAILABLE))?;
+                }
             }
             (
                 crate::domain::models::tools::ToolResult::output(

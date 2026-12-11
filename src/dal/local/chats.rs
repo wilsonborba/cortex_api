@@ -236,7 +236,10 @@ impl Chats {
                 SELECT $1::uuid AS session_id
                 UNION
                 SELECT ch.child_chat_session_id
-                FROM remote_cli_children ch
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
                 JOIN tree t ON ch.parent_chat_session_id = t.session_id
                 WHERE ch.child_chat_session_id IS NOT NULL
             )
@@ -269,7 +272,10 @@ impl Chats {
                 SELECT $1::uuid AS session_id
                 UNION
                 SELECT ch.child_chat_session_id
-                FROM remote_cli_children ch
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
                 JOIN tree t ON ch.parent_chat_session_id = t.session_id
                 WHERE ch.child_chat_session_id IS NOT NULL
             )
@@ -524,7 +530,10 @@ impl Chats {
                 SELECT $1::uuid AS session_id
                 UNION
                 SELECT ch.child_chat_session_id
-                FROM remote_cli_children ch
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
                 JOIN tree t ON ch.parent_chat_session_id = t.session_id
                 WHERE ch.child_chat_session_id IS NOT NULL
             )
