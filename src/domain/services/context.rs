@@ -148,6 +148,9 @@ pub struct ContextCoverage {
     pub history_summary_available: u64,
     pub history_summarized: u64,
     pub history_summary_partial: bool,
+    pub current_attachments_available: usize,
+    pub current_attachments_included: usize,
+    pub current_attachment_bytes_omitted: usize,
     pub source_records_available: usize,
     pub source_records_included: usize,
     pub source_bytes_available: usize,
@@ -182,7 +185,9 @@ impl ContextCoverage {
         self.history_continuation_boundary = continuation;
     }
     pub fn reduced(&self) -> bool {
-        self.history_summary_available > 0
+        self.current_attachments_included < self.current_attachments_available
+            || self.current_attachment_bytes_omitted > 0
+            || self.history_summary_available > 0
             || self.history_older_omitted > 0
             || self.history_bytes_included < self.history_bytes_fetched
             || self.source_bytes_included < self.source_bytes_available
@@ -198,6 +203,7 @@ pub fn assemble_with_coverage(
     let sources = input
         .files
         .iter()
+        .chain(&input.current_attachments)
         .chain(&input.memories)
         .chain(&input.web)
         .chain(&input.named_personas)
@@ -218,6 +224,7 @@ pub fn assemble_with_coverage(
         .as_ref()
         .map_or(0, |source| source.text.len());
     let model_context_tokens = input.context_tokens.unwrap_or(config.model_context_tokens);
+    let selected_attachments = input.current_attachments.clone();
     let context = assemble(config, input)?;
     let source_records_included = (context.texts.len() + context.system_personas.len())
         .saturating_sub(usize::from(context.workspace_context.is_some()));
@@ -245,6 +252,28 @@ pub fn assemble_with_coverage(
         history_summary_available: 0,
         history_summarized: 0,
         history_summary_partial: false,
+        current_attachments_available: selected_attachments.len(),
+        current_attachments_included: selected_attachments
+            .iter()
+            .filter(|source| {
+                context
+                    .texts
+                    .iter()
+                    .any(|kept| kept.source == source.source)
+            })
+            .count(),
+        current_attachment_bytes_omitted: selected_attachments
+            .iter()
+            .map(|source| {
+                source.text.len().saturating_sub(
+                    context
+                        .texts
+                        .iter()
+                        .find(|kept| kept.source == source.source)
+                        .map_or(0, |kept| kept.text.len()),
+                )
+            })
+            .sum(),
         source_records_available,
         source_records_included,
         source_bytes_available,
@@ -276,33 +305,87 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
         input.thinking,
         input.call_tokens,
     );
+    let rendered_tokens =
+        |personas: &[ContextText], history: &[Exchange], texts: &[ContextText]| {
+            let mut complete_texts =
+                Vec::with_capacity(texts.len() + usize::from(has_workspace_context));
+            if let Some(workspace) = &workspace_context {
+                complete_texts.push(workspace.clone());
+            }
+            complete_texts.extend_from_slice(texts);
+            render(
+                config,
+                &input.question,
+                personas,
+                history,
+                &complete_texts,
+                has_workspace_context,
+            )
+            .2
+        };
     let fits = |personas: &[ContextText], history: &[Exchange], texts: &[ContextText]| {
-        let mut complete_texts =
-            Vec::with_capacity(texts.len() + usize::from(has_workspace_context));
-        if let Some(workspace) = &workspace_context {
-            complete_texts.push(workspace.clone());
-        }
-        complete_texts.extend_from_slice(texts);
-        render(
-            config,
-            &input.question,
-            personas,
-            history,
-            &complete_texts,
-            has_workspace_context,
-        )
-        .2 <= available
+        rendered_tokens(personas, history, texts) <= available
     };
     // Required workspace context is reserved with the question before optional sources.
     if !fits(&[], &[], &[]) {
         return Err(InputTooLarge);
+    }
+    let mut current_texts = Vec::new();
+    let count = input.current_attachments.len();
+    for (index, source) in input.current_attachments.into_iter().enumerate() {
+        let before = rendered_tokens(&[], &[], &current_texts);
+        let share = available.saturating_sub(before) / (count - index) as u64;
+        let original = source.text.clone();
+        let mut candidate = source.clone();
+        let fits_share = |text: &ContextText| {
+            let mut proposed = current_texts.clone();
+            proposed.push(text.clone());
+            let tokens = rendered_tokens(&[], &[], &proposed);
+            tokens <= available && tokens.saturating_sub(before) <= share
+        };
+        if !fits_share(&candidate) {
+            let boundaries = original
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(original.len()))
+                .collect::<Vec<_>>();
+            let (mut low, mut high) = (0, boundaries.len());
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                let end = boundaries[mid];
+                candidate.text = original[..end].into();
+                candidate.label = format!(
+                    "{} [partial; omitted UTF-8 bytes {}..{}]",
+                    source.label,
+                    end,
+                    original.len()
+                );
+                if fits_share(&candidate) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            if low == 0 {
+                continue;
+            }
+            let end = boundaries[low];
+            candidate.text = original[..end].into();
+            candidate.label = format!(
+                "{} [partial; omitted UTF-8 bytes {}..{}]",
+                source.label,
+                end,
+                original.len()
+            );
+        }
+        current_texts.push(candidate);
     }
     let mut system_personas = vec![];
     for persona in input.self_persona.into_iter().chain(input.bot_persona) {
         add_trimmed(&mut system_personas, persona, |p| {
             config.estimate_tokens(&encode(config.context_format, p))
                 <= config.persona_context_tokens
-                && fits(p, &[], &[])
+                && fits(p, &[], &current_texts)
         });
     }
     let mut history = vec![];
@@ -312,15 +395,16 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
             .iter()
             .map(|e| config.estimate_tokens(&format!("Input: {}\nAnswer: {}\n", e.input, e.output)))
             .sum();
-        if history_tokens > config.history_context_tokens || !fits(&system_personas, &history, &[])
+        if history_tokens > config.history_context_tokens
+            || !fits(&system_personas, &history, &current_texts)
         {
             history.pop();
             break;
         }
     }
-    let mut texts = vec![];
+    let mut texts = current_texts;
     let mut pages = HashMap::<String, usize>::new();
-    let mut chunks = 0;
+    let mut chunks = texts.len();
     if let Some(workspace) = &workspace_context {
         pages.insert(
             workspace
@@ -329,7 +413,7 @@ pub fn assemble(config: &Config, input: ContextInput) -> Result<AssembledContext
                 .unwrap_or_else(|| workspace.label.clone()),
             1,
         );
-        chunks = 1;
+        chunks += 1;
     }
     // Web texts keep up to half of the chunk slots, so the files of earlier
     // turns cannot push every page this turn read out of the context.
@@ -490,6 +574,119 @@ mod workspace_context_tests {
     /// cortex_api#159: a short question opens and closes the prompt; a long
     /// one (a paste) is sent once. Cortex's own instructions use the
     /// fixed-text rate; a persona after them keeps the safe rate.
+    #[test]
+    fn current_attachments_keep_exact_sources_ahead_of_matching_history_and_digests() {
+        let config = Config {
+            context_format: crate::core::config::ContextFormat::Plain,
+            context_chunk_count: 3,
+            answer_token_reserve: 128,
+            history_context_tokens: 4096,
+            ..Config::default()
+        };
+        let current = vec![
+            ContextText {
+                label: "Current attachment: opaque.doc".into(),
+                source: Some("current-doc#chunk=1".into()),
+                text: "A completely unrelated exact sentence from the chosen document.".into(),
+            },
+            ContextText {
+                label: "Current attachment: opaque.csv".into(),
+                source: Some("current-csv#chunk=1".into()),
+                text: "item,units\na,13\nb,23\n".into(),
+            },
+        ];
+        let old = ContextText {
+            label: "Earlier attachment: old.txt".into(),
+            source: Some("old#chunk=1".into()),
+            text: "quote document sentence CSV units total old answer 999".repeat(100),
+        };
+        let (context, coverage) = assemble_with_coverage(
+            &config,
+            ContextInput {
+                context_tokens: Some(1600),
+                question: "Quote the chosen document sentence and calculate its CSV units total"
+                    .into(),
+                history: vec![Exchange {
+                    input: "Earlier quote document sentence CSV units total".repeat(100),
+                    output: "Old answer999".repeat(100),
+                }],
+                current_attachments: current.clone(),
+                files: vec![old],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for source in &current {
+            assert!(context.texts.contains(source));
+            assert!(context.prompt.contains(&source.text));
+            assert!(context.prompt.contains(source.source.as_ref().unwrap()));
+        }
+        assert_eq!(coverage.current_attachments_available, 2);
+        assert_eq!(coverage.current_attachments_included, 2);
+        assert_eq!(coverage.current_attachment_bytes_omitted, 0);
+        assert!(context.estimated_input_tokens + context.reserved_output_tokens <= 1600);
+    }
+    #[test]
+    fn current_attachments_share_tight_budget_and_surface_utf8_omissions() {
+        let config = Config {
+            context_format: crate::core::config::ContextFormat::Plain,
+            answer_token_reserve: 64,
+            ..Config::default()
+        };
+        let current = (0..2)
+            .map(|i| ContextText {
+                label: format!("Current attachment: chosen-{i}"),
+                source: Some(format!("chosen-{i}#chunk=1")),
+                text: "visible ไทย source data ".repeat(200),
+            })
+            .collect::<Vec<_>>();
+        let (context, coverage) = assemble_with_coverage(
+            &config,
+            ContextInput {
+                context_tokens: Some(900),
+                question: "Compare these sources".into(),
+                current_attachments: current,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(coverage.current_attachments_included, 2);
+        assert!(coverage.current_attachment_bytes_omitted > 0);
+        assert!(coverage.reduced());
+        assert!(
+            context
+                .texts
+                .iter()
+                .all(|s| s.label.contains("omitted UTF-8 bytes"))
+        );
+        assert!(context.estimated_input_tokens + context.reserved_output_tokens <= 900);
+        assert!(context.texts.iter().all(|s| !s.text.is_empty()));
+    }
+    #[test]
+    fn followup_without_new_attachments_retains_earlier_files_and_history() {
+        let config = Config::default();
+        let original = ContextText {
+            label: "Earlier attachment: original.doc".into(),
+            source: Some("old#chunk=1".into()),
+            text: "Preserved original source".into(),
+        };
+        let context = assemble(
+            &config,
+            ContextInput {
+                question: "What did that document say?".into(),
+                files: vec![original.clone()],
+                history: vec![Exchange {
+                    input: "Original attachment question".into(),
+                    output: "Original reply".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(context.texts.contains(&original));
+        assert!(context.prompt.contains("Original attachment question"));
+        assert_eq!(context.history.len(), 1);
+    }
     #[test]
     fn a_long_question_is_sent_once_and_personas_keep_the_safe_rate() {
         let config = Config::default();
