@@ -325,7 +325,9 @@ fn request_body(output: &OutputModel, input: &CallInput) -> Result<Value, Driver
     if input.max_tokens == 0
         || u64::from(input.max_tokens) > selection.model.max_output_tokens
         || u64::from(input.context_tokens) > selection.model.context_tokens
-        || input.allow_tools && (!selection.model.supports_tools() || input.role != "answer")
+        || input.allow_tools
+            && (!selection.model.supports_tools()
+                || !matches!(input.role.as_str(), "answer" | "tool_verify"))
         || !input.images.is_empty() && !selection.model.supports_images()
     {
         tracing::warn!(role=%input.role,max_tokens=input.max_tokens,model_max=selection.model.max_output_tokens,context_tokens=input.context_tokens,model_context=selection.model.context_tokens,tools=input.allow_tools,images=input.images.len(),"OpenRouter request exceeds selected capabilities");
@@ -939,6 +941,10 @@ mod tests {
         let mut tools = input();
         tools.allow_tools = true;
         let supported = request_body(&model(true, false), &tools).unwrap();
+        let mut verify_tools = tools.clone();
+        verify_tools.role = "tool_verify".into();
+        let verify_body = request_body(&model(true, false), &verify_tools).unwrap();
+        assert!(verify_body.get("tools").is_some());
         assert!(supported.get("parallel_tool_calls").is_none());
         assert!(supported.get("stream_options").is_none());
         assert!(matches!(
