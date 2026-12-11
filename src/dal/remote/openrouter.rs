@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 
 const ORIGIN: &str = "https://openrouter.ai/api/v1";
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 65536;
 type CatalogCache = Option<(Instant, Arc<Vec<Value>>)>;
 static CATALOG: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
 
@@ -236,6 +237,34 @@ fn authorize(
 fn protocol() -> DriverError {
     DriverError::Provider(ProviderFailure::Protocol)
 }
+fn failure_from_error_value(status: u16, error: Option<&Value>) -> ProviderFailure {
+    if status == 402 {
+        if let Some(metadata) = error.and_then(|err| err.get("metadata")) {
+            if metadata.get("reason").and_then(Value::as_str)
+                == Some("in_flight_budget_exhausted")
+                || metadata.get("limit_source").and_then(Value::as_str)
+                    == Some("openrouter_in_flight_budget")
+            {
+                return ProviderFailure::RateLimited;
+            }
+        }
+    }
+    ProviderFailure::from_status(status)
+}
+async fn read_bounded_error_body(response: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else {
+            return None;
+        };
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
         if *cancel.borrow() {
@@ -296,7 +325,9 @@ fn request_body(output: &OutputModel, input: &CallInput) -> Result<Value, Driver
     if input.max_tokens == 0
         || u64::from(input.max_tokens) > selection.model.max_output_tokens
         || u64::from(input.context_tokens) > selection.model.context_tokens
-        || input.allow_tools && (!selection.model.supports_tools() || input.role != "answer")
+        || input.allow_tools
+            && (!selection.model.supports_tools()
+                || !matches!(input.role.as_str(), "answer" | "tool_verify"))
         || !input.images.is_empty() && !selection.model.supports_images()
     {
         tracing::warn!(role=%input.role,max_tokens=input.max_tokens,model_max=selection.model.max_output_tokens,context_tokens=input.context_tokens,model_context=selection.model.context_tokens,tools=input.allow_tools,images=input.images.len(),"OpenRouter request exceeds selected capabilities");
@@ -363,7 +394,7 @@ impl StreamState {
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(502);
-            self.failure = Some(ProviderFailure::from_status(status));
+            self.failure = Some(failure_from_error_value(status, Some(error)));
             self.finished = true;
         }
         if let Some(usage) = frame.get("usage") {
@@ -506,10 +537,18 @@ async fn call_endpoint(
     let response = tokio::select! { biased; _ = cancelled(&mut cancel) => return Err(DriverError::Cancelled),
     response = authorize(client()?.post(endpoint).json(&body), selection.request.key())?.send() => response.map_err(|_| DriverError::Provider(ProviderFailure::Unavailable))?, };
     if !response.status().is_success() {
-        tracing::warn!(status=response.status().as_u16(), role=%input.role, model=%output.model_id(), "OpenRouter rejected the model request");
-        return Err(DriverError::Provider(ProviderFailure::from_status(
-            response.status().as_u16(),
-        )));
+        let status = response.status().as_u16();
+        let failure = if status == 402 {
+            let body = read_bounded_error_body(response, MAX_ERROR_BODY_BYTES).await;
+            let parsed = body
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+            failure_from_error_value(status, parsed.as_ref().and_then(|value| value.get("error")))
+        } else {
+            ProviderFailure::from_status(status)
+        };
+        tracing::warn!(status, role=%input.role, model=%output.model_id(), "OpenRouter rejected the model request");
+        return Err(DriverError::Provider(failure));
     }
     if response
         .headers()
@@ -763,6 +802,69 @@ mod tests {
             tool_history: vec![],
         }
     }
+    #[test]
+    fn provider_wire_keeps_current_source_ids_exact_doc_and_csv_under_history_pressure() {
+        use crate::domain::models::context::{ContextInput, ContextText, Exchange};
+        for limit in [1600, 800] {
+            for format in [
+                crate::core::config::ContextFormat::Plain,
+                crate::core::config::ContextFormat::Json,
+                crate::core::config::ContextFormat::Toon,
+            ] {
+                let config = Config {
+                    context_format: format,
+                    model_context_tokens: limit,
+                    answer_token_reserve: 64,
+                    history_context_tokens: 4096,
+                    ..Config::default()
+                };
+                let sentence = "This is a simple file created with Word 97-SR2.";
+                let csv = "batch,units\nOriole,7\nHeron,11\n";
+                let assembled = crate::domain::services::context::assemble(
+                    &config,
+                    ContextInput {
+                        context_tokens: Some(limit),
+                        question: "Quote the selected DOC and add units from the selected CSV"
+                            .into(),
+                        current_attachments: vec![
+                            ContextText {
+                                label: "Current attachment: original.doc".into(),
+                                source: Some("owned-doc-id#chunk=1".into()),
+                                text: sentence.into(),
+                            },
+                            ContextText {
+                                label: "Current attachment: selected.csv".into(),
+                                source: Some("owned-csv-id#chunk=1".into()),
+                                text: csv.into(),
+                            },
+                        ],
+                        history: vec![Exchange {
+                            input: "Quote selected DOC CSV units".repeat(300),
+                            output: "Unrelated historical invoice999".repeat(300),
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut call = input();
+                call.prompt = assembled.prompt;
+                call.system = assembled.system;
+                call.context_tokens = limit as u32;
+                let wire = messages(&model(false, false), &call).unwrap();
+                let forwarded = wire[1]["content"].as_str().unwrap();
+                assert!(forwarded.contains(sentence));
+                assert!(
+                    forwarded.contains("owned-doc-id#chunk=1")
+                        && forwarded.contains("owned-csv-id#chunk=1")
+                );
+                // JSON/TOON escaping is data encoding; decode source payload from
+                // the exact assembled DTO to verify every CSV byte is retained.
+                assert!(call.prompt.contains("Oriole,7") && call.prompt.contains("Heron,11"));
+                assert!(call.prompt.contains("Current attachment"));
+                assert!(!forwarded.contains("Unrelated historical invoice999"));
+            }
+        }
+    }
     async fn mock(status: u16, body: String) -> (String, tokio::task::JoinHandle<(String, Value)>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -795,7 +897,9 @@ mod tests {
             let value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
             socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
             for chunk in body.as_bytes().chunks(13) {
-                socket.write_all(chunk).await.unwrap();
+                if socket.write_all(chunk).await.is_err() {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
             (headers, value)
@@ -815,6 +919,7 @@ mod tests {
         assert_eq!(selection.model.max_output_tokens, 1024);
         assert_eq!(selection.model.provider_max_output_tokens, Some(32768));
         let body = request_body(&output, &input()).unwrap();
+        assert_eq!(body["max_tokens"], input().max_tokens);
         assert!(body.get("tools").is_none());
         assert_eq!(body["reasoning"]["exclude"], true);
         assert!(!body.to_string().contains(selection.request.key()));
@@ -836,6 +941,10 @@ mod tests {
         let mut tools = input();
         tools.allow_tools = true;
         let supported = request_body(&model(true, false), &tools).unwrap();
+        let mut verify_tools = tools.clone();
+        verify_tools.role = "tool_verify".into();
+        let verify_body = request_body(&model(true, false), &verify_tools).unwrap();
+        assert!(verify_body.get("tools").is_some());
         assert!(supported.get("parallel_tool_calls").is_none());
         assert!(supported.get("stream_options").is_none());
         assert!(matches!(
@@ -963,6 +1072,136 @@ mod tests {
                 DriverError::Provider(ProviderFailure::from_status(status))
             );
             assert!(!format!("{error:?}").contains("synthetic-key"));
+            assert!(
+                std::iter::from_fn(|| receiver.try_recv().ok())
+                    .all(|event| !matches!(event, DriverEvent::Token { .. }))
+            );
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn http_402_distinguishes_in_flight_budget_from_credit_exhaustion_without_leaking() {
+        let cases = [
+            (
+                json!({
+                    "error": {
+                        "code": 402,
+                        "message": "SECRET-UPSTREAM-INFLIGHT-TEXT",
+                        "metadata": {
+                            "reason": "in_flight_budget_exhausted",
+                            "limit_source": "openrouter_in_flight_budget"
+                        }
+                    }
+                })
+                .to_string(),
+                ProviderFailure::RateLimited,
+            ),
+            (
+                json!({
+                    "error": {
+                        "code": 402,
+                        "message": "SECRET-UPSTREAM-LIMIT-SOURCE-ONLY",
+                        "metadata": {
+                            "limit_source": "openrouter_in_flight_budget"
+                        }
+                    }
+                })
+                .to_string(),
+                ProviderFailure::RateLimited,
+            ),
+            (
+                json!({
+                    "error": {
+                        "code": 402,
+                        "message": "SECRET-UPSTREAM-CREDITS-TEXT",
+                        "metadata": {
+                            "limit_source": "openrouter_credits"
+                        }
+                    }
+                })
+                .to_string(),
+                ProviderFailure::InsufficientCredits,
+            ),
+            (
+                "SECRET-UPSTREAM-NON-JSON-402".to_string(),
+                ProviderFailure::InsufficientCredits,
+            ),
+            (
+                "x".repeat(MAX_ERROR_BODY_BYTES + 128),
+                ProviderFailure::InsufficientCredits,
+            ),
+        ];
+        for (body, expected) in cases {
+            let (endpoint, server) = mock(402, body).await;
+            let (events, mut receiver) = mpsc::unbounded_channel();
+            let (_cancel, cancel) = watch::channel(false);
+            let error = call_endpoint(
+                &model(false, false),
+                input(),
+                events,
+                cancel,
+                &Scheduler::new(Arc::new(Ledger)),
+                &endpoint,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error, DriverError::Provider(expected));
+            assert!(!format!("{error:?}").contains("SECRET-UPSTREAM"));
+            assert!(
+                std::iter::from_fn(|| receiver.try_recv().ok())
+                    .all(|event| !matches!(event, DriverEvent::Token { .. }))
+            );
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn sse_402_error_frame_distinguishes_in_flight_budget_from_credits_without_leaking() {
+        let cases = [
+            (
+                json!({
+                    "error": {
+                        "code": 402,
+                        "message": "SECRET-SSE-INFLIGHT",
+                        "metadata": {
+                            "reason": "in_flight_budget_exhausted",
+                            "limit_source": "openrouter_in_flight_budget"
+                        }
+                    }
+                }),
+                ProviderFailure::RateLimited,
+            ),
+            (
+                json!({
+                    "error": {
+                        "code": 402,
+                        "message": "SECRET-SSE-CREDITS",
+                        "metadata": {
+                            "limit_source": "openrouter_credits"
+                        }
+                    }
+                }),
+                ProviderFailure::InsufficientCredits,
+            ),
+        ];
+        for (frame, expected) in cases {
+            let body = format!("data: {frame}\n\ndata: [DONE]\n\n");
+            let (endpoint, server) = mock(200, body).await;
+            let (events, mut receiver) = mpsc::unbounded_channel();
+            let (_cancel, cancel) = watch::channel(false);
+            let error = call_endpoint(
+                &model(false, false),
+                input(),
+                events,
+                cancel,
+                &Scheduler::new(Arc::new(Ledger)),
+                &endpoint,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error, DriverError::Provider(expected));
+            assert!(!format!("{error:?}").contains("SECRET-SSE"));
             assert!(
                 std::iter::from_fn(|| receiver.try_recv().ok())
                     .all(|event| !matches!(event, DriverEvent::Token { .. }))

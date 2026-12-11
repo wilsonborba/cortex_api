@@ -3198,7 +3198,14 @@ async fn live_loopback_staging_model_harness() {
         .await
         .unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
+    let qa_prism_url = std::env::var("CORTEX_STAGING_PRISM_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:29100".into());
+    assert!(
+        ["http://127.0.0.1:29100", "http://127.0.0.1:18005"].contains(&qa_prism_url.as_str()),
+        "only explicit loopback QA inference endpoints are permitted"
+    );
     let config = Config {
+        prism_url: qa_prism_url.clone(),
         hippocampus_url: "http://127.0.0.1:1".into(),
         bonsai_enabled: true,
         prism_server_path: "/opt/prism/current/llama-server".into(),
@@ -3220,6 +3227,7 @@ async fn live_loopback_staging_model_harness() {
     // stops, reconfigures or claims ownership of the shared model service.
     struct BorrowedRuntime {
         client: reqwest::Client,
+        base: String,
     }
     impl BorrowedRuntime {
         async fn ready(
@@ -3228,7 +3236,7 @@ async fn live_loopback_staging_model_harness() {
         ) -> Result<bool, DriverError> {
             let response = self
                 .client
-                .get("http://127.0.0.1:29100/v1/models")
+                .get(format!("{}/v1/models", self.base))
                 .send()
                 .await
                 .map_err(|_| DriverError::Ollama)?;
@@ -3272,6 +3280,7 @@ async fn live_loopback_staging_model_harness() {
         }
     }
     let supervisor = Arc::new(BorrowedRuntime {
+        base: qa_prism_url,
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
@@ -3286,6 +3295,16 @@ async fn live_loopback_staging_model_harness() {
     struct QaDriver {
         prism: Arc<cortex_api::dal::remote::prism::Prism>,
         queue: cortex_api::domain::services::balancer::Scheduler,
+        calls: std::sync::atomic::AtomicU64,
+        receipt: std::sync::Mutex<std::fs::File>,
+    }
+    impl QaDriver {
+        fn record(&self, record: serde_json::Value) {
+            use std::io::Write;
+            let mut file = self.receipt.lock().unwrap();
+            writeln!(file, "{record}").unwrap();
+            file.flush().unwrap();
+        }
     }
     impl ModelDriver for QaDriver {
         fn call<'a>(
@@ -3295,20 +3314,58 @@ async fn live_loopback_staging_model_harness() {
             events: mpsc::UnboundedSender<DriverEvent>,
             cancel: watch::Receiver<bool>,
         ) -> Pending<'a, Result<CallOutcome, DriverError>> {
-            if output.provider().is_some() {
-                Box::pin(cortex_api::dal::remote::openrouter::call(
-                    output,
-                    input,
-                    events,
-                    cancel,
-                    &self.queue,
-                ))
-            } else {
-                self.prism.call(output, input, events, cancel)
-            }
+            Box::pin(async move {
+                let id = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.record(serde_json::json!({
+                    "event":"started", "call":id, "role":input.role,
+                    "model":output.model_id(), "output_id":output.output_id,
+                    "allow_tools":input.allow_tools, "tool_history_count":input.tool_history.len(),
+                    "context_tokens":input.context_tokens, "max_tokens":input.max_tokens,
+                }));
+                let result = if output.provider().is_some() {
+                    cortex_api::dal::remote::openrouter::call(
+                        output,
+                        input,
+                        events,
+                        cancel,
+                        &self.queue,
+                    )
+                    .await
+                } else {
+                    self.prism.call(output, input, events, cancel).await
+                };
+                match &result {
+                    Ok(outcome) => self.record(serde_json::json!({
+                        "event":"completed", "call":id,
+                        "text_bytes":outcome.text.len(),
+                        "exact_pass":outcome.text.trim().eq_ignore_ascii_case("PASS"),
+                        "tool_request":outcome.tool_request.is_some(),
+                        "has_error":outcome.error.is_some(),
+                        "input_tokens":outcome.usage.input_tokens,
+                        "output_tokens":outcome.usage.output_tokens,
+                        "usage_measured":outcome.usage_measured,
+                        "duration_ms":outcome.usage.total_ms,
+                    })),
+                    Err(_) => self.record(serde_json::json!({"event":"failed","call":id})),
+                }
+                result
+            })
         }
     }
-    let driver = Arc::new(QaDriver { prism, queue });
+    // Content-free QA metrics only: no prompt, command, token stream, key or private reasoning.
+    let receipt_path =
+        std::env::var("CORTEX_STAGING_CALL_RECEIPT").expect("QA metrics path required");
+    let receipt = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(receipt_path)
+        .unwrap();
+    let driver = Arc::new(QaDriver {
+        prism,
+        queue,
+        calls: std::sync::atomic::AtomicU64::new(0),
+        receipt: std::sync::Mutex::new(receipt),
+    });
     // QA-only in-memory run documents, with relational usage in the isolated
     // SQL schema. Neither production nor test CouchDB run data is modified.
     type QaDocs = Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>;

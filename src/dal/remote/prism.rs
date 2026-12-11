@@ -395,7 +395,7 @@ impl Prism {
                 || input.max_tokens == 0
                 || input.context_tokens > 8192
                 || input.max_tokens > input.context_tokens
-                || input.allow_tools && input.role != "answer"
+                || input.allow_tools && !matches!(input.role.as_str(), "answer" | "tool_verify")
             {
                 return Err(DriverError::InvalidInput);
             }
@@ -1225,6 +1225,7 @@ mod tests {
         });
         let mut call = input();
         call.allow_tools = true;
+        call.role = "tool_verify".into();
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel) = watch::channel(false);
         let outcome = tokio::time::timeout(

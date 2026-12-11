@@ -398,7 +398,10 @@ impl Ollama {
                 )
             }
         };
-        if input.allow_tools && input.role == "answer" && input.prefix.is_none() {
+        if input.allow_tools
+            && matches!(input.role.as_str(), "answer" | "tool_verify")
+            && input.prefix.is_none()
+        {
             // Tool-call argument objects are provider-complete, never streamed fragments.
             body["stream"] = json!(false);
             body["tools"] =
@@ -541,7 +544,7 @@ impl ModelDriver for Ollama {
                 || input.max_tokens == 0
                 || u64::from(input.max_tokens) > self.config.model_context_tokens
                 || (!output.is_vision() && !input.images.is_empty())
-                || (input.allow_tools && input.role != "answer")
+                || (input.allow_tools && !matches!(input.role.as_str(), "answer" | "tool_verify"))
             {
                 return Err(DriverError::InvalidInput);
             }
@@ -794,7 +797,7 @@ mod tests {
             .call(
                 &output,
                 CallInput {
-                    role: "answer".into(),
+                    role: "tool_verify".into(),
                     system: "sys".into(),
                     prompt: "check /tmp and ~/.cache".into(),
                     prefix: None,
