@@ -273,6 +273,17 @@ struct FileChunksResult {
     notices: Vec<SourceNotice>,
 }
 
+pub(crate) const CURRENT_UPLOADED_ATTACHMENT_PREFIX: &str =
+    "Current uploaded attachment (already inline; NOT a local disk file): ";
+
+pub(crate) fn extract_current_attachment_name(label: &str) -> Option<&str> {
+    label
+        .strip_prefix(CURRENT_UPLOADED_ATTACHMENT_PREFIX)
+        .or_else(|| label.strip_prefix("Current attachment: "))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 /// Filter current and ranked file chunks through the security shield, dropping
 /// flagged chunks while forwarding non-block notices (9.5).
 async fn filter_file_chunks(
@@ -920,11 +931,14 @@ impl Run {
                                         .into_iter()
                                         .enumerate()
                                         .map(|(i, text)| ContextText {
-                                            label: format!(
-                                                "{} attachment: {}",
-                                                if is_current { "Current" } else { "Earlier" },
-                                                memory.name
-                                            ),
+                                            label: if is_current {
+                                                format!(
+                                                    "{CURRENT_UPLOADED_ATTACHMENT_PREFIX}{}",
+                                                    memory.name
+                                                )
+                                            } else {
+                                                format!("Earlier attachment: {}", memory.name)
+                                            },
                                             source: Some(format!(
                                                 "{}#chunk={}",
                                                 file.file_id,
@@ -934,10 +948,10 @@ impl Run {
                                         })
                                         .collect();
                                 if is_current {
-                                    if let Some(ranked) =
+                                    for ranked in
                                         chunks::rank(&accepted.question, raw_chunks.clone())
                                             .into_iter()
-                                            .next()
+                                            .take(3)
                                     {
                                         current_attachments.push(ranked.chunk);
                                     }
@@ -1708,11 +1722,10 @@ impl StageServices<Turn> for Run {
             if accepted.tools_enabled {
                 let mut attached_names: Vec<String> = Vec::new();
                 for item in &context.texts {
-                    if let Some(name) = item.label.strip_prefix("Current attachment: ") {
-                        let name = name.trim();
-                        if !name.is_empty() && !attached_names.iter().any(|n| n == name) {
-                            attached_names.push(name.to_owned());
-                        }
+                    if let Some(name) = extract_current_attachment_name(&item.label)
+                        && !attached_names.iter().any(|n| n == name)
+                    {
+                        attached_names.push(name.to_owned());
                     }
                 }
                 if !attached_names.is_empty() {
@@ -1720,7 +1733,7 @@ impl StageServices<Turn> for Run {
                         label: "Inline attachments".into(),
                         source: None,
                         text: format!(
-                            "Uploaded attachments [{}] are not files in the local working directory; read their inline [Current attachment: ...] excerpts above instead of calling view_file or run_command for their filenames.",
+                            "Uploaded attachments [{}] are not files in the local working directory; read their inline [{CURRENT_UPLOADED_ATTACHMENT_PREFIX}...] excerpts above instead of calling view_file or run_command for their filenames.",
                             attached_names.join(", ")
                         ),
                     });
@@ -2912,5 +2925,50 @@ mod current_attachment_security_tests {
             down_notices[0].process.number,
             process_numbers::SECURITY_UNAVAILABLE.number
         );
+    }
+
+    #[test]
+    fn current_attachment_label_and_multi_chunk_selection_extract_cleanly() {
+        use super::{CURRENT_UPLOADED_ATTACHMENT_PREFIX, chunks, extract_current_attachment_name};
+        let name = "Heldout Bravo note.doc";
+        let label = format!("{CURRENT_UPLOADED_ATTACHMENT_PREFIX}{name}");
+        assert_eq!(extract_current_attachment_name(&label), Some(name));
+        assert_eq!(
+            extract_current_attachment_name("Current attachment: doc_a.txt"),
+            Some("doc_a.txt")
+        );
+        assert_eq!(
+            extract_current_attachment_name("Earlier attachment: old.txt"),
+            None
+        );
+
+        let raw = vec![
+            ContextText {
+                label: label.clone(),
+                source: Some("f1#chunk=1".into()),
+                text: "First paragraph alpha".into(),
+            },
+            ContextText {
+                label: label.clone(),
+                source: Some("f1#chunk=2".into()),
+                text: "Second paragraph APOLLO-8841".into(),
+            },
+            ContextText {
+                label: label.clone(),
+                source: Some("f1#chunk=3".into()),
+                text: "Third paragraph detail".into(),
+            },
+            ContextText {
+                label,
+                source: Some("f1#chunk=4".into()),
+                text: "Fourth paragraph tail".into(),
+            },
+        ];
+        let picked: Vec<_> = chunks::rank("What code is in Heldout Bravo note.doc?", raw)
+            .into_iter()
+            .take(3)
+            .collect();
+        assert_eq!(picked.len(), 3);
+        assert!(picked.iter().any(|r| r.chunk.text.contains("APOLLO-8841")));
     }
 }
