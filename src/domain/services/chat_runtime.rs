@@ -725,6 +725,42 @@ impl Run {
                 effective.memory_scope.as_str(),
             )
             .await;
+        if !scope.user_id.is_empty()
+            && let Some(remote_cli) = rt.agent_runs.remote_cli()
+        {
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            if let Some(remote_id) = requested_remote_session_id(&turn.request) {
+                match remote_cli
+                    .bind_chat(
+                        remote_id,
+                        &scope.user_id,
+                        prepared.ids().session_id,
+                        None,
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(crate::domain::services::remote_cli::RemoteCliError::BindingConflict) => {
+                        let _ = rt
+                            .chats
+                            .mark_remote_shared(&prepared.scope, prepared.ids().session_id, now)
+                            .await;
+                    }
+                    Err(_) => {}
+                }
+            }
+            remote_cli
+                .publish_turn_lifecycle(
+                    &scope.user_id,
+                    prepared.ids().session_id,
+                    "accepted",
+                    Some(prepared.ids().output_id),
+                    None,
+                    now_ms,
+                )
+                .await;
+        }
         // Turn 2+ multi-turn image retention: fetch prior session image bytes
         // on demand from FSM when effort > low or user asks about visuals (#147).
         if matches!(turn.request.as_ref(), TurnRequest::Next(_, _))
@@ -1361,19 +1397,20 @@ impl StageServices<Turn> for Run {
             let mut summary = None;
             let mut compaction_calls = vec![];
             let mut compaction_notice = false;
+            let calibrated_cfg = accepted.model.calibrated_config(&rt.config);
             if !accepted.temporary
                 && let Some(store) = rt.history.compactions()
             {
                 let minimal = context::assemble(
-                    &rt.config,
+                    &calibrated_cfg,
                     ContextInput {
-                        context_tokens: Some(accepted.model.context_tokens(&rt.config)),
-                        output_tokens: Some(accepted.model.max_output_tokens(&rt.config)),
+                        context_tokens: Some(accepted.model.context_tokens(&calibrated_cfg)),
+                        output_tokens: Some(accepted.model.max_output_tokens(&calibrated_cfg)),
                         question: accepted.question.clone(),
                         thinking: accepted.thinking,
                         workspace_context: accepted.workspace_context.clone(),
                         call_tokens: crate::domain::models::tools::answer_call_tokens(
-                            &rt.config,
+                            &calibrated_cfg,
                             accepted.tools_enabled,
                             accepted.decision_tool,
                         ),
@@ -1386,14 +1423,14 @@ impl StageServices<Turn> for Run {
                         .saturating_add(context.reserved_output_tokens)
                         .saturating_add(context.reserved_notes_tokens)
                         .saturating_add(crate::domain::models::tools::answer_call_tokens(
-                            &rt.config,
+                            &calibrated_cfg,
                             accepted.tools_enabled,
                             accepted.decision_tool,
                         ))
                 });
                 let compacted = super::history_compaction::prepare(
                     store,
-                    &rt.config,
+                    &calibrated_cfg,
                     &rt.thinking,
                     &turn.caller.storage_scope(),
                     accepted.ids.session_id,
@@ -1416,9 +1453,12 @@ impl StageServices<Turn> for Run {
                 compaction_notice = compacted.notice;
             }
             let mut files = std::mem::take(&mut turn.files);
-            let mut context_config = rt.config.clone();
+            let mut context_config = calibrated_cfg;
             if !turn.current_attachments.is_empty() {
                 context_config.system_instruction.push_str(" Current attachments are the sources explicitly selected for this request. Use their canonical excerpts for claims about those files. Earlier attachments and answers are historical context; do not substitute their facts for a different current source. If an excerpt is partial or missing, disclose the limitation instead of inventing its content.");
+                if accepted.tools_enabled {
+                    context_config.system_instruction.push_str(" Uploaded attachments are not files in the local working directory; read their inline Current attachment excerpts below instead of calling view_file or run_command for their filenames.");
+                }
             }
             let summary_source = summary
                 .as_ref()
@@ -1429,6 +1469,38 @@ impl StageServices<Turn> for Run {
                     .saturating_sub(context_config.estimate_tokens(&summary.text));
                 files.insert(0,ContextText { label:format!("Lossy summary of {} earlier conversation turns; original messages retained",summary.covered_turn_count),
                     source:summary_source.clone(),text:summary.text.clone() });
+            } else if !accepted.temporary && !history.is_empty() {
+                let mut used_tokens = 0u64;
+                let mut split_at = history.len();
+                let budget_for_raw = context_config.history_context_tokens.saturating_sub(256);
+                for (idx, ex) in history.iter().enumerate() {
+                    let t = context_config
+                        .estimate_tokens(&format!("Input: {}\nAnswer: {}\n", ex.input, ex.output));
+                    if used_tokens.saturating_add(t) > budget_for_raw {
+                        split_at = idx;
+                        break;
+                    }
+                    used_tokens = used_tokens.saturating_add(t);
+                }
+                if split_at < history.len() {
+                    let digest = build_history_overflow_digest(&history[split_at..]);
+                    if !digest.is_empty() {
+                        context_config.history_context_tokens = context_config
+                            .history_context_tokens
+                            .saturating_sub(context_config.estimate_tokens(&digest));
+                        files.insert(
+                            0,
+                            ContextText {
+                                label: format!(
+                                    "Earlier conversation digest ({} older turns compacted)",
+                                    history.len() - split_at
+                                ),
+                                source: Some("history-overflow".into()),
+                                text: digest,
+                            },
+                        );
+                    }
+                }
             }
             let assembled = context::assemble_with_coverage(
                 &context_config,
@@ -1631,6 +1703,27 @@ impl StageServices<Turn> for Run {
                             ),
                         },
                     );
+                }
+            }
+            if accepted.tools_enabled {
+                let mut attached_names: Vec<String> = Vec::new();
+                for item in &context.texts {
+                    if let Some(name) = item.label.strip_prefix("Current attachment: ") {
+                        let name = name.trim();
+                        if !name.is_empty() && !attached_names.iter().any(|n| n == name) {
+                            attached_names.push(name.to_owned());
+                        }
+                    }
+                }
+                if !attached_names.is_empty() {
+                    thinking_result.notes.push(ContextText {
+                        label: "Inline attachments".into(),
+                        source: None,
+                        text: format!(
+                            "Uploaded attachments [{}] are not files in the local working directory; read their inline [Current attachment: ...] excerpts above instead of calling view_file or run_command for their filenames.",
+                            attached_names.join(", ")
+                        ),
+                    });
                 }
             }
             let continuation = accepted.continuation.clone();
@@ -1887,6 +1980,7 @@ impl ChatRuntime {
             let started = Instant::now();
             let created_at = Utc::now();
             let caller = turn.caller.clone();
+            let turn_for_failure = turn.clone();
             // The first stage event carries the average of recent completed runs of
             // this kind (12.4); null when none exists.
             let (web, thinking) = match turn.request.as_ref() {
@@ -2177,8 +2271,57 @@ impl ChatRuntime {
                         .await;
                 }
             }
+            let mut persisted_rejection_ids = None;
+            if accepted.is_none()
+                && let Some(process) = error
+            {
+                persisted_rejection_ids = persist_rejected_turn(
+                    &runtime,
+                    &turn_for_failure,
+                    process,
+                    created_at,
+                    total_ms,
+                    &result,
+                )
+                .await;
+            }
             if let Some((ids, ..)) = &accepted {
                 runtime.controls.close(ids.output_id);
+            }
+            if !caller.user_id.as_deref().unwrap_or_default().is_empty()
+                && let Some(remote_cli) = runtime.agent_runs.remote_cli()
+            {
+                let user_id = caller.user_id.as_deref().unwrap_or_default();
+                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                if let Some((ids, temporary, ..)) = &accepted {
+                    if !*temporary {
+                        let status_str = finished
+                            .as_ref()
+                            .map(|f| f.status.name())
+                            .unwrap_or(if error.is_some() { "failed" } else { "done" });
+                        remote_cli
+                            .publish_turn_lifecycle(
+                                user_id,
+                                ids.session_id,
+                                status_str,
+                                Some(ids.output_id),
+                                error.map(|p| p.number),
+                                now_ms,
+                            )
+                            .await;
+                    }
+                } else if let Some((ids, process)) = persisted_rejection_ids {
+                    remote_cli
+                        .publish_turn_lifecycle(
+                            user_id,
+                            ids.session_id,
+                            "failed",
+                            Some(ids.output_id),
+                            Some(process.number),
+                            now_ms,
+                        )
+                        .await;
+                }
             }
             run.control.close_event_delivery();
             drop(run);
@@ -2254,13 +2397,259 @@ mod tool_web_permission_tests {
     }
 }
 
-/// The "Client runtime" note from the facts that the CLI sent with this turn.
-fn client_runtime_note(request: &TurnRequest) -> Option<String> {
-    match request {
-        TurnRequest::New(body) => body.client_runtime.as_ref(),
-        TurnRequest::Next(_, body) => body.client_runtime.as_ref(),
+fn build_history_overflow_digest(overflow: &[Exchange]) -> String {
+    let mut lines = Vec::new();
+    // `history` is ordered newest-first; emit oldest-first so timeline reads naturally.
+    for (idx, ex) in overflow.iter().rev().enumerate() {
+        let user_snippet: String = ex.input.trim().chars().take(160).collect();
+        let ans_snippet: String = ex.output.trim().chars().take(120).collect();
+        lines.push(format!(
+            "Turn {}: User asked: {} | Answer: {}",
+            idx + 1,
+            user_snippet.replace('\n', " "),
+            ans_snippet.replace('\n', " "),
+        ));
     }
-    .and_then(|runtime| runtime.note())
+    let joined = lines.join("\n");
+    let mut end = joined.len().min(2048);
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    joined[..end].to_owned()
+}
+
+fn requested_remote_session_id(request: &TurnRequest) -> Option<&str> {
+    match request {
+        TurnRequest::New(body) => body.remote_session_id.as_deref(),
+        TurnRequest::Next(_, body) => body.remote_session_id.as_deref(),
+    }
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+}
+
+async fn persist_rejected_turn(
+    runtime: &ChatRuntime,
+    turn: &Turn,
+    process: ProcessNumber,
+    created_at: chrono::DateTime<Utc>,
+    total_ms: u64,
+    result: &crate::domain::models::pipeline::PipelineResult<Turn>,
+) -> Option<(InputIds, ProcessNumber)> {
+    let web_mode_str = |mode: WebMode| -> String {
+        match mode {
+            WebMode::Fast => "fast",
+            WebMode::Medium => "medium",
+            WebMode::Deep => "deep",
+        }
+        .to_owned()
+    };
+    let user_id = turn.caller.user_id.as_deref()?.trim();
+    if user_id.is_empty() {
+        return None;
+    }
+    let scope = turn.caller.storage_scope();
+    let now = Utc::now();
+    let masked_text = |raw: &str| -> String {
+        if process.number == process_numbers::SECURITY_BLOCK.number {
+            "[Blocked by security policy]".to_owned()
+        } else {
+            let trimmed = raw.trim();
+            let mut end = trimmed.len().min(4096);
+            while !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            if trimmed.is_empty() {
+                "[Empty input]".to_owned()
+            } else {
+                trimmed[..end].to_owned()
+            }
+        }
+    };
+
+    let (prepared, remote_to_bind) = match turn.request.as_ref() {
+        TurnRequest::Next(session_id, body) => {
+            let chat = runtime
+                .chats
+                .owned_chat(user_id, *session_id)
+                .await
+                .ok()??;
+            let chat_scope = crate::domain::models::storage::AppUser {
+                app_id: chat.app_id.clone(),
+                user_id: user_id.to_owned(),
+            };
+            let input_id = Uuid::now_v7();
+            let output_id = Uuid::now_v7();
+            let model_id = body
+                .model_id
+                .map(|m| m.id().to_owned())
+                .unwrap_or(chat.model_id);
+            let prepared = crate::domain::models::chat_session::PreparedInput {
+                new_chat: None,
+                is_agent_child: turn.is_agent_child,
+                scope: chat_scope,
+                input: crate::domain::models::storage::ChatInput {
+                    input_id,
+                    session_id: *session_id,
+                    text: masked_text(&body.text),
+                    needs_web: body.needs_web,
+                    web_mode: web_mode_str(body.web_mode),
+                    use_memory: body.use_memory,
+                    memory_topic: body.memory_topic.clone(),
+                    thinking: body.thinking,
+                    created_at: now,
+                    model_id,
+                },
+                output: crate::domain::models::storage::ChatOutput {
+                    output_id,
+                    input_id,
+                    session_id: *session_id,
+                    status: "failed".into(),
+                    text: process.message.into(),
+                    thinking_text: None,
+                    memory_id: None,
+                    created_at: now,
+                    finished_at: Some(now),
+                },
+                files: vec![],
+            };
+            (prepared, None)
+        }
+        TurnRequest::New(body) => {
+            if body.temporary {
+                return None;
+            }
+            let remote_id = body
+                .remote_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?;
+            let remote_cli = runtime.agent_runs.remote_cli()?;
+            if remote_cli.require_phone_control(remote_id, user_id).await.is_err() {
+                return None;
+            }
+            let session_id = Uuid::now_v7();
+            let input_id = Uuid::now_v7();
+            let output_id = Uuid::now_v7();
+            let model_id = body
+                .model_id
+                .unwrap_or_else(|| {
+                    if runtime.config.bonsai_enabled {
+                        crate::domain::models::model_profile::ModelProfile::default()
+                    } else {
+                        crate::domain::models::model_profile::ModelProfile::legacy_default()
+                    }
+                })
+                .id()
+                .to_owned();
+            let safe_input = masked_text(&body.text);
+            let title: String = safe_input.chars().take(60).collect();
+            let prepared = crate::domain::models::chat_session::PreparedInput {
+                new_chat: Some(crate::domain::models::storage::Chat {
+                    session_id,
+                    app_id: scope.app_id.clone(),
+                    user_id: scope.user_id.clone(),
+                    title: if title.trim().is_empty() {
+                        "Failed remote turn".into()
+                    } else {
+                        title
+                    },
+                    is_pinned: false,
+                    created_at: now,
+                    updated_at: now,
+                    persona_id: body.persona_id.clone(),
+                    model_id: model_id.clone(),
+                    chat_origin: body.chat_origin,
+                }),
+                is_agent_child: turn.is_agent_child,
+                scope: scope.clone(),
+                input: crate::domain::models::storage::ChatInput {
+                    input_id,
+                    session_id,
+                    text: safe_input,
+                    needs_web: body.needs_web,
+                    web_mode: web_mode_str(body.web_mode),
+                    use_memory: body.use_memory,
+                    memory_topic: body.memory_topic.clone(),
+                    thinking: body.thinking,
+                    created_at: now,
+                    model_id,
+                },
+                output: crate::domain::models::storage::ChatOutput {
+                    output_id,
+                    input_id,
+                    session_id,
+                    status: "failed".into(),
+                    text: process.message.into(),
+                    thinking_text: None,
+                    memory_id: None,
+                    created_at: now,
+                    finished_at: Some(now),
+                },
+                files: vec![],
+            };
+            (prepared, Some(remote_id.to_owned()))
+        }
+    };
+
+    if runtime.chats.save_accepted(&prepared).await.is_err() {
+        return None;
+    }
+    let ids = prepared.ids();
+    let _ = runtime
+        .chats
+        .mark_remote_shared(&prepared.scope, ids.session_id, now)
+        .await;
+    if let Some(remote_id) = remote_to_bind
+        && let Some(remote_cli) = runtime.agent_runs.remote_cli()
+    {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let _ = remote_cli
+            .bind_chat(&remote_id, user_id, ids.session_id, None, now_ms)
+            .await;
+    }
+    let _ = runtime
+        .runs
+        .save(
+            RunIdentity {
+                session_id: ids.session_id,
+                output_id: ids.output_id,
+                app_id: prepared.scope.app_id,
+                user_id: prepared.scope.user_id,
+                created_at,
+                mode: RunMode {
+                    web_mode: WebMode::Fast,
+                    thinking: false,
+                },
+            },
+            result,
+            RunCounts {
+                pages_read: 0,
+                chunks_used: 0,
+                files: 0,
+                file_pages: 0,
+                audio_seconds: 0.0,
+            },
+            total_ms,
+        )
+        .await;
+    Some((ids, process))
+}
+
+/// The "Client runtime" note from the facts that the CLI sent with this turn.
+/// Prefers `execution_environment` (v2) when supplied, falling back to `client_runtime` (v1).
+fn client_runtime_note(request: &TurnRequest) -> Option<String> {
+    let (env, legacy) = match request {
+        TurnRequest::New(body) => (
+            body.execution_environment.as_ref(),
+            body.client_runtime.as_ref(),
+        ),
+        TurnRequest::Next(_, body) => (
+            body.execution_environment.as_ref(),
+            body.client_runtime.as_ref(),
+        ),
+    };
+    env.and_then(|e| e.note())
+        .or_else(|| legacy.and_then(|r| r.note()))
 }
 
 #[cfg(test)]

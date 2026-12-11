@@ -644,11 +644,10 @@ async fn call_endpoint(
             if !seen.insert(id.clone()) {
                 return Err(protocol());
             }
-            let request = ToolRequest::from_provider(
-                &name,
-                serde_json::from_str(&arguments).map_err(|_| protocol())?,
-            )
-            .map_err(|_| protocol())?;
+            let request = ToolRequest::from_provider_detailed(&name, &arguments).map_err(|err| {
+                let _ = events.send(DriverEvent::ToolValidationError(err));
+                protocol()
+            })?;
             parsed.push(request);
             calls.push(crate::domain::models::provider::ProviderWireCall {
                 id,
