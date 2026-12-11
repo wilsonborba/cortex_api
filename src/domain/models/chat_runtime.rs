@@ -149,8 +149,10 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
         // Files first, because the user sent them (7.2). Recalled file memories
         // are appended without duplicating or overwriting attached files (#147).
         data.files = files.files;
+        data.current_attachments = files.current_attachments;
         data.file_count = files.file_count;
         data.file_pages = files.file_pages;
+        data.harness_plan_id = files.harness_plan_id;
         for recalled in memory.files {
             if !data.files.iter().any(|existing| {
                 existing.label == recalled.label && existing.source == recalled.source
@@ -165,5 +167,43 @@ impl crate::domain::models::pipeline::PipelineData for Turn {
         data.sources = web.sources;
         data.pages_read = web.pages_read;
         data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::{
+        chat_session::NewChat, context::ContextText, identity::Caller, pipeline::PipelineData,
+    };
+
+    #[test]
+    fn merge_gather_preserves_current_attachments_and_harness_plan_id() {
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let new_chat: NewChat = serde_json::from_value(serde_json::json!({
+            "app_id": "cortex",
+            "text": "Read attached files"
+        }))
+        .unwrap();
+        let req = TurnRequest::New(new_chat);
+        let previous = Turn::new(caller, req);
+        let mut files = previous.clone();
+        let plan_id = uuid::Uuid::now_v7();
+        files.harness_plan_id = Some(plan_id);
+        files.current_attachments = vec![ContextText {
+            label: "Current uploaded attachment (already inline; NOT a local disk file): note.doc".into(),
+            source: Some("f1#chunk=1".into()),
+            text: "APOLLO-8841".into(),
+        }];
+        let memory = previous.clone();
+        let web = previous.clone();
+        let merged = Turn::merge_gather(&previous, files, memory, web);
+        assert_eq!(merged.current_attachments.len(), 1);
+        assert_eq!(merged.current_attachments[0].text, "APOLLO-8841");
+        assert_eq!(merged.harness_plan_id, Some(plan_id));
     }
 }
