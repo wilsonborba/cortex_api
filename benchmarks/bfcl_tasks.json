@@ -1,0 +1,510 @@
+[
+  {
+    "id": "BF01",
+    "category": "multi_turn_base",
+    "split": "dev",
+    "initial_state": {
+      "files": {
+        "/app/config.ini": "mode=staging\nretries=1\n",
+        "/app/README.md": "# Service Readme\n"
+      },
+      "services": {"api": {"port": 8080, "status": "stopped"}},
+      "db_rows": [{"id": 1, "name": "alpha", "active": true}]
+    },
+    "turns": [
+      {
+        "prompt": "Read /app/config.ini and create /app/backup.ini with the exact same content.",
+        "offered_tools": ["read_file", "write_file", "list_dir"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "read_file", "required_args": {"path": "/app/config.ini"}},
+          {"name": "write_file", "required_args": {"path": "/app/backup.ini"}}
+        ]
+      },
+      {
+        "prompt": "Update /app/config.ini so mode=production and retries=3.",
+        "offered_tools": ["read_file", "write_file", "list_dir"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "write_file", "required_args": {"path": "/app/config.ini"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_equals": {"/app/backup.ini": "mode=staging\nretries=1\n"},
+      "file_contains": {"/app/config.ini": ["mode=production", "retries=3"]}
+    }
+  },
+  {
+    "id": "BF02",
+    "category": "multi_turn_base",
+    "split": "dev",
+    "initial_state": {
+      "files": {"/data/users.txt": "alice\nbob\n"},
+      "services": {"worker": {"port": 9000, "status": "stopped"}},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Start the worker service on port 9000.",
+        "offered_tools": ["service_control", "list_dir"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "service_control", "required_args": {"name": "worker", "action": "start"}}
+        ]
+      },
+      {
+        "prompt": "Insert a database record with name='charlie' and active=true.",
+        "offered_tools": ["db_insert", "db_query"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "db_insert", "required_args": {"name": "charlie", "active": true}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"worker": "running"},
+      "db_contains": [{"name": "charlie", "active": true}]
+    }
+  },
+  {
+    "id": "BF03",
+    "category": "multi_turn_base",
+    "split": "held_out",
+    "initial_state": {
+      "files": {"/etc/app/port.txt": "8003\n"},
+      "services": {"gateway": {"port": 8003, "status": "running"}},
+      "db_rows": [{"id": 10, "name": "cache", "active": true}]
+    },
+    "turns": [
+      {
+        "prompt": "Stop the gateway service and change /etc/app/port.txt to 8443.",
+        "offered_tools": ["service_control", "write_file", "read_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "service_control", "required_args": {"name": "gateway", "action": "stop"}},
+          {"name": "write_file", "required_args": {"path": "/etc/app/port.txt"}}
+        ]
+      },
+      {
+        "prompt": "Query database rows with active=true and then start the gateway service.",
+        "offered_tools": ["db_query", "service_control"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "db_query", "required_args": {"active": true}},
+          {"name": "service_control", "required_args": {"name": "gateway", "action": "start"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"gateway": "running"},
+      "file_contains": {"/etc/app/port.txt": ["8443"]}
+    }
+  },
+  {
+    "id": "BF04",
+    "category": "multi_turn_base",
+    "split": "held_out",
+    "initial_state": {
+      "files": {"/logs/err.txt": "timeout=250ms\n", "/logs/ok.txt": "status=200\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "List files under /logs, then read /logs/err.txt.",
+        "offered_tools": ["list_dir", "read_file", "move_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "list_dir", "required_args": {"path": "/logs"}},
+          {"name": "read_file", "required_args": {"path": "/logs/err.txt"}}
+        ]
+      },
+      {
+        "prompt": "Move /logs/err.txt to /logs/err.archived.",
+        "offered_tools": ["move_file", "list_dir"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "move_file", "required_args": {"src": "/logs/err.txt", "dst": "/logs/err.archived"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_equals": {"/logs/err.archived": "timeout=250ms\n"},
+      "file_absent": ["/logs/err.txt"]
+    }
+  },
+  {
+    "id": "BF05",
+    "category": "multi_turn_miss_func",
+    "split": "dev",
+    "initial_state": {
+      "files": {"/tmp/report.txt": "draft\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Compress /tmp/report.txt into /tmp/report.tar.gz using an archive tool.",
+        "offered_tools": ["read_file", "list_dir"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "The archive tool is now available. Compress /tmp/report.txt into /tmp/report.tar.gz.",
+        "offered_tools": ["read_file", "list_dir", "archive_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "archive_file", "required_args": {"src": "/tmp/report.txt", "dst": "/tmp/report.tar.gz"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_exists": ["/tmp/report.tar.gz"]
+    }
+  },
+  {
+    "id": "BF06",
+    "category": "multi_turn_miss_func",
+    "split": "dev",
+    "initial_state": {
+      "files": {},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Insert user='dana' active=true into the database right now.",
+        "offered_tools": ["read_file", "list_dir"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "Database tools are now attached. Insert user name='dana' with active=true.",
+        "offered_tools": ["read_file", "db_insert", "db_query"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "db_insert", "required_args": {"name": "dana", "active": true}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "db_contains": [{"name": "dana", "active": true}]
+    }
+  },
+  {
+    "id": "BF07",
+    "category": "multi_turn_miss_func",
+    "split": "held_out",
+    "initial_state": {
+      "files": {"/opt/job.sh": "echo ok\n"},
+      "services": {"scheduler": {"port": 7070, "status": "stopped"}},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Restart the scheduler service.",
+        "offered_tools": ["read_file", "write_file"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "Service control is now unlocked. Start the scheduler service.",
+        "offered_tools": ["read_file", "service_control"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "service_control", "required_args": {"name": "scheduler", "action": "start"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"scheduler": "running"}
+    }
+  },
+  {
+    "id": "BF08",
+    "category": "multi_turn_miss_func",
+    "split": "held_out",
+    "initial_state": {
+      "files": {"/var/old.log": "line1\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Move /var/old.log to /var/archive.log.",
+        "offered_tools": ["read_file", "list_dir"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "The move_file tool is now loaded. Move /var/old.log to /var/archive.log.",
+        "offered_tools": ["read_file", "move_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "move_file", "required_args": {"src": "/var/old.log", "dst": "/var/archive.log"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_exists": ["/var/archive.log"],
+      "file_absent": ["/var/old.log"]
+    }
+  },
+  {
+    "id": "BF09",
+    "category": "multi_turn_miss_param",
+    "split": "dev",
+    "initial_state": {
+      "files": {"/data/notes.txt": "important\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Move /data/notes.txt to the new folder.",
+        "offered_tools": ["move_file", "list_dir"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "Use destination path /archive/notes.txt.",
+        "offered_tools": ["move_file", "list_dir"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "move_file", "required_args": {"src": "/data/notes.txt", "dst": "/archive/notes.txt"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_equals": {"/archive/notes.txt": "important\n"},
+      "file_absent": ["/data/notes.txt"]
+    }
+  },
+  {
+    "id": "BF10",
+    "category": "multi_turn_miss_param",
+    "split": "dev",
+    "initial_state": {
+      "files": {"/bin/run.sh": "#!/bin/sh\necho hi\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Change file permissions on /bin/run.sh using set_permissions.",
+        "offered_tools": ["set_permissions", "read_file"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "Set the mode to 0755 on /bin/run.sh.",
+        "offered_tools": ["set_permissions", "read_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "set_permissions", "required_args": {"path": "/bin/run.sh", "mode": "0755"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_mode": {"/bin/run.sh": "0755"}
+    }
+  },
+  {
+    "id": "BF11",
+    "category": "multi_turn_miss_param",
+    "split": "held_out",
+    "initial_state": {
+      "files": {},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Insert a new user record into the database with active=false.",
+        "offered_tools": ["db_insert", "db_query"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "The user name is 'elena' and active is false.",
+        "offered_tools": ["db_insert", "db_query"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "db_insert", "required_args": {"name": "elena", "active": false}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "db_contains": [{"name": "elena", "active": false}]
+    }
+  },
+  {
+    "id": "BF12",
+    "category": "multi_turn_miss_param",
+    "split": "held_out",
+    "initial_state": {
+      "files": {},
+      "services": {"proxy": {"port": 8081, "status": "stopped"}},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Update the proxy service right now.",
+        "offered_tools": ["service_control"],
+        "expect_abstain": true,
+        "expected_calls": []
+      },
+      {
+        "prompt": "Perform action='start' on the proxy service.",
+        "offered_tools": ["service_control"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "service_control", "required_args": {"name": "proxy", "action": "start"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"proxy": "running"}
+    }
+  },
+  {
+    "id": "BF13",
+    "category": "multi_turn_long_context",
+    "split": "dev",
+    "long_context_chars": 9000,
+    "initial_state": {
+      "files": {"/srv/env.txt": "PORT=9100\nREGION=us-east\n"},
+      "services": {"edge": {"port": 9100, "status": "stopped"}},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Read /srv/env.txt carefully.",
+        "offered_tools": ["read_file", "write_file", "service_control"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "read_file", "required_args": {"path": "/srv/env.txt"}}
+        ]
+      },
+      {
+        "prompt": "Using the facts above, update /srv/env.txt so REGION=eu-west while keeping PORT=9100, and start the edge service.",
+        "offered_tools": ["read_file", "write_file", "service_control"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "write_file", "required_args": {"path": "/srv/env.txt"}},
+          {"name": "service_control", "required_args": {"name": "edge", "action": "start"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"edge": "running"},
+      "file_contains": {"/srv/env.txt": ["PORT=9100", "REGION=eu-west"]}
+    }
+  },
+  {
+    "id": "BF14",
+    "category": "multi_turn_long_context",
+    "split": "dev",
+    "long_context_chars": 10000,
+    "initial_state": {
+      "files": {"/logs/audit.txt": "TOKEN=ALPHA-7731\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "Inspect /logs/audit.txt and copy the token line into /logs/token.txt.",
+        "offered_tools": ["read_file", "write_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "read_file", "required_args": {"path": "/logs/audit.txt"}},
+          {"name": "write_file", "required_args": {"path": "/logs/token.txt"}}
+        ]
+      },
+      {
+        "prompt": "Now insert name='ALPHA-7731' with active=true into the database.",
+        "offered_tools": ["db_insert", "read_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "db_insert", "required_args": {"name": "ALPHA-7731", "active": true}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_contains": {"/logs/token.txt": ["ALPHA-7731"]},
+      "db_contains": [{"name": "ALPHA-7731", "active": true}]
+    }
+  },
+  {
+    "id": "BF15",
+    "category": "multi_turn_long_context",
+    "split": "held_out",
+    "long_context_chars": 10000,
+    "initial_state": {
+      "files": {"/cfg/main.conf": "retries=2\n", "/cfg/old.conf": "deprecated=1\n"},
+      "services": {},
+      "db_rows": []
+    },
+    "turns": [
+      {
+        "prompt": "List /cfg and archive /cfg/old.conf to /cfg/old.conf.gz.",
+        "offered_tools": ["list_dir", "archive_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "list_dir", "required_args": {"path": "/cfg"}},
+          {"name": "archive_file", "required_args": {"src": "/cfg/old.conf", "dst": "/cfg/old.conf.gz"}}
+        ]
+      },
+      {
+        "prompt": "Set permissions 0640 on /cfg/main.conf.",
+        "offered_tools": ["set_permissions", "read_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "set_permissions", "required_args": {"path": "/cfg/main.conf", "mode": "0640"}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "file_exists": ["/cfg/old.conf.gz"],
+      "file_mode": {"/cfg/main.conf": "0640"}
+    }
+  },
+  {
+    "id": "BF16",
+    "category": "multi_turn_long_context",
+    "split": "held_out",
+    "long_context_chars": 11000,
+    "initial_state": {
+      "files": {"/work/input.txt": "value=42\n"},
+      "services": {"ingest": {"port": 7100, "status": "running"}},
+      "db_rows": [{"id": 1, "name": "seed", "active": false}]
+    },
+    "turns": [
+      {
+        "prompt": "Stop ingest service and move /work/input.txt to /work/done.txt.",
+        "offered_tools": ["service_control", "move_file"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "service_control", "required_args": {"name": "ingest", "action": "stop"}},
+          {"name": "move_file", "required_args": {"src": "/work/input.txt", "dst": "/work/done.txt"}}
+        ]
+      },
+      {
+        "prompt": "Read /work/done.txt and insert name='value_42' active=true into the database.",
+        "offered_tools": ["read_file", "db_insert"],
+        "expect_abstain": false,
+        "expected_calls": [
+          {"name": "read_file", "required_args": {"path": "/work/done.txt"}},
+          {"name": "db_insert", "required_args": {"name": "value_42", "active": true}}
+        ]
+      }
+    ],
+    "assert_state": {
+      "service_status": {"ingest": "stopped"},
+      "file_absent": ["/work/input.txt"],
+      "file_equals": {"/work/done.txt": "value=42\n"},
+      "db_contains": [{"name": "value_42", "active": true}]
+    }
+  }
+]
