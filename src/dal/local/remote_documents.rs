@@ -97,6 +97,46 @@ impl RemoteDocuments {
             .ok_or(Error::Unavailable)
     }
 
+    pub async fn store_public_work(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        payload: &crate::domain::models::public_work::PublicWorkPayload,
+    ) -> Result<(), Error> {
+        use crate::domain::models::public_work::{SCHEMA, VERSION};
+        if !payload.valid() {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            SCHEMA,
+            VERSION,
+            id,
+            &serde_json::to_value(payload).map_err(|_| Error::Unavailable)?,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_public_work(
+        &self,
+        id: Uuid,
+        version: i32,
+    ) -> Result<crate::domain::models::public_work::PublicWorkPayload, Error> {
+        use crate::domain::models::public_work::{PublicWorkPayload, SCHEMA, VERSION};
+        let value = read_validated_document(&self.couch, SCHEMA, VERSION, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let payload: PublicWorkPayload =
+            serde_json::from_value(value).map_err(|_| Error::Unavailable)?;
+        if !payload.valid() {
+            return Err(Error::Unavailable);
+        }
+        Ok(payload)
+    }
+
     pub async fn upsert_chat_file_artifact(
         &self,
         pool: &PgPool,
