@@ -17,6 +17,13 @@ pub fn provider_definition_tokens(config: &crate::core::config::Config, decision
     config.estimate_fixed_tokens(&provider_definitions(decisions).to_string())
 }
 
+pub fn compact_provider_definition_tokens(
+    config: &crate::core::config::Config,
+    decisions: bool,
+) -> u64 {
+    config.estimate_fixed_tokens(&compact_provider_definitions(decisions).to_string())
+}
+
 /// Tokens an answer call adds to an assembled context: the final instruction
 /// and, when the turn offers tools, the tool instruction and the schemas.
 /// Context assembly and the input guard reserve them (cortex_api#159, #160).
@@ -47,6 +54,22 @@ pub fn provider_definitions(decisions: bool) -> Value {
     ]);
     if decisions && let Some(list) = definitions.as_array_mut() {
         list.push(decision_definition());
+    }
+    definitions
+}
+
+/// Track R compact tool schemas for limited-context models (e.g. 8K Bonsai).
+/// Preserves every parameter type, constraint, and required field while trimming prose.
+pub fn compact_provider_definitions(decisions: bool) -> Value {
+    let mut definitions = serde_json::json!([
+        {"type":"function","function":{"name":"invoke_subagent","description":"Delegate bounded task to child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"view_file","description":"Read lines of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"grep_search","description":"Search query across workspace paths.","parameters":{"type":"object","properties":{"query":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query","paths"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"replace_file_content","description":"Exact string replace in workspace file (approved by CLI).","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["path","find","replace"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"run_command","description":"Execute argv directly in cwd (no shell expansion unless explicit shell argv).","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}}
+    ]);
+    if decisions && let Some(list) = definitions.as_array_mut() {
+        list.push(serde_json::json!({"type":"function","function":{"name":"request_decision","description":"Ask user to choose when ambiguous.","parameters":{"type":"object","properties":{"question":{"type":"string","maxLength":300},"recommended":{"type":"string","maxLength":200},"recommended_reason":{"type":"string","maxLength":300},"alternative":{"type":"string","maxLength":200}},"required":["question","recommended","recommended_reason","alternative"],"additionalProperties":false}}}));
     }
     definitions
 }
@@ -187,98 +210,191 @@ fn bounded_string(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolValidationError {
+    pub tool_name: String,
+    pub issue: String,
+    pub repair_hint: String,
+}
+
+fn tool_repair_hint(name: &str) -> &'static str {
+    match name {
+        "invoke_subagent" => "Provide {\"role\": \"...\", \"task\": \"...\", optional \"context\": \"...\"}.",
+        "view_file" => "Provide {\"path\": \"...\", optional \"start_line\": 1, \"end_line\": 500} (max 500 lines).",
+        "grep_search" => "Provide {\"query\": \"...\", \"paths\": [\"...\"], optional \"max_results\": 50}.",
+        "replace_file_content" => "Provide {\"path\": \"...\", \"find\": \"...\", \"replace\": \"...\", optional \"reason\": \"...\"}.",
+        "run_command" => "Provide {\"cwd\": \"...\", \"argv\": [\"cmd\", \"arg1\"], optional \"reason\": \"...\"}.",
+        "request_decision" => "Provide {\"question\": \"...\", \"recommended\": \"...\", \"recommended_reason\": \"...\", \"alternative\": \"...\"}.",
+        _ => "Use one of: view_file, grep_search, replace_file_content, run_command, invoke_subagent.",
+    }
+}
+
+/// Extracts a leaked `<tool_call>{"name":...,"arguments":...}</tool_call>` block if present.
+/// Returns `(tool_name, raw_arguments_json, visible_text_without_tag)`.
+pub fn extract_xml_tool_call(text: &str) -> Option<(String, String, String)> {
+    let start = text.find("<tool_call>")?;
+    let after_open = &text[start + "<tool_call>".len()..];
+    let end_rel = after_open.find("</tool_call>")?;
+    let inner = after_open[..end_rel].trim();
+    let val: Value = serde_json::from_str(inner).ok()?;
+    let name = val.get("name").and_then(Value::as_str)?.trim().to_owned();
+    let args = val.get("arguments").cloned().unwrap_or(Value::Null);
+    let raw_args = match args {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    let before = text[..start].trim_end();
+    let after = after_open[end_rel + "</tool_call>".len()..].trim_start();
+    let visible = match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_owned(),
+        (true, false) => after.to_owned(),
+        (false, false) => format!("{before}\n{after}"),
+    };
+    Some((name, raw_args, visible))
+}
+
 impl ToolRequest {
-    pub fn from_provider(name: &str, mut arguments: Value) -> Result<Self, ToolError> {
+    pub fn from_provider(name: &str, arguments: Value) -> Result<Self, ToolError> {
+        Self::from_provider_value_detailed(name, arguments).map_err(|_| ToolError::InvalidRequest)
+    }
+
+    pub fn from_provider_detailed(
+        name: &str,
+        raw_arguments: &str,
+    ) -> Result<Self, ToolValidationError> {
+        if raw_arguments.len() > MAX_ARGUMENT_BYTES {
+            return Err(ToolValidationError {
+                tool_name: name.to_owned(),
+                issue: format!("arguments exceed {MAX_ARGUMENT_BYTES} bytes"),
+                repair_hint: tool_repair_hint(name).to_owned(),
+            });
+        }
+        let parsed: Value = serde_json::from_str(raw_arguments).map_err(|e| ToolValidationError {
+            tool_name: name.to_owned(),
+            issue: format!("arguments are not valid JSON: {e}"),
+            repair_hint: tool_repair_hint(name).to_owned(),
+        })?;
+        Self::from_provider_value_detailed(name, parsed)
+    }
+
+    pub fn from_provider_value_detailed(
+        name: &str,
+        mut arguments: Value,
+    ) -> Result<Self, ToolValidationError> {
+        // Safely unwrap double-encoded JSON arguments produced by smaller models.
+        if let Value::String(inner) = &arguments
+            && let Ok(unwrapped) = serde_json::from_str::<Value>(inner.trim())
+            && unwrapped.is_object()
+        {
+            arguments = unwrapped;
+        }
+        let err = |issue: String| ToolValidationError {
+            tool_name: name.to_owned(),
+            issue,
+            repair_hint: tool_repair_hint(name).to_owned(),
+        };
         if arguments.to_string().len() > MAX_ARGUMENT_BYTES {
-            return Err(ToolError::InvalidRequest);
+            return Err(err(format!("arguments exceed {MAX_ARGUMENT_BYTES} bytes")));
+        }
+        if !arguments.is_object() {
+            return Err(err("arguments must be a JSON object".into()));
         }
         let reason = match name {
-            "run_command" | "replace_file_content" => take_reason(&mut arguments)?,
+            "run_command" | "replace_file_content" => {
+                take_reason(&mut arguments).map_err(|_| {
+                    err("invalid 'reason' field (must be a non-control string <= 300 chars)".into())
+                })?
+            }
             _ => None,
         };
         let (name, arguments) = match name {
             "invoke_subagent" => {
                 let args: SubagentArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 if !bounded_string(&args.role, 80)
                     || !bounded_string(&args.task, 8 * 1024)
                     || args.context.as_ref().is_some_and(|s| s.len() > 8 * 1024)
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err("role/task/context empty or exceeds length limits".into()));
                 }
                 (
                     ToolName::InvokeSubagent,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
             "view_file" => {
                 let args: ViewFileArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 let first_line = args.start_line.unwrap_or(1);
-                if !bounded_string(&args.path, 1024)
-                    || args.start_line == Some(0)
+                if !bounded_string(&args.path, 1024) {
+                    return Err(err("'path' must be a non-empty string <= 1024 bytes".into()));
+                }
+                if args.start_line == Some(0)
                     || args.end_line == Some(0)
                     || args.end_line.is_some_and(|end| {
                         end < first_line || end.saturating_sub(first_line) >= MAX_VIEW_FILE_LINES
                     })
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err(format!(
+                        "line range invalid or exceeds {MAX_VIEW_FILE_LINES} lines"
+                    )));
                 }
                 (
                     ToolName::ViewFile,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
             "grep_search" => {
                 let args: GrepArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 if !bounded_string(&args.query, 4096)
                     || args.paths.is_empty()
                     || args.paths.len() > 32
                     || args.paths.iter().any(|s| !bounded_string(s, 1024))
                     || args.max_results.is_some_and(|n| n == 0 || n > 100)
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err("query or paths invalid/empty or max_results out of 1..=100".into()));
                 }
                 (
                     ToolName::GrepSearch,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
             "replace_file_content" => {
                 let args: ReplaceArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 if !bounded_string(&args.path, 1024)
                     || args.find.is_empty()
                     || args.find.len() > 16 * 1024
                     || args.replace.len() > 16 * 1024
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err("path/find empty or find/replace exceeds 16KB".into()));
                 }
                 (
                     ToolName::ReplaceFileContent,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
             "run_command" => {
                 let args: CommandArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 if !bounded_string(&args.cwd, 1024)
                     || args.argv.is_empty()
                     || args.argv[0].trim().is_empty()
                     || args.argv.len() > 64
                     || args.argv.iter().any(|s| s.len() > 4096 || s.contains('\0'))
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err("cwd invalid or argv empty / invalid".into()));
                 }
                 (
                     ToolName::RunCommand,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
             "request_decision" => {
                 let args: DecisionArgs =
-                    serde_json::from_value(arguments).map_err(|_| ToolError::InvalidRequest)?;
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
                 let short = |text: &str, max: usize| {
                     !text.trim().is_empty()
                         && text.chars().count() <= max
@@ -289,14 +405,14 @@ impl ToolRequest {
                     || !short(&args.recommended_reason, 300)
                     || !short(&args.alternative, 200)
                 {
-                    return Err(ToolError::InvalidRequest);
+                    return Err(err("decision text field empty, too long, or contains control chars".into()));
                 }
                 (
                     ToolName::RequestDecision,
-                    serde_json::to_value(args).map_err(|_| ToolError::InvalidRequest)?,
+                    serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
             }
-            _ => return Err(ToolError::InvalidRequest),
+            _ => return Err(err(format!("unknown tool name '{name}'"))),
         };
         Ok(Self {
             call_id: Uuid::now_v7(),
@@ -489,5 +605,51 @@ impl ToolControl {
         self.result_tx
             .send(result)
             .map_err(|_| ToolError::NoPendingCall)
+    }
+}
+
+#[cfg(test)]
+mod harness_tool_tests {
+    use super::*;
+
+    #[test]
+    fn compact_definitions_save_tokens_while_preserving_tool_count() {
+        let cfg = crate::core::config::Config::default();
+        let full = provider_definitions(true);
+        let compact = compact_provider_definitions(true);
+        assert_eq!(
+            full.as_array().unwrap().len(),
+            compact.as_array().unwrap().len()
+        );
+        assert!(
+            compact_provider_definition_tokens(&cfg, true)
+                < provider_definition_tokens(&cfg, true)
+        );
+    }
+
+    #[test]
+    fn from_provider_detailed_unwraps_double_encoded_json_and_reports_field_errors() {
+        let double_encoded = serde_json::json!(r#"{"cwd":"/tmp","argv":["pwd"]}"#).to_string();
+        let ok = ToolRequest::from_provider_detailed("run_command", &double_encoded).unwrap();
+        assert_eq!(ok.name, ToolName::RunCommand);
+        assert_eq!(ok.arguments["cwd"], "/tmp");
+
+        let err = ToolRequest::from_provider_detailed("run_command", r#"{"cwd":"/tmp"}"#).unwrap_err();
+        assert_eq!(err.tool_name, "run_command");
+        assert!(err.issue.contains("argv"));
+        assert!(err.repair_hint.contains("argv"));
+
+        let unknown = ToolRequest::from_provider_detailed("nonexistent_tool", "{}").unwrap_err();
+        assert!(unknown.issue.contains("unknown tool name"));
+    }
+
+    #[test]
+    fn extract_xml_tool_call_parses_leaked_block() {
+        let leaked = "Sure, checking now.\n<tool_call>{\"name\":\"view_file\",\"arguments\":{\"path\":\"src/alpha.rs\"}}</tool_call>";
+        let (name, args, visible) = extract_xml_tool_call(leaked).unwrap();
+        assert_eq!(name, "view_file");
+        let req = ToolRequest::from_provider_detailed(&name, &args).unwrap();
+        assert_eq!(req.arguments["path"], "src/alpha.rs");
+        assert_eq!(visible, "Sure, checking now.");
     }
 }
