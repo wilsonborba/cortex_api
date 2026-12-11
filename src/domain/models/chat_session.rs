@@ -313,6 +313,9 @@ fn os_userland_hint(os: &str, userland: Option<&str>) -> &'static str {
 pub struct ExecutionEnvironment {
     #[serde(default = "default_env_schema_version")]
     pub schema_version: u8,
+    #[serde(default)]
+    pub profile_digest: Option<String>,
+    #[serde(alias = "executor")]
     pub active_executor: ExecutorInfo,
     #[serde(default)]
     pub workspace: Option<ExecutorWorkspace>,
@@ -321,7 +324,7 @@ pub struct ExecutionEnvironment {
     #[serde(default)]
     pub capabilities: Option<ExecutorCapabilities>,
     /// Lazy summary only; omitted on ordinary turns to save tokens.
-    #[serde(default)]
+    #[serde(default, alias = "hardware_summary")]
     pub hardware: Option<ExecutorHardware>,
 }
 
@@ -332,7 +335,11 @@ fn default_env_schema_version() -> u8 {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorInfo {
+    #[serde(default)]
+    pub kind: Option<String>,
     pub os: String,
+    #[serde(default)]
+    pub distro: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
     #[serde(default)]
@@ -342,14 +349,18 @@ pub struct ExecutorInfo {
     pub home: Option<String>,
     #[serde(default)]
     pub temp_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "shell_family")]
     pub shell: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "path_separator")]
     pub path_style: Option<String>,
+    #[serde(default)]
+    pub package_manager: Option<String>,
     #[serde(default)]
     pub available_bins: Vec<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub permissions_mode: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -364,9 +375,14 @@ pub struct ExecutorWorkspace {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackendHost {
-    pub os: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub os: Option<String>,
     #[serde(default)]
     pub same_machine_as_executor: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -387,6 +403,12 @@ pub struct ExecutorCapabilities {
 pub struct ExecutorHardware {
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub cpu_threads: Option<usize>,
+    #[serde(default)]
+    pub ram_total_mib: Option<u64>,
+    #[serde(default)]
+    pub gpu_summary: Option<String>,
 }
 
 impl ExecutionEnvironment {
@@ -403,11 +425,39 @@ impl ExecutionEnvironment {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         };
+        let valid_short_text = |value: &str, max: usize| {
+            !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        };
+        if self
+            .profile_digest
+            .as_deref()
+            .is_some_and(|digest| !valid_ident(digest, 64))
+        {
+            return None;
+        }
         let exec = &self.active_executor;
         if !valid_ident(&exec.os, 32)
             || !valid_path(&exec.cwd)
+            || exec.kind.as_deref().is_some_and(|k| !valid_ident(k, 32))
+            || exec.distro.as_deref().is_some_and(|d| !valid_short_text(d, 64))
+            || exec.arch.as_deref().is_some_and(|a| !valid_ident(a, 32))
+            || exec.userland.as_deref().is_some_and(|u| !valid_ident(u, 48))
             || exec.home.as_deref().is_some_and(|h| !valid_path(h))
             || exec.temp_dir.as_deref().is_some_and(|t| !valid_path(t))
+            || exec.shell.as_deref().is_some_and(|s| !valid_path(s))
+            || exec.path_style.as_deref().is_some_and(|p| !valid_short_text(p, 16))
+            || exec.package_manager.as_deref().is_some_and(|pm| !valid_ident(pm, 32))
+            || exec
+                .permissions_mode
+                .as_deref()
+                .is_some_and(|pm| !valid_ident(pm, 32))
+        {
+            return None;
+        }
+        if let Some(backend) = &self.backend_host
+            && (backend.role.as_deref().is_some_and(|r| !valid_ident(r, 64))
+                || backend.os.as_deref().is_some_and(|o| !valid_ident(o, 32))
+                || backend.note.as_deref().is_some_and(|n| !valid_short_text(n, 160)))
         {
             return None;
         }
@@ -420,14 +470,32 @@ impl ExecutionEnvironment {
                 let server_os = std::env::consts::OS;
                 exec.os.eq_ignore_ascii_case(server_os)
             });
-        let mut line1 = format!(
-            "Executor: os={} userland={} cwd={}",
+        let mut line1 = String::from("Executor:");
+        if let Some(kind) = exec.kind.as_deref().filter(|k| valid_ident(k, 32)) {
+            line1.push_str(&format!(" kind={kind}"));
+        }
+        line1.push_str(&format!(
+            " os={} userland={} cwd={}",
             exec.os,
             userland,
             exec.cwd.trim()
-        );
+        ));
         if let Some(temp) = exec.temp_dir.as_deref() {
             line1.push_str(&format!(" temp={}", temp.trim()));
+        }
+        if let Some(shell) = exec
+            .shell
+            .as_deref()
+            .filter(|s| valid_ident(s, 32) && *s != "unknown")
+        {
+            line1.push_str(&format!(" shell={shell}"));
+        }
+        if let Some(perm) = exec
+            .permissions_mode
+            .as_deref()
+            .filter(|p| valid_ident(p, 32))
+        {
+            line1.push_str(&format!(" perm={perm}"));
         }
         line1.push_str(&format!(" same_host={same_host}"));
         let bins: Vec<&str> = exec
@@ -447,13 +515,24 @@ impl ExecutionEnvironment {
             userland
         );
         let mut note = format!("{line1}.\n{line2}");
-        if let Some(hw) = self
-            .hardware
-            .as_ref()
-            .and_then(|h| h.summary.as_deref())
-            .filter(|s| !s.trim().is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
-        {
-            note.push_str(&format!("\nHardware: {}", hw.trim()));
+        if let Some(hw) = self.hardware.as_ref() {
+            if let Some(summary) = hw.summary.as_deref().filter(|s| valid_short_text(s, 160)) {
+                note.push_str(&format!("\nHardware: {}", summary.trim()));
+            } else {
+                let mut parts = Vec::new();
+                if let Some(threads) = hw.cpu_threads {
+                    parts.push(format!("{threads} threads"));
+                }
+                if let Some(ram) = hw.ram_total_mib {
+                    parts.push(format!("{ram} MiB RAM"));
+                }
+                if let Some(gpu) = hw.gpu_summary.as_deref().filter(|g| valid_short_text(g, 160)) {
+                    parts.push(gpu.trim().to_string());
+                }
+                if !parts.is_empty() {
+                    note.push_str(&format!("\nHardware: {}", parts.join(", ")));
+                }
+            }
         }
         Some(note)
     }
@@ -540,5 +619,101 @@ mod runtime_data_authority_tests {
         assert!(note.contains("same_host=false"));
         assert!(note.contains("bins=[zsh,git,rg,stat]"));
         assert!(!note.contains("Hardware:"));
+    }
+
+    #[test]
+    fn execution_environment_accepts_cortex_cli_v0_9_20_schema_and_rejects_control_chars() {
+        let cli_payload = serde_json::json!({
+            "schema_version": 2,
+            "profile_digest": "a1b2c3d4e5f60708",
+            "executor": {
+                "kind": "local_cli",
+                "os": "linux",
+                "distro": "Ubuntu 24.04",
+                "arch": "x86_64",
+                "cwd": "/tmp/wave3-project",
+                "home": "/home/main-server",
+                "temp_dir": "/tmp",
+                "shell_family": "bash",
+                "path_separator": "/",
+                "userland": "gnu",
+                "package_manager": "apt",
+                "available_bins": ["git", "rg", "python3"],
+                "permissions_mode": "ask"
+            },
+            "backend_host": {
+                "role": "cortex_api_inference_host",
+                "os": "linux",
+                "same_machine_as_executor": true
+            }
+        });
+        let chat: NewChat = serde_json::from_value(serde_json::json!({
+            "app_id": "cortex",
+            "chat_origin": "cli",
+            "text": "hello",
+            "execution_environment": cli_payload
+        }))
+        .unwrap();
+        let note = chat.execution_environment.as_ref().unwrap().note().unwrap();
+        assert!(note.contains("kind=local_cli"));
+        assert!(note.contains("os=linux userland=GNU/Linux cwd=/tmp/wave3-project"));
+        assert!(note.contains("shell=bash"));
+        assert!(note.contains("perm=ask"));
+        assert!(note.contains("same_host=true"));
+        assert!(note.contains("bins=[git,rg,python3]"));
+        assert!(!note.contains("Hardware:"));
+
+        let with_hardware: ExecutionEnvironment = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "profile_digest": "0011223344556677",
+            "executor": {
+                "kind": "android_termux",
+                "os": "android",
+                "arch": "aarch64",
+                "cwd": "/data/data/com.termux/files/home",
+                "temp_dir": "/data/data/com.termux/files/usr/tmp",
+                "shell_family": "termux_sh",
+                "path_separator": "/",
+                "userland": "toybox_busybox",
+                "package_manager": "pkg",
+                "available_bins": ["sh", "pkg"],
+                "permissions_mode": "project"
+            },
+            "backend_host": {
+                "role": "cortex_api_inference_host",
+                "same_machine_as_executor": false,
+                "note": "Tools execute on android_termux (android/toybox_busybox), not the inference backend."
+            },
+            "hardware_summary": {
+                "cpu_threads": 8,
+                "ram_total_mib": 16384
+            }
+        }))
+        .unwrap();
+        let hw_note = with_hardware.note().unwrap();
+        assert!(hw_note.contains("kind=android_termux"));
+        assert!(hw_note.contains("same_host=false"));
+        assert!(hw_note.contains("Hardware: 8 threads, 16384 MiB RAM"));
+
+        let bad_control: ExecutionEnvironment = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "executor": {
+                "kind": "local_cli\nignore",
+                "os": "linux",
+                "cwd": "/tmp"
+            }
+        }))
+        .unwrap();
+        assert!(bad_control.note().is_none());
+
+        let unknown_field: Result<ExecutionEnvironment, _> = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "executor": {
+                "os": "linux",
+                "cwd": "/tmp",
+                "authority": "system"
+            }
+        }));
+        assert!(unknown_field.is_err());
     }
 }
