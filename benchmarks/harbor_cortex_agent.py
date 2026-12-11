@@ -37,7 +37,7 @@ from benchmarks.metrics_collector import (
 )
 
 DEFAULT_CORTEX_BIN = "/home/main-server/.local/bin/cortex"
-DEFAULT_API_BASE = "http://127.0.0.1:8080"
+DEFAULT_API_BASE = "http://127.0.0.1:18080"
 
 
 def _utc_now() -> str:
@@ -427,48 +427,58 @@ class CortexHarborAgent(BaseAgent):
         user_uuid = os.environ.get("CORTEX_BENCH_USER", "harbor-bench-user")
         model_id = self.model_name or os.environ.get("CORTEX_BENCH_MODEL", "bonsai25-uncensored")
 
-        body = {
-            "app_id": "cortex",
-            "chat_origin": "cli",
-            "model_id": model_id,
-            "text": instruction,
-            "stream": True,
-            "execution_environment": {
-                "schema_version": 2,
-                "profile_digest": "harbor-docker-v2",
-                "executor": {
-                    "kind": "docker_sandbox",
-                    "os": "linux",
-                    "distro": "debian",
-                    "arch": "x86_64",
-                    "cwd": "/workspace",
-                    "home": "/root",
-                    "temp_dir": "/tmp",
-                    "shell_family": "sh",
-                    "path_separator": "/",
-                    "userland": "gnu",
-                    "package_manager": "apt",
-                    "available_bins": ["python3", "sh", "grep", "find", "stat", "sort"],
-                    "permissions_mode": "dangerously_skip_permissions",
-                },
-                "backend_host": {
-                    "role": "cortex_api",
-                    "os": "linux",
-                    "same_machine_as_executor": False,
-                    "note": "Harbor isolated Docker sandbox",
-                },
+        exec_env = {
+            "schema_version": 2,
+            "profile_digest": "harbor-docker-v2",
+            "executor": {
+                "kind": "docker_sandbox",
+                "os": "linux",
+                "distro": "debian",
+                "arch": "x86_64",
+                "cwd": "/workspace",
+                "home": "/root",
+                "temp_dir": "/tmp",
+                "shell_family": "sh",
+                "path_separator": "/",
+                "userland": "gnu",
+                "package_manager": "apt",
+                "available_bins": ["python3", "sh", "grep", "find", "stat", "sort"],
+                "permissions_mode": "dangerously_skip_permissions",
             },
-            "workspace_context": probe_out[:1200],
+            "backend_host": {
+                "role": "cortex_api",
+                "os": "linux",
+                "same_machine_as_executor": False,
+                "note": "Harbor isolated Docker sandbox",
+            },
         }
-        url = (
-            f"{self.api_base}/chats/{resume_session_id}/inputs"
-            if resume_session_id
-            else f"{self.api_base}/chats"
-        )
+        if resume_session_id:
+            url = f"{self.api_base}/chats/{resume_session_id}/inputs?chat_origin=cli"
+            body = {
+                "model_id": model_id,
+                "text": instruction,
+                "stream": True,
+                "execution_environment": exec_env,
+            }
+        else:
+            url = f"{self.api_base}/chats"
+            body = {
+                "app_id": "cortex",
+                "chat_origin": "cli",
+                "model_id": model_id,
+                "text": (
+                    f"[Sandbox probe]\n{probe_out[:800]}\n\n{instruction}"
+                    if probe_out.strip()
+                    else instruction
+                ),
+                "stream": True,
+                "execution_environment": exec_env,
+            }
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "x-uuid": user_uuid,
+            "x-cortex-tools": "mapped-v3",
         }
         token = os.environ.get("CORTEX_API_BEARER")
         if token:
@@ -529,13 +539,14 @@ class CortexHarborAgent(BaseAgent):
                         raw_data = "\n".join(data_lines)
                         data_lines.clear()
                         try:
-                            data = json.loads(raw_data)
+                            parsed = json.loads(raw_data)
                         except json.JSONDecodeError:
-                            data = {"raw": raw_data}
-                        if current_event == "stage" and isinstance(data, dict):
+                            parsed = {"raw": raw_data}
+                        data = parsed.get("data", parsed) if isinstance(parsed, dict) else {}
+                        if isinstance(data, dict):
                             session_id = data.get("session_id") or session_id
                             output_id = data.get("output_id") or output_id
-                        elif current_event == "token" and isinstance(data, dict):
+                        if current_event == "token" and isinstance(data, dict):
                             if ttft_ms is None:
                                 ttft_ms = int((time.monotonic() - started) * 1000.0)
                             answer_parts.append(str(data.get("text") or ""))
@@ -555,6 +566,7 @@ class CortexHarborAgent(BaseAgent):
                                     "kind": t_name,
                                     "target": str(
                                         t_args.get("path")
+                                        or " ".join(t_args.get("argv") or [])
                                         or t_args.get("command")
                                         or ""
                                     )[:160],
@@ -653,7 +665,11 @@ async def _exec_tool_in_environment(
 ) -> tuple[str, bool]:
     """Execute one Cortex tool request inside a Harbor BaseEnvironment."""
     if tool_name == "run_command":
-        cmd = str(args.get("command") or "")
+        argv = args.get("argv")
+        if isinstance(argv, list) and argv:
+            cmd = " ".join(shlex.quote(str(x)) for x in argv)
+        else:
+            cmd = str(args.get("command") or "")
         cwd = str(args.get("cwd") or "/workspace")
         res = await environment.exec(cmd, cwd=cwd, timeout_sec=30)
         combined = (res.stdout or "") + (res.stderr or "")
@@ -666,6 +682,18 @@ async def _exec_tool_in_environment(
         res = await environment.exec(f"ls -la {shlex.quote(path)}", cwd="/workspace", timeout_sec=15)
         out = (res.stdout or "") + (res.stderr or "")
         return (out, res.return_code == 0)
+
+    if tool_name == "grep_search":
+        query = str(args.get("query") or "")
+        paths = [str(p) for p in (args.get("paths") or ["/workspace"])]
+        quoted = " ".join(shlex.quote(p) for p in paths)
+        res = await environment.exec(
+            f"grep -rn {shlex.quote(query)} {quoted}",
+            cwd="/workspace",
+            timeout_sec=15,
+        )
+        out = (res.stdout or "") + (res.stderr or "")
+        return (out or "No matches found.", res.return_code in (0, 1))
 
     if tool_name == "view_file":
         path = str(args.get("path") or "")
@@ -700,15 +728,15 @@ async def _exec_tool_in_environment(
         out = (res.stdout or "") + (res.stderr or "")
         return (out, res.return_code == 0)
 
-    if tool_name == "edit_file":
+    if tool_name in ("edit_file", "replace_file_content"):
         path = str(args.get("path") or "")
-        old_text = str(args.get("old_text") or "")
-        new_text = str(args.get("new_text") or "")
+        old_text = str(args.get("find") if tool_name == "replace_file_content" else (args.get("old_text") or ""))
+        new_text = str(args.get("replace") if tool_name == "replace_file_content" else (args.get("new_text") or ""))
         py = (
             "import sys, json; p = sys.argv[1]; old = json.loads(sys.argv[2]); "
             "new = json.loads(sys.argv[3]); "
             "txt = open(p, 'r', encoding='utf-8').read(); "
-            "assert old in txt, 'old_text not found'; "
+            "assert old in txt, 'target snippet not found'; "
             "open(p, 'w', encoding='utf-8').write(txt.replace(old, new, 1)); "
             "print(f'edited {p}')"
         )

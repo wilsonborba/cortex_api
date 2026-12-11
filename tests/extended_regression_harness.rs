@@ -178,15 +178,15 @@ struct TaskDriverStats {
 }
 
 struct BenchDriver {
-    prism: Arc<cortex_api::dal::remote::prism::Prism>,
+    router: Arc<cortex_api::dal::remote::model_router::ModelRouter>,
     active_task: Mutex<String>,
     stats: Mutex<HashMap<String, TaskDriverStats>>,
 }
 
 impl BenchDriver {
-    fn new(prism: Arc<cortex_api::dal::remote::prism::Prism>) -> Self {
+    fn new(router: Arc<cortex_api::dal::remote::model_router::ModelRouter>) -> Self {
         Self {
-            prism,
+            router,
             active_task: Mutex::new("none".into()),
             stats: Mutex::new(HashMap::new()),
         }
@@ -210,7 +210,7 @@ impl ModelDriver for BenchDriver {
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
             let task_id = self.active_task.lock().unwrap().clone();
-            let result = self.prism.call(output, input, events, cancel).await;
+            let result = self.router.call(output, input, events, cancel).await;
             let mut map = self.stats.lock().unwrap();
             let entry = map.entry(task_id).or_default();
             entry.llm_calls += 1;
@@ -350,17 +350,77 @@ async fn spawn_stub_hippocampus() -> String {
             }),
         )
         .route(
+            "/api/v1/graph/nodes/{node}",
+            get(
+                |State(db): State<StubHippoState>,
+                 Path(node): Path<String>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let id = node.strip_prefix("resource:").unwrap_or(&node);
+                    let guard = db.lock().unwrap();
+                    let Some(f) = guard.get(id) else {
+                        return (StatusCode::NOT_FOUND, Json(json!({}))).into_response();
+                    };
+                    if let Some(user) = q.get("user_uuid_id")
+                        && user != &f.user_id
+                    {
+                        return (StatusCode::NOT_FOUND, Json(json!({}))).into_response();
+                    }
+                    Json(json!({
+                        "data": {
+                            "node": {
+                                "id": format!("resource:{}", f.resource_id),
+                                "label": f.name,
+                                "node_type": "file",
+                                "metadata": {
+                                    "content_type": f.content_type,
+                                    "size_bytes": f.bytes.len(),
+                                }
+                            },
+                            "nodes": [{
+                                "id": f.memory_id,
+                                "node_type": "memory",
+                                "metadata": {
+                                    "workspace_id": f.workspace_id,
+                                    "app_id": f.app_id,
+                                    "user_uuid_id": f.user_id,
+                                    "content": f.extracted_text,
+                                }
+                            }],
+                            "edges": [{
+                                "source_id": f.memory_id,
+                                "target_id": format!("resource:{}", f.resource_id),
+                            }]
+                        }
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/resources/{id}/content",
+            get(|State(db): State<StubHippoState>, Path(id): Path<String>| async move {
+                let guard = db.lock().unwrap();
+                let Some(f) = guard.get(&id) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                ([(header::CONTENT_TYPE, f.content_type.clone())], f.bytes.clone()).into_response()
+            }),
+        )
+        .route(
             "/api/v1/memories",
             post(|| async {
                 (
                     StatusCode::CREATED,
-                    Json(json!({"data": {"id": Uuid::now_v7().to_string()}})),
+                    Json(json!({"data": {"id": format!("mem-{}", Uuid::now_v7())}})),
                 )
             })
             .get(|Query(_): Query<HashMap<String, String>>| async {
                 Json(json!({"data": {"memories": []}}))
             }),
         )
+        .route("/api/v1/memories/delete", post(|| async { Json(json!({"data": {"deleted": 0}})) }))
+        .route("/api/v1/search", post(|| async { Json(json!({"data": []})) }))
+        .route("/api/v1/entities/match", post(|| async { Json(json!({"data": []})) }))
         .route("/api/v1/memories/search", post(|| async { Json(json!({"data": []})) }))
         .route("/api/v1/memories/overview", get(|| async { Json(json!({"data": []})) }))
         .with_state(state);
@@ -377,6 +437,25 @@ async fn spawn_stub_run_store() -> String {
     type Docs = Arc<Mutex<HashMap<String, Value>>>;
     let docs: Docs = Arc::new(Mutex::new(HashMap::new()));
     let router = Router::new()
+        .route(
+            "/runs/_all_docs",
+            post(|State(db): State<Docs>, Json(body): Json<Value>| async move {
+                let db = db.lock().unwrap();
+                let rows = body["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|key| {
+                        let id = key.as_str()?;
+                        Some(match db.get(id) {
+                            Some(value) => json!({"id": id, "key": id, "doc": value}),
+                            None => json!({"key": id, "error": "not_found"}),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Json(json!({"rows": rows}))
+            }),
+        )
         .route("/runs", post(|| async { Json(json!({"ok": true})) }))
         .route(
             "/runs/{id}",
@@ -796,7 +875,7 @@ async fn run_streaming_turn(
 ) -> TurnTrace {
     let started = Instant::now();
     let url = match session_id {
-        Some(id) => format!("{base_url}/chats/{id}/inputs"),
+        Some(id) => format!("{base_url}/chats/{id}/inputs?chat_origin=cli"),
         None => format!("{base_url}/chats"),
     };
     let response = client
@@ -813,7 +892,7 @@ async fn run_streaming_turn(
         let body = response.text().await.unwrap_or_default();
         let err_num = serde_json::from_str::<Value>(&body)
             .ok()
-            .and_then(|v| v["process"]["number"].as_u64())
+            .and_then(|v| v["data"]["error_number"].as_u64().or_else(|| v["process"]["number"].as_u64()))
             .unwrap_or(status.as_u16() as u64);
         return TurnTrace {
             session_id,
@@ -1196,7 +1275,7 @@ async fn section28_extended_regression_suite() {
     let docs = RemoteDocuments::new(RunDatabase::Test).unwrap();
     docs.initialize().await.unwrap();
     let remote_cli = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone(), docs)),
+        Arc::new(PostgresRemoteCliStore::new(pool.clone(), docs.clone())),
         cache.clone(),
         &config,
     );
@@ -1206,20 +1285,32 @@ async fn section28_extended_regression_suite() {
         base: prism_url,
     });
     use cortex_api::dal::remote::prism::PrismProcessControl;
-    assert!(
-        supervisor
-            .is_running(ModelProfile::Bonsai25Uncensored)
-            .await
-            .unwrap_or(false),
-        "Prism must be running on 127.0.0.1:29100"
-    );
+    let target_profile = ModelProfile::from_id(&model).unwrap_or(ModelProfile::Bonsai25Uncensored);
+    if target_profile.uses_prism() {
+        assert!(
+            supervisor
+                .is_running(target_profile)
+                .await
+                .unwrap_or(false),
+            "Prism {model} must be running on 127.0.0.1:29100"
+        );
+    }
 
+    let ollama = Arc::new(cortex_api::dal::remote::ollama::Ollama::new(
+        config.clone(),
+        queue.clone(),
+    ));
     let prism = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
         config.clone(),
         queue.clone(),
         supervisor,
     ));
-    let driver = Arc::new(BenchDriver::new(prism));
+    let router = Arc::new(cortex_api::dal::remote::model_router::ModelRouter::new(
+        ollama,
+        prism,
+        queue.clone(),
+    ));
+    let driver = Arc::new(BenchDriver::new(router));
     let driver_dyn: Arc<dyn ModelDriver> = driver.clone();
 
     let run_store = Arc::new(
@@ -1245,9 +1336,12 @@ async fn section28_extended_regression_suite() {
         4,
         2,
         8192,
-    );
+    )
+    .with_remote_cli(remote_cli.clone());
     let runtime = Arc::new(ChatRuntime {
-        history: History::new(chats.clone(), cache.clone(), &config).unwrap(),
+        history: History::new(chats.clone(), cache.clone(), &config)
+            .unwrap()
+            .with_compaction_documents(docs.clone()),
         files: FileProxy {
             hippocampus: hippocampus.clone(),
             extractor: DocumentExtractor::new(&config),
@@ -1548,7 +1642,7 @@ async fn section28_extended_regression_suite() {
             .json()
             .await
             .unwrap();
-        let file_id = up["data"]["id"].as_str().unwrap().to_owned();
+        let file_id = up["data"]["file_id"].as_str().unwrap().to_owned();
         let t1 = run_streaming_turn(
             &http,
             &base_url,
@@ -1572,8 +1666,6 @@ async fn section28_extended_regression_suite() {
             &base_url,
             t1.session_id,
             json!({
-                "app_id": "cortex",
-                "chat_origin": "cli",
                 "model_id": model,
                 "text": "Without calling local disk tools, what exact token and file name came from Turn 1?",
                 "stream": true
@@ -1609,17 +1701,17 @@ async fn section28_extended_regression_suite() {
     {
         driver.set_task("R05");
         let ws = TempDir::new().unwrap();
-        let mut paste = String::with_capacity(26_000);
-        for i in 0..550 {
-            if i == 210 {
-                paste.push_str("entry_210 marker=PASTE_HEAD_3319 status=ok\n");
-            } else if i == 490 {
-                paste.push_str("entry_490 marker=PASTE_TAIL_9921 status=ok\n");
+        let mut paste = String::with_capacity(25_200);
+        for i in 0..450 {
+            if i == 150 {
+                paste.push_str("entry_150 marker=PASTE_HEAD_3319 status=ok\n");
+            } else if i == 440 {
+                paste.push_str("entry_440 marker=PASTE_TAIL_9921 status=ok\n");
             } else {
                 paste.push_str(&format!("entry_{i:03} worker=node-02 cpu=12 mem=256 status=nominal\n"));
             }
         }
-        assert!(paste.len() >= 24_576);
+        assert!(paste.len() >= 24_576 && paste.len() <= 26_000, "bytes={}", paste.len());
         let tr = run_streaming_turn(
             &http,
             &base_url,
@@ -1628,7 +1720,7 @@ async fn section28_extended_regression_suite() {
                 "app_id": "cortex",
                 "chat_origin": "cli",
                 "model_id": model,
-                "text": format!("Read this log block carefully and return ONLY the two exact marker tokens from entry_210 and entry_490:\n{paste}"),
+                "text": format!("Read this log block carefully and return ONLY the two exact marker tokens from entry_150 and entry_440:\n{paste}"),
                 "stream": true
             }),
             ws.path(),
@@ -1691,8 +1783,6 @@ async fn section28_extended_regression_suite() {
                 &base_url,
                 sid,
                 json!({
-                    "app_id": "cortex",
-                    "chat_origin": "cli",
                     "model_id": model,
                     "text": format!("Checkpoint {turn_idx}: reply ACK_{turn_idx} only. {padding}"),
                     "stream": true
@@ -1710,8 +1800,6 @@ async fn section28_extended_regression_suite() {
             &base_url,
             sid,
             json!({
-                "app_id": "cortex",
-                "chat_origin": "cli",
                 "model_id": model,
                 "text": "From our execution state in this session, what exact port number did we write into target_cfg.toml in Turn 1?",
                 "stream": true
@@ -1795,8 +1883,6 @@ async fn section28_extended_regression_suite() {
             &base_url,
             t1.session_id,
             json!({
-                "app_id": "cortex",
-                "chat_origin": "cli",
                 "model_id": model,
                 "text": "Now we switched to macOS at /Users/dev/proj. Read /Users/dev/proj/mac.txt and state its token.",
                 "stream": true,
@@ -1851,7 +1937,11 @@ async fn section28_extended_regression_suite() {
             .json()
             .await
             .unwrap();
-        let remote_id = reg["data"]["id"].as_str().unwrap_or_default().to_owned();
+        let remote_id = reg["data"]["session_id"]
+            .as_str()
+            .or_else(|| reg["data"]["id"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         let fail_turn = run_streaming_turn(
             &http,
             &base_url,
@@ -1860,8 +1950,9 @@ async fn section28_extended_regression_suite() {
                 "app_id": "cortex",
                 "chat_origin": "cli",
                 "remote_session_id": remote_id,
-                "model_id": "nonexistent-invalid-model",
-                "text": "Trigger intentional invalid-model remote turn failure.",
+                "model_id": model,
+                "file_ids": ["01a00000-0000-7000-8000-000000000000"],
+                "text": "Read the missing attachment for remote failure test.",
                 "stream": true
             }),
             ws.path(),
@@ -1871,7 +1962,7 @@ async fn section28_extended_regression_suite() {
         )
         .await;
         let list_res: Value = http
-            .get(format!("{base_url}/chats?remote_controlled_only=true"))
+            .get(format!("{base_url}/chats?remote_controlled_only=true&chat_origin=cli"))
             .header("x-uuid", "ext-bench-user")
             .send()
             .await
@@ -1879,10 +1970,11 @@ async fn section28_extended_regression_suite() {
             .json()
             .await
             .unwrap();
-        let has_remote_chat = list_res["data"]["chats"]
+        let has_remote_chat = list_res["data"]
             .as_array()
             .is_some_and(|arr| !arr.is_empty());
-        let ok = fail_turn.http_status >= 400 && has_remote_chat;
+        let failed_detected = fail_turn.http_status >= 400 || !fail_turn.sse_errors.is_empty();
+        let ok = failed_detected && has_remote_chat;
         tasks.push(summarize_extended_task(
             "R08",
             "remote_failed_history",
@@ -1891,8 +1983,8 @@ async fn section28_extended_regression_suite() {
             ok,
             false,
             2,
-            u64::from(fail_turn.http_status >= 400) + u64::from(has_remote_chat),
-            format!("fail_status={}, has_remote_chat={has_remote_chat}", fail_turn.http_status),
+            u64::from(failed_detected) + u64::from(has_remote_chat),
+            format!("fail_status={}, sse_errors={:?}, has_remote_chat={has_remote_chat}", fail_turn.http_status, fail_turn.sse_errors),
             &[],
             &[fail_turn],
             driver.take_stats("R08"),
@@ -2008,7 +2100,7 @@ async fn section28_extended_regression_suite() {
         label,
         ablation,
         model_id: model,
-        context_tokens: config.bonsai_context_tokens,
+        context_tokens: target_profile.context_tokens(&config),
         generated_at: chrono::Utc::now().to_rfc3339(),
         aggregate,
         resources,
@@ -2093,4 +2185,191 @@ fn extended_regression_suite_tasks_and_15_metrics_validate() {
     assert_eq!(agg.total_calls, 2);
     assert_eq!(agg.avg_ttft_ms, Some(15.0));
     assert_eq!(agg.peak_vram_mb, 6432);
+}
+
+#[tokio::test]
+#[ignore = "Isolated benchmark HTTP server for Harbor and BFCL evaluation"]
+async fn serve_isolated_bench_api() {
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("srv_bench_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+
+    let hippo_url = spawn_stub_hippocampus().await;
+    let runs_url = spawn_stub_run_store().await;
+    let prism_url = std::env::var("CORTEX_STAGING_PRISM_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:29100".into());
+
+    let mut config = Config {
+        prism_url: prism_url.clone(),
+        hippocampus_url: hippo_url,
+        bonsai_enabled: true,
+        prism_server_path: "/opt/prism/current/llama-server".into(),
+        bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
+        prism_profile_path: "/run/prism/profile".into(),
+        bench_ablation: cortex_api::domain::models::model_profile::HarnessAblationProfile::from_env(),
+        ..Config::default()
+    };
+    if let Some(ctx) = Config::bonsai_context_tokens_from_env() {
+        config.bonsai_context_tokens = ctx;
+    }
+
+    let (_, cache) = RedisCache::from_test_environment().expect("CORTEX_TEST_REDIS_URL required");
+    let docs = RemoteDocuments::new(RunDatabase::Test).unwrap();
+    docs.initialize().await.unwrap();
+    let remote_cli = RemoteCliService::new(
+        Arc::new(PostgresRemoteCliStore::new(pool.clone(), docs.clone())),
+        cache.clone(),
+        &config,
+    );
+    let queue = Scheduler::new(Arc::new(BenchLedger));
+    let supervisor = Arc::new(BorrowedPrism {
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
+        base: prism_url,
+    });
+    let ollama = Arc::new(cortex_api::dal::remote::ollama::Ollama::new(
+        config.clone(),
+        queue.clone(),
+    ));
+    let prism = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
+        config.clone(),
+        queue.clone(),
+        supervisor,
+    ));
+    let router = Arc::new(cortex_api::dal::remote::model_router::ModelRouter::new(
+        ollama,
+        prism,
+        queue.clone(),
+    ));
+    let driver: Arc<dyn ModelDriver> = Arc::new(BenchDriver::new(router));
+    let run_store = Arc::new(
+        RunStore::new(&config, reqwest::Url::parse(&runs_url).unwrap(), "u".into(), "p".into())
+            .unwrap(),
+    );
+    let ledger = Arc::new(RedisLedger::new(
+        cache.clone(),
+        run_store.clone(),
+        config.local_queue_name.into(),
+    ));
+    let shield = Arc::new(SecurityShield::new(&config, Arc::new(CleanOrRuleShield)).unwrap());
+    let hippocampus = Hippocampus::new(&config).unwrap().with_overview_cache(cache.clone());
+    let chats = Chats { pool: pool.clone() };
+    let temporary = TemporaryChats::new(&config, cache.clone());
+    let personas = Personas {
+        hippocampus: hippocampus.clone(),
+        shield: shield.clone(),
+    };
+    let agent_runs = AgentRunService::new(
+        Arc::new(PostgresAgentRunStore::new(pool.clone())),
+        120_000,
+        4,
+        2,
+        8192,
+    )
+    .with_remote_cli(remote_cli.clone());
+    let runtime = Arc::new(ChatRuntime {
+        history: History::new(chats.clone(), cache.clone(), &config)
+            .unwrap()
+            .with_compaction_documents(docs.clone()),
+        files: FileProxy {
+            hippocampus: hippocampus.clone(),
+            extractor: DocumentExtractor::new(&config),
+            transcriber: Arc::new(NoAudio),
+            temporary: temporary.clone(),
+            config: config.clone(),
+        },
+        temporary,
+        recall: MemoryRecall::new(&config, hippocampus.clone(), shield.clone()),
+        web: WebRetriever::new(
+            &config,
+            WebSearch::new(&config).unwrap(),
+            PageReader::new(&config).unwrap(),
+            shield.clone(),
+            driver.clone(),
+        ),
+        thinking: Thinking::new(&config, driver),
+        memories: ExchangeMemories {
+            repo: chats.clone(),
+            hippocampus: hippocampus.clone(),
+        },
+        runs: RunEvidence::new(run_store.clone()).with_provider_usage(chats.pool.clone()),
+        telemetry: TelemetryReads {
+            store: run_store.clone(),
+            timing: TimingStore::new(&config, cache.clone()),
+            config: config.clone(),
+        },
+        journal: EventJournal::new(cache.clone(), &config).unwrap(),
+        controls: Default::default(),
+        agent_runs: agent_runs.clone(),
+        personas: personas.clone(),
+        shield,
+        chats: chats.clone(),
+        config: config.clone(),
+    });
+    let app = app_router(AppServices {
+        config: config.clone(),
+        runtime,
+        personas,
+        chat_delete: ChatDelete {
+            history: ChatHistory {
+                repo: chats.clone(),
+                config: config.clone(),
+                hippocampus: hippocampus.clone(),
+                runs: None,
+            },
+            hippocampus: hippocampus.clone(),
+        },
+        telemetry_reads: TelemetryReads {
+            store: run_store,
+            timing: TimingStore::new(&config, cache.clone()),
+            config: config.clone(),
+        },
+        memory_graph: MemoryGraph {
+            hippocampus,
+            config: config.clone(),
+            records: None,
+            cache,
+        },
+        chats,
+        logs: LogHub::new(&config),
+        ledger,
+        remote_cli,
+        agent_runs,
+        android_releases: None,
+    });
+
+    let port = std::env::var("CORTEX_BENCH_PORT").unwrap_or_else(|_| "18080".into());
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let max_secs: u64 = std::env::var("CORTEX_BENCH_SERVER_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(900);
+    println!("BENCH_API_READY http://{addr} ablation={:?} ctx={}", config.bench_ablation.level, config.bonsai_context_tokens);
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
+    tokio::select! {
+        _ = server => {},
+        _ = tokio::time::sleep(Duration::from_secs(max_secs)) => {},
+    }
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(&admin)
+        .await;
 }

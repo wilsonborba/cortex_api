@@ -243,40 +243,40 @@ impl HarnessAblationProfile {
             },
             HarnessAblationLevel::B => Self {
                 level,
-                use_persistent_ledger: false,
+                use_persistent_ledger: true,
+                hierarchical_tool_discovery: false,
+                command_doc_cache: false,
+                active_command_probe: false,
+                measured_bpt_calibration: false,
+                compact_tool_schemas: false,
+                task_state_ledger: true,
+                max_iterations_boost: 0,
+            },
+            HarnessAblationLevel::C => Self {
+                level,
+                use_persistent_ledger: true,
                 hierarchical_tool_discovery: true,
                 command_doc_cache: false,
                 active_command_probe: false,
                 measured_bpt_calibration: false,
                 compact_tool_schemas: true,
-                task_state_ledger: false,
-                max_iterations_boost: 0,
-            },
-            HarnessAblationLevel::C => Self {
-                level,
-                use_persistent_ledger: false,
-                hierarchical_tool_discovery: true,
-                command_doc_cache: false,
-                active_command_probe: false,
-                measured_bpt_calibration: true,
-                compact_tool_schemas: true,
-                task_state_ledger: false,
+                task_state_ledger: true,
                 max_iterations_boost: 0,
             },
             HarnessAblationLevel::D => Self {
                 level,
-                use_persistent_ledger: false,
+                use_persistent_ledger: true,
                 hierarchical_tool_discovery: true,
                 command_doc_cache: true,
-                active_command_probe: false,
-                measured_bpt_calibration: true,
+                active_command_probe: true,
+                measured_bpt_calibration: false,
                 compact_tool_schemas: true,
                 task_state_ledger: true,
                 max_iterations_boost: 0,
             },
             HarnessAblationLevel::E => Self {
                 level,
-                use_persistent_ledger: false,
+                use_persistent_ledger: true,
                 hierarchical_tool_discovery: true,
                 command_doc_cache: true,
                 active_command_probe: true,
@@ -388,11 +388,17 @@ mod tests {
     fn ablation_profiles_toggle_features_deterministically() {
         use super::{HarnessAblationLevel, HarnessAblationProfile};
         let a = HarnessAblationProfile::for_level(HarnessAblationLevel::A);
+        let b = HarnessAblationProfile::for_level(HarnessAblationLevel::B);
+        let c = HarnessAblationProfile::for_level(HarnessAblationLevel::C);
         let d = HarnessAblationProfile::for_level(HarnessAblationLevel::D);
+        let e = HarnessAblationProfile::for_level(HarnessAblationLevel::E);
         let f = HarnessAblationProfile::for_level(HarnessAblationLevel::F);
         let g = HarnessAblationProfile::for_level(HarnessAblationLevel::G);
         assert!(!a.use_persistent_ledger && !a.command_doc_cache && !a.measured_bpt_calibration);
-        assert!(!d.use_persistent_ledger && d.command_doc_cache && d.task_state_ledger);
+        assert!(b.use_persistent_ledger && b.task_state_ledger && !b.compact_tool_schemas);
+        assert!(c.use_persistent_ledger && c.compact_tool_schemas && c.hierarchical_tool_discovery && !c.command_doc_cache);
+        assert!(d.use_persistent_ledger && d.command_doc_cache && d.active_command_probe && !d.measured_bpt_calibration);
+        assert!(e.use_persistent_ledger && e.measured_bpt_calibration);
         assert!(f.use_persistent_ledger && f.active_command_probe && f.max_iterations_boost == 0);
         assert!(g.use_persistent_ledger && g.max_iterations_boost == 2);
     }
