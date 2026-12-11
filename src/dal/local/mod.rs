@@ -22,4 +22,5 @@ pub mod provider_usage;
 pub mod history_summaries;
 
 pub mod command_safety;
+pub mod execution_ledgers;
 pub mod public_work;

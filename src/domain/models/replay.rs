@@ -25,6 +25,7 @@ impl StoredEvent {
                 self.name.as_str(),
                 "stage"
                     | "step"
+                    | "commentary"
                     | "sources"
                     | "memories"
                     | "thinking"
