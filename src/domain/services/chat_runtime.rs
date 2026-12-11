@@ -450,32 +450,50 @@ impl Run {
             TurnRequest::New(_) => {
                 Some(crate::domain::models::model_profile::ModelProfile::legacy_default())
             }
+            TurnRequest::Next(_, _) if provider.is_none() => {
+                crate::domain::models::settings::default_model_profile(
+                    defaults.model_id.as_deref(),
+                    None,
+                    false,
+                )
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    rt.config
+                        .bonsai_enabled
+                        .then(crate::domain::models::model_profile::ModelProfile::default)
+                })
+            }
             TurnRequest::Next(_, _) => None,
         });
+        let guard_config = profile_for_guard.map_or_else(
+            || rt.config.clone(),
+            |profile| profile.calibrated_config(&rt.config),
+        );
         // The guard uses the budget and rendering of context assembly for this
         // turn, tools included, so an accepted question always fits (#159).
         input_guard::check(
-            &rt.config,
+            &guard_config,
             text,
             workspace_context.as_ref(),
             provider.as_ref().map_or_else(
                 || {
-                    profile_for_guard.map_or(rt.config.model_context_tokens, |profile| {
-                        profile.context_tokens(&rt.config)
+                    profile_for_guard.map_or(guard_config.model_context_tokens, |profile| {
+                        profile.context_tokens(&guard_config)
                     })
                 },
                 |selection| selection.model.context_tokens,
             ),
             provider.as_ref().map_or_else(
                 || {
-                    profile_for_guard.map_or(rt.config.answer_token_reserve, |profile| {
-                        profile.max_output_tokens(&rt.config)
+                    profile_for_guard.map_or(guard_config.answer_token_reserve, |profile| {
+                        profile.max_output_tokens(&guard_config)
                     })
                 },
                 |selection| selection.model.max_output_tokens,
             ),
             crate::domain::models::tools::answer_call_tokens(
-                &rt.config,
+                &guard_config,
                 turn.tools_enabled
                     && provider
                         .as_ref()
