@@ -373,6 +373,115 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_missing_file_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    [
+        "no such file",
+        "enoent",
+        "not found",
+        "does not exist",
+        "cannot open",
+        "cannot stat",
+        "cannot find",
+        "could not read",
+        "failed to read",
+        "error reading",
+        "outside workspace",
+        "os error 2",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn candidate_basenames(request: &crate::domain::models::tools::ToolRequest) -> Vec<String> {
+    use crate::domain::models::tools::ToolName;
+    let mut out = Vec::new();
+    let push_path = |raw: &str, out: &mut Vec<String>| {
+        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        if trimmed.is_empty() {
+            return;
+        }
+        out.push(trimmed.to_owned());
+        if let Some(base) = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.push(base.to_owned());
+        }
+    };
+    match request.name {
+        ToolName::ViewFile => {
+            if let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) {
+                push_path(path, &mut out);
+            }
+        }
+        ToolName::RunCommand => {
+            if let Some(argv) = request.arguments.get("argv").and_then(|v| v.as_array()) {
+                for arg in argv.iter().skip(1).filter_map(|v| v.as_str()) {
+                    if let Some((_, rhs)) = arg.split_once('=') {
+                        push_path(rhs, &mut out);
+                    }
+                    if !arg.starts_with('-') {
+                        push_path(arg, &mut out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn uploaded_attachment_note_for_failed_call(
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+    texts: &[crate::domain::models::context::ContextText],
+) -> Option<String> {
+    if !is_missing_file_error(output) {
+        return None;
+    }
+    let candidates = candidate_basenames(request);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut matched_name: Option<String> = None;
+    let mut matched_chunks = Vec::new();
+    for item in texts {
+        let Some(name) = super::chat_runtime::extract_current_attachment_name(&item.label) else {
+            continue;
+        };
+        let name_base = std::path::Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name);
+        let matches = candidates.iter().any(|cand| {
+            cand.eq_ignore_ascii_case(name) || cand.eq_ignore_ascii_case(name_base)
+        });
+        if matches {
+            if let Some(existing) = &matched_name {
+                if !existing.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+            } else {
+                matched_name = Some(name.to_owned());
+            }
+            if !item.text.trim().is_empty() {
+                matched_chunks.push(item.text.trim().to_owned());
+            }
+        }
+    }
+    let name = matched_name?;
+    if matched_chunks.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n[Uploaded attachment note: '{}' is an uploaded attachment, not a file on the local disk. Use its inline Current attachment excerpt below:]\n{}",
+        name,
+        matched_chunks.join("\n")
+    ))
+}
+
 fn build_task_state_ledger(
     question: &str,
     exchanges: &[ToolExchange],
@@ -380,9 +489,13 @@ fn build_task_state_ledger(
 ) -> String {
     let mut completed = Vec::new();
     let mut failed = Vec::new();
+    let mut received_evidence = Vec::new();
     for ex in exchanges {
         if ex.output.starts_with("Not executed:") {
             continue;
+        }
+        if let Some(idx) = ex.output.find("\n[Uploaded attachment note:") {
+            received_evidence.push(ex.output[idx + 1..].to_owned());
         }
         let arg_summary = truncate_chars(&ex.request.arguments.to_string(), 72);
         if tool_result_failed(&ex.output) {
@@ -414,6 +527,12 @@ fn build_task_state_ledger(
             "\nFailed ({}): {}",
             failed.len(),
             failed_tail.join("; ")
+        ));
+    }
+    if !received_evidence.is_empty() {
+        block.push_str(&format!(
+            "\nReceived evidence:\n{}",
+            received_evidence.join("\n")
         ));
     }
     if !doc_hints.is_empty() {
@@ -1946,7 +2065,7 @@ impl Thinking {
                     return Err(DriverError::InvalidInput);
                 }
                 match result.payload {
-                    ToolResultPayload::Output(output) => {
+                    ToolResultPayload::Output(mut output) => {
                         if !tool_result_failed(&output) {
                             suppressed_repeats = 0;
                         } else if let Some(program) = command_program_name(&request)
@@ -1957,6 +2076,13 @@ impl Thinking {
                                 doc_hints.remove(0);
                             }
                             doc_hints.push(format!("{program}: {hint}"));
+                        }
+                        if let Some(note) = uploaded_attachment_note_for_failed_call(
+                            &request,
+                            &output,
+                            &input.context.texts,
+                        ) {
+                            output.push_str(&note);
                         }
                         exchanges.push(ToolExchange { request, output })
                     }
@@ -5214,5 +5340,176 @@ mod child_budget_tests {
         assert!(calls[1].contains("Tool validation error for `run_command`: missing field `argv`"));
         drop(events);
         forwarder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn answer_with_tools_attaches_inline_excerpt_on_missing_uploaded_file() {
+        use crate::domain::models::tools::ToolRequest;
+        struct MissingAttachmentToolDriver {
+            calls: std::sync::Mutex<Vec<(String, Vec<ToolExchange>)>>,
+        }
+        impl crate::domain::models::driver::ModelDriver for MissingAttachmentToolDriver {
+            fn call<'a>(
+                &'a self,
+                _: &'a OutputModel,
+                input: CallInput,
+                _: mpsc::UnboundedSender<DriverEvent>,
+                _: watch::Receiver<bool>,
+            ) -> crate::domain::models::usage::Pending<'a, Result<CallOutcome, DriverError>> {
+                Box::pin(async move {
+                    let mut log = self.calls.lock().unwrap();
+                    let idx = log.len();
+                    log.push((input.prompt.clone(), input.tool_history.clone()));
+                    let now = chrono::Utc::now();
+                    if idx == 0 {
+                        let req = ToolRequest::from_provider(
+                            "view_file",
+                            serde_json::json!({"path": "Heldout Bravo note.doc"}),
+                        )
+                        .unwrap();
+                        return Ok(CallOutcome {
+                            inspection: None,
+                            text: String::new(),
+                            usage: ModelCall {
+                                provider_cost_nanodollars: None,
+                                images: Some(0),
+                                audio: None,
+                                role: input.role,
+                                model: "bonsai25-uncensored".into(),
+                                input_tokens: 100,
+                                output_tokens: 18,
+                                time_to_first_token_ms: Some(1),
+                                total_ms: 4,
+                                started_at: now,
+                                finished_at: now,
+                            },
+                            usage_measured: true,
+                            error: None,
+                            load_ms: 0,
+                            tokens_per_second: None,
+                            tool_request: Some(req),
+                        });
+                    }
+                    Ok(CallOutcome {
+                        inspection: None,
+                        text: "The code is APOLLO-8841.".into(),
+                        usage: ModelCall {
+                            provider_cost_nanodollars: None,
+                            images: Some(0),
+                            audio: None,
+                            role: input.role,
+                            model: "bonsai25-uncensored".into(),
+                            input_tokens: 140,
+                            output_tokens: 12,
+                            time_to_first_token_ms: Some(1),
+                            total_ms: 4,
+                            started_at: now,
+                            finished_at: now,
+                        },
+                        usage_measured: true,
+                        error: None,
+                        load_ms: 0,
+                        tokens_per_second: None,
+                        tool_request: None,
+                    })
+                })
+            }
+        }
+
+        let mut config = Config::default();
+        config.model_context_tokens = 8192;
+        let driver = Arc::new(MissingAttachmentToolDriver {
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::Bonsai25Uncensored,
+            false,
+        );
+        let context = AssembledContext {
+            question: "What code is in Heldout Bravo note.doc?".into(),
+            system: String::new(),
+            prompt: "Question: What code is in Heldout Bravo note.doc?".into(),
+            system_personas: vec![],
+            texts: vec![ContextText {
+                label: "Current uploaded attachment (already inline; NOT a local disk file): Heldout Bravo note.doc".into(),
+                source: Some("file-1#chunk=1".into()),
+                text: "Secret tag APOLLO-8841 is recorded here.".into(),
+            }],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: None,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx.clone());
+        let event_responder = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let NativeEvent::ToolCall(req) = ev.event {
+                    let _ = tx.send(ToolResult {
+                        call_id: req.call_id,
+                        name: req.name,
+                        payload: ToolResultPayload::Output(
+                            "error reading Heldout Bravo note.doc: No such file or directory".into(),
+                        ),
+                    });
+                }
+            }
+        });
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let outcome = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.text, "The code is APOLLO-8841.");
+        let calls = driver.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let (second_prompt, second_history) = &calls[1];
+        assert!(second_history[0].output.contains(
+            "[Uploaded attachment note: 'Heldout Bravo note.doc' is an uploaded attachment, not a file on the local disk. Use its inline Current attachment excerpt below:]\nSecret tag APOLLO-8841 is recorded here."
+        ));
+        assert!(second_prompt.contains("Received evidence:"));
+        assert!(second_prompt.contains("Secret tag APOLLO-8841 is recorded here."));
+        drop(calls);
+        drop(events);
+        let _ = (forwarder.await, event_responder.await);
+
+        let cmd_req = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": ".", "argv": ["cat", "Heldout Bravo note.doc"]}),
+        )
+        .unwrap();
+        let cmd_note = uploaded_attachment_note_for_failed_call(
+            &cmd_req,
+            "exit code: 1\ncat: Heldout Bravo note.doc: No such file or directory",
+            &context.texts,
+        )
+        .expect("run_command missing uploaded attachment note");
+        assert!(cmd_note.contains("Secret tag APOLLO-8841 is recorded here."));
     }
 }
