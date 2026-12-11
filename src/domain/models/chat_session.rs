@@ -25,9 +25,16 @@ pub struct NewChat {
     pub file_ids: Vec<String>,
     #[serde(default)]
     pub workspace_context_file_id: Option<String>,
-    /// CLI turns only: the computer that runs the tools of this turn.
+    /// CLI turns only: optional bound remote CLI session ID for turn-1 failure
+    /// tracking and lifecycle notification continuity.
+    #[serde(default)]
+    pub remote_session_id: Option<String>,
+    /// CLI turns only: the computer that runs the tools of this turn (v1).
     #[serde(default)]
     pub client_runtime: Option<ClientRuntime>,
+    /// Track R v2 execution environment: active executor vs backend host separation.
+    #[serde(default)]
+    pub execution_environment: Option<ExecutionEnvironment>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -60,9 +67,15 @@ pub struct NextInput {
     pub file_ids: Vec<String>,
     #[serde(default)]
     pub workspace_context_file_id: Option<String>,
-    /// CLI turns only: the computer that runs the tools of this turn.
+    /// CLI turns only: optional bound remote CLI session ID for lifecycle continuity.
+    #[serde(default)]
+    pub remote_session_id: Option<String>,
+    /// CLI turns only: the computer that runs the tools of this turn (v1).
     #[serde(default)]
     pub client_runtime: Option<ClientRuntime>,
+    /// Track R v2 execution environment: active executor vs backend host separation.
+    #[serde(default)]
+    pub execution_environment: Option<ExecutionEnvironment>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -93,7 +106,9 @@ impl NewChat {
             model_id: self.model_id,
             file_ids: self.file_ids.clone(),
             workspace_context_file_id: self.workspace_context_file_id.clone(),
+            remote_session_id: self.remote_session_id.clone(),
             client_runtime: self.client_runtime.clone(),
+            execution_environment: self.execution_environment.clone(),
             stream: self.stream,
             needs_web: self.needs_web,
             web_mode: self.web_mode,
@@ -266,6 +281,183 @@ impl ClientRuntime {
         Some(text)
     }
 }
+
+fn os_userland_hint(os: &str, userland: Option<&str>) -> &'static str {
+    if let Some(u) = userland {
+        let lower = u.to_ascii_lowercase();
+        if lower.contains("busybox") {
+            return "BusyBox/POSIX";
+        }
+        if lower.contains("bsd") || lower.contains("darwin") {
+            return "BSD/macOS";
+        }
+        if lower.contains("toybox") {
+            return "Android/toybox";
+        }
+        if lower.contains("gnu") {
+            return "GNU/Linux";
+        }
+    }
+    match os.to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => "BSD/macOS",
+        "android" => "Android/toybox",
+        "linux" => "GNU/Linux",
+        _ => "native",
+    }
+}
+
+/// Track R Part B structured execution environment (v2).
+/// Separates the active tool executor from the backend inference host cleanly.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionEnvironment {
+    #[serde(default = "default_env_schema_version")]
+    pub schema_version: u8,
+    pub active_executor: ExecutorInfo,
+    #[serde(default)]
+    pub workspace: Option<ExecutorWorkspace>,
+    #[serde(default)]
+    pub backend_host: Option<BackendHost>,
+    #[serde(default)]
+    pub capabilities: Option<ExecutorCapabilities>,
+    /// Lazy summary only; omitted on ordinary turns to save tokens.
+    #[serde(default)]
+    pub hardware: Option<ExecutorHardware>,
+}
+
+fn default_env_schema_version() -> u8 {
+    2
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorInfo {
+    pub os: String,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub userland: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub temp_dir: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub path_style: Option<String>,
+    #[serde(default)]
+    pub available_bins: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorWorkspace {
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub is_git_repo: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendHost {
+    pub os: String,
+    #[serde(default)]
+    pub same_machine_as_executor: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorCapabilities {
+    #[serde(default)]
+    pub can_edit: Option<bool>,
+    #[serde(default)]
+    pub can_run_command: Option<bool>,
+    #[serde(default)]
+    pub can_spawn_subagent: Option<bool>,
+    #[serde(default)]
+    pub needs_approval: Option<bool>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorHardware {
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+impl ExecutionEnvironment {
+    /// Projects a compact 2-line runtime note into the answer prompt without dumping
+    /// hardware inventory unless explicitly provided and short.
+    pub fn note(&self) -> Option<String> {
+        let valid_path = |value: &str| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        };
+        let valid_ident = |value: &str, max: usize| {
+            !value.is_empty()
+                && value.len() <= max
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        };
+        let exec = &self.active_executor;
+        if !valid_ident(&exec.os, 32)
+            || !valid_path(&exec.cwd)
+            || exec.home.as_deref().is_some_and(|h| !valid_path(h))
+            || exec.temp_dir.as_deref().is_some_and(|t| !valid_path(t))
+        {
+            return None;
+        }
+        let userland = os_userland_hint(&exec.os, exec.userland.as_deref());
+        let same_host = self
+            .backend_host
+            .as_ref()
+            .and_then(|b| b.same_machine_as_executor)
+            .unwrap_or_else(|| {
+                let server_os = std::env::consts::OS;
+                exec.os.eq_ignore_ascii_case(server_os)
+            });
+        let mut line1 = format!(
+            "Executor: os={} userland={} cwd={}",
+            exec.os,
+            userland,
+            exec.cwd.trim()
+        );
+        if let Some(temp) = exec.temp_dir.as_deref() {
+            line1.push_str(&format!(" temp={}", temp.trim()));
+        }
+        line1.push_str(&format!(" same_host={same_host}"));
+        let bins: Vec<&str> = exec
+            .available_bins
+            .iter()
+            .filter(|b| valid_ident(b, 32))
+            .take(16)
+            .map(String::as_str)
+            .collect();
+        if !bins.is_empty() {
+            line1.push_str(&format!(" bins=[{}]", bins.join(",")));
+        }
+        let line2 = format!(
+            "Boundary: tools run ONLY on executor ({}, {}); use {} flags/paths and never assume backend-host paths exist on executor.",
+            exec.os,
+            exec.cwd.trim(),
+            userland
+        );
+        let mut note = format!("{line1}.\n{line2}");
+        if let Some(hw) = self
+            .hardware
+            .as_ref()
+            .and_then(|h| h.summary.as_deref())
+            .filter(|s| !s.trim().is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
+        {
+            note.push_str(&format!("\nHardware: {}", hw.trim()));
+        }
+        Some(note)
+    }
+}
 /// File metadata is resolved in the caller's scope before Accept succeeds.
 #[derive(Clone)]
 pub struct SessionFile {
@@ -322,5 +514,31 @@ mod runtime_data_authority_tests {
         ] {
             assert!(!instruction.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn execution_environment_v2_distinguishes_executor_from_backend_and_keeps_hardware_lazy() {
+        let env: ExecutionEnvironment = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "active_executor": {
+                "os": "macos",
+                "arch": "arm64",
+                "userland": "darwin_bsd",
+                "cwd": "/Users/dev/app",
+                "temp_dir": "/var/folders/tmp",
+                "available_bins": ["zsh", "git", "rg", "stat"]
+            },
+            "backend_host": {
+                "os": "linux",
+                "same_machine_as_executor": false
+            }
+        }))
+        .unwrap();
+        let note = env.note().unwrap();
+        assert!(note.contains("os=macos"));
+        assert!(note.contains("userland=BSD/macOS"));
+        assert!(note.contains("same_host=false"));
+        assert!(note.contains("bins=[zsh,git,rg,stat]"));
+        assert!(!note.contains("Hardware:"));
     }
 }

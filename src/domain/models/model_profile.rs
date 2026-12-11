@@ -130,6 +130,62 @@ impl ModelProfile {
     pub const fn legacy_default() -> Self {
         Self::CortexT0
     }
+
+    /// Track R capability profile driving token budget calibration, schema
+    /// compaction, repair retries, and explicit task-state tracking.
+    pub const fn capability_profile(self) -> ModelCapabilityProfile {
+        match self {
+            Self::CortexT0 => ModelCapabilityProfile {
+                model_id: "cortex-t0",
+                context_tokens: 8192,
+                max_output_tokens: 1024,
+                default_bytes_per_token: 2,
+                supports_native_tools: true,
+                parallel_tool_calls: false,
+                max_tool_iterations: 32,
+                max_repair_retries_per_turn: 1,
+                compact_tool_schemas: false,
+                requires_explicit_task_state: false,
+                requires_json_mode_for_structured_output: false,
+            },
+            Self::Bonsai25Uncensored | Self::Bonsai25Official => ModelCapabilityProfile {
+                model_id: self.id(),
+                context_tokens: 8192,
+                max_output_tokens: 2048,
+                default_bytes_per_token: 3,
+                supports_native_tools: true,
+                parallel_tool_calls: false,
+                max_tool_iterations: 6,
+                max_repair_retries_per_turn: 2,
+                compact_tool_schemas: true,
+                requires_explicit_task_state: true,
+                requires_json_mode_for_structured_output: true,
+            },
+        }
+    }
+
+    pub fn calibrated_config(self, base: &Config) -> Config {
+        let caps = self.capability_profile();
+        let mut cfg = base.clone();
+        cfg.token_estimate_bytes_per_token =
+            base.token_estimate_bytes_per_token.max(caps.default_bytes_per_token);
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCapabilityProfile {
+    pub model_id: &'static str,
+    pub context_tokens: u64,
+    pub max_output_tokens: u64,
+    pub default_bytes_per_token: u64,
+    pub supports_native_tools: bool,
+    pub parallel_tool_calls: bool,
+    pub max_tool_iterations: usize,
+    pub max_repair_retries_per_turn: usize,
+    pub compact_tool_schemas: bool,
+    pub requires_explicit_task_state: bool,
+    pub requires_json_mode_for_structured_output: bool,
 }
 
 impl Default for ModelProfile {
@@ -170,5 +226,22 @@ mod tests {
     fn new_and_legacy_defaults_are_distinct() {
         assert_eq!(ModelProfile::default(), ModelProfile::Bonsai25Uncensored);
         assert_eq!(ModelProfile::legacy_default(), ModelProfile::CortexT0);
+    }
+
+    #[test]
+    fn bonsai_capability_profile_spec_settings() {
+        let caps = ModelProfile::Bonsai25Uncensored.capability_profile();
+        assert_eq!(caps.context_tokens, 8192);
+        assert_eq!(caps.max_output_tokens, 2048);
+        assert_eq!(caps.default_bytes_per_token, 3);
+        assert_eq!(caps.max_tool_iterations, 6);
+        assert_eq!(caps.max_repair_retries_per_turn, 2);
+        assert!(caps.compact_tool_schemas);
+        assert!(caps.requires_explicit_task_state);
+        assert!(!caps.parallel_tool_calls);
+
+        let base = crate::core::config::Config::default();
+        let cal = ModelProfile::Bonsai25Uncensored.calibrated_config(&base);
+        assert_eq!(cal.token_estimate_bytes_per_token, 3);
     }
 }
