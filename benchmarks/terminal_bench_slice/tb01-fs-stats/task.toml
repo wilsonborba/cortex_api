@@ -1,0 +1,20 @@
+schema_version = "1.4"
+
+[metadata]
+benchmark = "terminal_bench_slice"
+task_id = "TB01"
+split = "dev"
+category = "filesystem_stats"
+
+[verifier]
+timeout_sec = 60.0
+
+[agent]
+timeout_sec = 180.0
+
+[environment]
+build_timeout_sec = 180.0
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+network_mode = "no-network"
