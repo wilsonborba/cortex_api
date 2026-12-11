@@ -1,4 +1,4 @@
-use crate::domain::models::tools::{ToolExchange, ToolRequest};
+use crate::domain::models::tools::{ToolExchange, ToolRequest, ToolValidationError};
 use crate::{
     core::config::Config,
     domain::models::{
@@ -76,6 +76,34 @@ impl OutputModel {
             _ => None,
         }
     }
+    pub fn capability_profile(
+        &self,
+    ) -> crate::domain::models::model_profile::ModelCapabilityProfile {
+        match &self.source {
+            ModelSource::Local(profile) => profile.capability_profile(),
+            ModelSource::OpenRouter(selection) => {
+                crate::domain::models::model_profile::ModelCapabilityProfile {
+                    model_id: "openrouter",
+                    context_tokens: selection.model.context_tokens,
+                    max_output_tokens: selection.model.max_output_tokens,
+                    default_bytes_per_token: 3,
+                    supports_native_tools: selection.model.supports_tools(),
+                    parallel_tool_calls: false,
+                    max_tool_iterations: 12,
+                    max_repair_retries_per_turn: 2,
+                    compact_tool_schemas: false,
+                    requires_explicit_task_state: false,
+                    requires_json_mode_for_structured_output: false,
+                }
+            }
+        }
+    }
+    pub fn calibrated_config(&self, base: &Config) -> Config {
+        match &self.source {
+            ModelSource::Local(profile) => profile.calibrated_config(base),
+            ModelSource::OpenRouter(_) => base.clone(),
+        }
+    }
     pub fn name<'a>(&'a self, config: &'a Config) -> &'a str {
         match &self.source {
             ModelSource::OpenRouter(selection) => &selection.request.model,
@@ -151,6 +179,7 @@ pub enum DriverEvent {
     ModelLoading { model: String },
     ModelReady { model: String, load_ms: u64 },
     Token { role: String, text: String },
+    ToolValidationError(ToolValidationError),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverError {
