@@ -1836,6 +1836,14 @@ impl Thinking {
                     "{}\nThe action loop reached its limit or made no further progress. No more tools are available for this turn. Write a final plain-text answer, never tool-call XML or a new action request. Answer the original request using only completed tool observations. State any missing measurement, incomplete coverage, failures or uncertain effects plainly; do not guess missing facts and do not claim a blocked call executed.",
                     self.config.thinking_final_instruction
                 )
+            } else if !exchanges.is_empty()
+                && exchanges.len().saturating_add(1) >= max_iterations
+                && verification_boundary.is_none()
+            {
+                format!(
+                    "{}\nFinal step: write or return the requested output now.",
+                    self.config.thinking_final_instruction
+                )
             } else {
                 self.config.thinking_final_instruction.clone()
             };

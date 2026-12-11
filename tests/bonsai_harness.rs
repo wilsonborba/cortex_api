@@ -173,15 +173,15 @@ struct TaskDriverStats {
 }
 
 struct BenchDriver {
-    prism: Arc<cortex_api::dal::remote::prism::Prism>,
+    router: Arc<cortex_api::dal::remote::model_router::ModelRouter>,
     active_task: Mutex<String>,
     stats: Mutex<HashMap<String, TaskDriverStats>>,
 }
 
 impl BenchDriver {
-    fn new(prism: Arc<cortex_api::dal::remote::prism::Prism>) -> Self {
+    fn new(router: Arc<cortex_api::dal::remote::model_router::ModelRouter>) -> Self {
         Self {
-            prism,
+            router,
             active_task: Mutex::new("none".into()),
             stats: Mutex::new(HashMap::new()),
         }
@@ -207,7 +207,7 @@ impl ModelDriver for BenchDriver {
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
             let task_id = self.active_task.lock().unwrap().clone();
-            let result = self.prism.call(output, input, events, cancel).await;
+            let result = self.router.call(output, input, events, cancel).await;
             let mut map = self.stats.lock().unwrap();
             let entry = map.entry(task_id).or_default();
             entry.llm_calls += 1;
@@ -975,6 +975,8 @@ struct AggregateMetrics {
 #[derive(Serialize)]
 struct BenchmarkReport {
     label: String,
+    ablation: String,
+    context_tokens: u64,
     model_id: String,
     generated_at: String,
     aggregate: AggregateMetrics,
@@ -1076,21 +1078,27 @@ async fn section26_bonsai_benchmark_suite() {
     let prism_url = std::env::var("CORTEX_STAGING_PRISM_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:29100".into());
 
-    let config = Config {
+    let mut config = Config {
         prism_url: prism_url.clone(),
         hippocampus_url: hippo_url,
         bonsai_enabled: true,
         prism_server_path: "/opt/prism/current/llama-server".into(),
         bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
         prism_profile_path: "/run/prism/profile".into(),
+        bench_ablation: cortex_api::domain::models::model_profile::HarnessAblationProfile::from_env(),
         ..Config::default()
     };
+    if let Some(ctx) = Config::bonsai_context_tokens_from_env() {
+        config.bonsai_context_tokens = ctx;
+    }
+    let model = std::env::var("CORTEX_BENCH_MODEL").unwrap_or_else(|_| "bonsai25-uncensored".into());
+    let ablation_label = format!("{:?}", config.bench_ablation.level);
 
     let (_, cache) = RedisCache::from_test_environment().expect("CORTEX_TEST_REDIS_URL required");
     let docs = RemoteDocuments::new(RunDatabase::Test).unwrap();
     docs.initialize().await.unwrap();
     let remote_cli = RemoteCliService::new(
-        Arc::new(PostgresRemoteCliStore::new(pool.clone(), docs)),
+        Arc::new(PostgresRemoteCliStore::new(pool.clone(), docs.clone())),
         cache.clone(),
         &config,
     );
@@ -1103,20 +1111,32 @@ async fn section26_bonsai_benchmark_suite() {
         base: prism_url,
     });
     use cortex_api::dal::remote::prism::PrismProcessControl;
-    assert!(
-        supervisor
-            .is_running(ModelProfile::Bonsai25Uncensored)
-            .await
-            .unwrap_or(false),
-        "Prism bonsai25-uncensored must be running on 127.0.0.1:29100"
-    );
+    let target_profile = ModelProfile::from_id(&model).unwrap_or(ModelProfile::Bonsai25Uncensored);
+    if target_profile.uses_prism() {
+        assert!(
+            supervisor
+                .is_running(target_profile)
+                .await
+                .unwrap_or(false),
+            "Prism {model} must be running on 127.0.0.1:29100"
+        );
+    }
 
+    let ollama = Arc::new(cortex_api::dal::remote::ollama::Ollama::new(
+        config.clone(),
+        queue.clone(),
+    ));
     let prism = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
         config.clone(),
         queue.clone(),
         supervisor,
     ));
-    let driver = Arc::new(BenchDriver::new(prism));
+    let router = Arc::new(cortex_api::dal::remote::model_router::ModelRouter::new(
+        ollama,
+        prism,
+        queue.clone(),
+    ));
+    let driver = Arc::new(BenchDriver::new(router));
     let driver_dyn: Arc<dyn ModelDriver> = driver.clone();
 
     let run_store = Arc::new(
@@ -1144,9 +1164,12 @@ async fn section26_bonsai_benchmark_suite() {
         4,
         2,
         8192,
-    );
+    )
+    .with_remote_cli(remote_cli.clone());
     let runtime = Arc::new(ChatRuntime {
-        history: History::new(chats.clone(), cache.clone(), &config).unwrap(),
+        history: History::new(chats.clone(), cache.clone(), &config)
+            .unwrap()
+            .with_compaction_documents(docs.clone()),
         files: FileProxy {
             hippocampus: hippocampus.clone(),
             extractor: DocumentExtractor::new(&config),
@@ -1249,7 +1272,7 @@ async fn section26_bonsai_benchmark_suite() {
     let mon_handle = spawn_resource_monitor(stop_mon.clone());
 
     let mut tasks = Vec::new();
-    let model = "bonsai25-uncensored";
+    let model = model.as_str();
 
     // B01: Tool selection accuracy & workspace lookup
     {
@@ -1866,6 +1889,8 @@ async fn section26_bonsai_benchmark_suite() {
 
     let report = BenchmarkReport {
         label,
+        ablation: ablation_label,
+        context_tokens: target_profile.context_tokens(&config),
         model_id: model.to_owned(),
         generated_at: chrono::Utc::now().to_rfc3339(),
         aggregate: AggregateMetrics {
