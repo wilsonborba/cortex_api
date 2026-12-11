@@ -1469,6 +1469,38 @@ impl StageServices<Turn> for Run {
                     .saturating_sub(context_config.estimate_tokens(&summary.text));
                 files.insert(0,ContextText { label:format!("Lossy summary of {} earlier conversation turns; original messages retained",summary.covered_turn_count),
                     source:summary_source.clone(),text:summary.text.clone() });
+            } else if !accepted.temporary && !history.is_empty() {
+                let mut used_tokens = 0u64;
+                let mut split_at = history.len();
+                let budget_for_raw = context_config.history_context_tokens.saturating_sub(256);
+                for (idx, ex) in history.iter().enumerate() {
+                    let t = context_config
+                        .estimate_tokens(&format!("Input: {}\nAnswer: {}\n", ex.input, ex.output));
+                    if used_tokens.saturating_add(t) > budget_for_raw {
+                        split_at = idx;
+                        break;
+                    }
+                    used_tokens = used_tokens.saturating_add(t);
+                }
+                if split_at < history.len() {
+                    let digest = build_history_overflow_digest(&history[split_at..]);
+                    if !digest.is_empty() {
+                        context_config.history_context_tokens = context_config
+                            .history_context_tokens
+                            .saturating_sub(context_config.estimate_tokens(&digest));
+                        files.insert(
+                            0,
+                            ContextText {
+                                label: format!(
+                                    "Earlier conversation digest ({} older turns compacted)",
+                                    history.len() - split_at
+                                ),
+                                source: Some("history-overflow".into()),
+                                text: digest,
+                            },
+                        );
+                    }
+                }
             }
             let assembled = context::assemble_with_coverage(
                 &context_config,
@@ -1671,6 +1703,27 @@ impl StageServices<Turn> for Run {
                             ),
                         },
                     );
+                }
+            }
+            if accepted.tools_enabled {
+                let mut attached_names: Vec<String> = Vec::new();
+                for item in &context.texts {
+                    if let Some(name) = item.label.strip_prefix("Current attachment: ") {
+                        let name = name.trim();
+                        if !name.is_empty() && !attached_names.iter().any(|n| n == name) {
+                            attached_names.push(name.to_owned());
+                        }
+                    }
+                }
+                if !attached_names.is_empty() {
+                    thinking_result.notes.push(ContextText {
+                        label: "Inline attachments".into(),
+                        source: None,
+                        text: format!(
+                            "The attached file(s) [{}] are already extracted and shown inline under [Current attachment: ...] above. Read and compare them directly from those inline excerpts without calling workspace tools for those filenames.",
+                            attached_names.join(", ")
+                        ),
+                    });
                 }
             }
             let continuation = accepted.continuation.clone();
@@ -2342,6 +2395,27 @@ mod tool_web_permission_tests {
             "Compare current compiler releases"
         ));
     }
+}
+
+fn build_history_overflow_digest(overflow: &[Exchange]) -> String {
+    let mut lines = Vec::new();
+    // `history` is ordered newest-first; emit oldest-first so timeline reads naturally.
+    for (idx, ex) in overflow.iter().rev().enumerate() {
+        let user_snippet: String = ex.input.trim().chars().take(160).collect();
+        let ans_snippet: String = ex.output.trim().chars().take(120).collect();
+        lines.push(format!(
+            "Turn {}: User asked: {} | Answer: {}",
+            idx + 1,
+            user_snippet.replace('\n', " "),
+            ans_snippet.replace('\n', " "),
+        ));
+    }
+    let joined = lines.join("\n");
+    let mut end = joined.len().min(2048);
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    joined[..end].to_owned()
 }
 
 fn requested_remote_session_id(request: &TurnRequest) -> Option<&str> {
