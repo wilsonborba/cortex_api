@@ -79,6 +79,7 @@ pub struct Turn {
     pub inherited_workspace_context:
         Option<crate::domain::models::context::WorkspaceContextSnapshot>,
     pub files: Vec<ContextText>,
+    pub current_attachments: Vec<ContextText>,
     pub memories: Vec<ContextText>,
     pub references: Vec<Memory>,
     pub web: Vec<ContextText>,
@@ -108,6 +109,7 @@ impl Turn {
             accepted: None,
             inherited_workspace_context: None,
             files: vec![],
+            current_attachments: vec![],
             memories: vec![],
             references: vec![],
             web: vec![],
