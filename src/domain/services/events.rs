@@ -67,6 +67,7 @@ impl EventSink {
                 }
                 CallStreamRole::Queries | CallStreamRole::Context | CallStreamRole::Draft => return,
             },
+            DriverEvent::ToolValidationError(_) => return,
         };
         self.send(event);
     }
