@@ -178,4 +178,36 @@ mod tests {
             "a long paste is sent once"
         );
     }
+
+    #[test]
+    fn calibrated_bonsai_accepts_24kb_paste_with_tools() {
+        let base = Config::default();
+        let profile = ModelProfile::Bonsai25Uncensored;
+        let calibrated = profile.calibrated_config(&base);
+        let call_tokens = answer_call_tokens(&calibrated, true, true);
+        let paste_24kb = "x".repeat(24_726);
+        assert!(
+            check(
+                &calibrated,
+                &paste_24kb,
+                None,
+                profile.context_tokens(&calibrated),
+                profile.max_output_tokens(&calibrated),
+                call_tokens,
+            )
+            .is_ok()
+        );
+        let oversized = "x".repeat(48_000);
+        assert!(
+            check(
+                &calibrated,
+                &oversized,
+                None,
+                profile.context_tokens(&calibrated),
+                profile.max_output_tokens(&calibrated),
+                call_tokens,
+            )
+            .is_err()
+        );
+    }
 }
