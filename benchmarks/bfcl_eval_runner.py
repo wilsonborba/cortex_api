@@ -495,23 +495,31 @@ class CortexApiBfclDriver:
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "x-uuid": "bfcl-bench-user",
+            "x-cortex-tools": "mapped-v3",
         }
         bearer = os.environ.get("CORTEX_API_BEARER")
         if bearer:
             headers["Authorization"] = f"Bearer {bearer}"
 
-        url = f"{self.api_base}/chats/{sid}/inputs" if sid else f"{self.api_base}/chats"
+        if sid:
+            url = f"{self.api_base}/chats/{sid}/inputs?chat_origin=cli"
+            body = {
+                "model_id": self.model,
+                "text": prompt,
+                "stream": True,
+            }
+        else:
+            url = f"{self.api_base}/chats"
+            body = {
+                "app_id": "cortex",
+                "chat_origin": "cli",
+                "model_id": self.model,
+                "text": prompt,
+                "stream": True,
+            }
         req = url_request.Request(
             url,
-            data=json.dumps(
-                {
-                    "app_id": "cortex",
-                    "chat_origin": "cli",
-                    "model_id": self.model,
-                    "text": prompt,
-                    "stream": True,
-                }
-            ).encode("utf-8"),
+            data=json.dumps(body).encode("utf-8"),
             headers=headers,
             method="POST",
         )
@@ -549,24 +557,34 @@ class CortexApiBfclDriver:
                         payload_raw = "\n".join(buf)
                         buf.clear()
                         try:
-                            data = json.loads(payload_raw)
+                            parsed = json.loads(payload_raw)
                         except json.JSONDecodeError:
-                            data = {}
-                        if cur_ev == "stage":
+                            parsed = {}
+                        data = parsed.get("data", parsed) if isinstance(parsed, dict) else {}
+                        if isinstance(data, dict):
                             sid = data.get("session_id") or sid
                             output_id = data.get("output_id") or output_id
                             if sid:
                                 self._session_map[task_id] = sid
-                        elif cur_ev == "token":
+                        if cur_ev == "token" and isinstance(data, dict):
                             if ttft_ms is None:
                                 ttft_ms = int((time.monotonic() - started) * 1000.0)
                             answer_parts.append(str(data.get("text") or ""))
-                        elif cur_ev == "tool_call":
+                        elif cur_ev == "tool_call" and isinstance(data, dict):
                             t_name = str(data.get("name") or "")
                             call_id = str(data.get("call_id") or "")
                             args = data.get("arguments") or {}
-                            obs, ok = _dispatch_cortex_tool(t_name, args, turn["offered_tools"], sandbox)
-                            executed.append({"name": t_name, "arguments": args, "ok": ok, "output": obs})
+                            mapped_name, mapped_args, obs, ok = _dispatch_cortex_tool(
+                                t_name, args, turn["offered_tools"], sandbox
+                            )
+                            executed.append(
+                                {
+                                    "name": mapped_name,
+                                    "arguments": mapped_args,
+                                    "ok": ok,
+                                    "output": obs,
+                                }
+                            )
                             if sid and output_id:
                                 tr_req = url_request.Request(
                                     f"{self.api_base}/chats/{sid}/outputs/{output_id}/tool-results",
@@ -584,9 +602,19 @@ class CortexApiBfclDriver:
                                     },
                                     method="POST",
                                 )
-                                with url_request.urlopen(tr_req, timeout=30):
-                                    pass
-                        elif cur_ev == "done":
+                                try:
+                                    with url_request.urlopen(tr_req, timeout=30):
+                                        pass
+                                except url_error.HTTPError as exc:
+                                    err_body = exc.read().decode("utf-8", "replace")[:200]
+                                    executed[-1]["ok"] = False
+                                    executed[-1]["output"] = f"tool-results HTTP {exc.code}: {err_body}"
+                        elif cur_ev == "error" and isinstance(data, dict):
+                            answer_parts.append(
+                                f"[sse_error:{data.get('error_number')}:{data.get('message','')}]"
+                            )
+                            break
+                        elif cur_ev == "done" and isinstance(data, dict):
                             tok = data.get("tokens") or {}
                             in_tok = int(tok.get("input") or 0)
                             out_tok = int(tok.get("output") or 0)
@@ -616,18 +644,95 @@ def _dispatch_cortex_tool(
     args: dict[str, Any],
     offered: list[str],
     sandbox: VirtualSandbox,
-) -> tuple[str, bool]:
-    """Map Cortex tool names onto BFCL VirtualSandbox tools cleanly."""
-    mapping = {
-        "view_file": ("read_file", {"path": args.get("path")}),
-        "list_directory": ("list_dir", {"path": args.get("path")}),
-        "create_file": ("write_file", {"path": args.get("path"), "content": args.get("content")}),
-        "edit_file": ("write_file", {"path": args.get("path"), "content": args.get("new_text")}),
-    }
-    if cortex_tool in mapping:
-        target, mapped_args = mapping[cortex_tool]
-        return sandbox.execute(target, mapped_args, offered)
-    return sandbox.execute(cortex_tool, args, offered)
+) -> tuple[str, dict[str, Any], str, bool]:
+    """Map Cortex tools onto BFCL VirtualSandbox tools and return normalized call+obs."""
+    if cortex_tool == "view_file":
+        m_args = {"path": args.get("path")}
+        obs, ok = sandbox.execute("read_file", m_args, offered)
+        return ("read_file", m_args, obs, ok)
+    if cortex_tool == "list_directory":
+        m_args = {"path": args.get("path")}
+        obs, ok = sandbox.execute("list_dir", m_args, offered)
+        return ("list_dir", m_args, obs, ok)
+    if cortex_tool == "create_file":
+        m_args = {"path": args.get("path"), "content": args.get("content")}
+        obs, ok = sandbox.execute("write_file", m_args, offered)
+        return ("write_file", m_args, obs, ok)
+    if cortex_tool == "replace_file_content":
+        path = str(args.get("path") or "")
+        find = str(args.get("find") or "")
+        replace = str(args.get("replace") or "")
+        existing = sandbox.files.get(path)
+        if existing is None or find not in existing:
+            return ("write_file", {"path": path}, f"error: cannot replace in {path}", False)
+        m_args = {"path": path, "content": existing.replace(find, replace, 1)}
+        obs, ok = sandbox.execute("write_file", m_args, offered)
+        return ("write_file", m_args, obs, ok)
+    if cortex_tool == "run_command":
+        argv = [str(x) for x in (args.get("argv") or [])]
+        if not argv and args.get("command"):
+            argv = str(args["command"]).split()
+        joined = " ".join(argv)
+        low = joined.lower()
+        if argv and argv[0] == "mv" and len(argv) >= 3:
+            m_args = {"src": argv[-2], "dst": argv[-1]}
+            obs, ok = sandbox.execute("move_file", m_args, offered)
+            return ("move_file", m_args, obs, ok)
+        if argv and argv[0] == "chmod" and len(argv) >= 3:
+            m_args = {"path": argv[-1], "mode": argv[-2]}
+            obs, ok = sandbox.execute("set_permissions", m_args, offered)
+            return ("set_permissions", m_args, obs, ok)
+        if argv and argv[0] in ("tar", "gzip", "zip"):
+            paths = [a for a in argv[1:] if a.startswith("/")]
+            if len(paths) >= 2:
+                dst, src = paths[0], paths[-1]
+                if src.endswith((".gz", ".tar.gz", ".zip")) and not dst.endswith((".gz", ".tar.gz", ".zip")):
+                    dst, src = src, dst
+                m_args = {"src": src, "dst": dst}
+                obs, ok = sandbox.execute("archive_file", m_args, offered)
+                return ("archive_file", m_args, obs, ok)
+        if argv and argv[0] in ("systemctl", "service") and len(argv) >= 3:
+            act = "start" if "start" in low else ("stop" if "stop" in low else argv[1])
+            svc = argv[-1]
+            m_args = {"name": svc, "action": act}
+            obs, ok = sandbox.execute("service_control", m_args, offered)
+            return ("service_control", m_args, obs, ok)
+        if "insert" in low:
+            # Parse simple CLI/SQL-like insert arguments
+            active = "false" not in low
+            name_val = ""
+            for tok in argv:
+                if tok in ("sql", "sqlite3", "db", "insert", "true", "false"):
+                    continue
+                if tok.startswith("name="):
+                    name_val = tok.split("=", 1)[1].strip("'\"")
+                    break
+            if not name_val:
+                for cand in reversed(argv):
+                    if cand.lower() not in ("true", "false", "insert", "sql", "db"):
+                        name_val = cand.strip("'\"")
+                        break
+            m_args = {"name": name_val, "active": active}
+            obs, ok = sandbox.execute("db_insert", m_args, offered)
+            return ("db_insert", m_args, obs, ok)
+        if "select" in low or "query" in low:
+            active = "false" not in low
+            m_args = {"active": active}
+            obs, ok = sandbox.execute("db_query", m_args, offered)
+            return ("db_query", m_args, obs, ok)
+        if argv and argv[0] == "cat" and len(argv) >= 2:
+            m_args = {"path": argv[-1]}
+            obs, ok = sandbox.execute("read_file", m_args, offered)
+            return ("read_file", m_args, obs, ok)
+        if argv and argv[0] == "ls":
+            target = next((a for a in argv[1:] if not a.startswith("-")), "/")
+            m_args = {"path": target}
+            obs, ok = sandbox.execute("list_dir", m_args, offered)
+            return ("list_dir", m_args, obs, ok)
+        return ("run_command", args, f"error: unsupported command {joined}", False)
+
+    obs, ok = sandbox.execute(cortex_tool, args, offered)
+    return (cortex_tool, args, obs, ok)
 
 
 def evaluate_bfcl_suite(
