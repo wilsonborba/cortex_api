@@ -37,6 +37,8 @@ pub struct ContextInput {
     pub bot_persona: Option<ContextText>,
     pub named_personas: Vec<ContextText>,
     pub files: Vec<ContextText>,
+    /// Canonical excerpts explicitly attached to this input, allocated before history.
+    pub current_attachments: Vec<ContextText>,
     /// Required caller-selected project instructions, inserted before ranked files.
     pub workspace_context: Option<ContextText>,
     pub memories: Vec<ContextText>,
