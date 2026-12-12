@@ -59,7 +59,7 @@ Run `cortex_api` (`bonsai25-uncensored` or `cortex-t0`):
 ./var/bench-venv/bin/python benchmarks/bfcl_eval_runner.py --backend cortex_api --model bonsai25-uncensored --output var/bench-runs/bfcl-cortex-api.json
 ```
 
-## Extended Internal Regression Suite (`R01..R10`)
+## Extended Internal Regression Suite (`R01..R11`)
 
 ```bash
 CARGO_TARGET_DIR=/home/main-server/Documents/Others/Asodya/cortex/cortex_api/var/build-target \
