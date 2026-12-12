@@ -672,10 +672,9 @@ async def _exec_tool_in_environment(
             cmd = str(args.get("command") or "")
         cwd = str(args.get("cwd") or "/workspace")
         res = await environment.exec(cmd, cwd=cwd, timeout_sec=30)
-        combined = (res.stdout or "") + (res.stderr or "")
-        if res.return_code == 0:
-            return (combined or "(no output)", True)
-        return (f"exit={res.return_code}\n{combined}", False)
+        stdout = res.stdout or ""
+        stderr = res.stderr or ""
+        return (f"exit code: {res.return_code}\nstdout:\n{stdout}\nstderr:\n{stderr}", res.return_code == 0)
 
     if tool_name == "list_directory":
         path = str(args.get("path") or "/workspace")

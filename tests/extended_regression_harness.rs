@@ -692,6 +692,13 @@ fn safe_workspace_path(root: &StdPath, raw: &str, virtual_prefix: Option<&str>) 
     Ok(canon_cand)
 }
 
+static BG_PROCS: std::sync::OnceLock<Mutex<HashMap<String, std::process::Child>>> =
+    std::sync::OnceLock::new();
+
+fn bg_procs() -> &'static Mutex<HashMap<String, std::process::Child>> {
+    BG_PROCS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn execute_tool(
     workspace: &StdPath,
     virtual_prefix: Option<&str>,
@@ -814,6 +821,30 @@ fn execute_tool(
                     }
                 }
             }
+            if args.get("background").and_then(Value::as_bool) == Some(true) {
+                match std::process::Command::new(&exec_argv[0])
+                    .args(&exec_argv[1..])
+                    .current_dir(&cwd)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(400).min(5000);
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+                        let pid = child.id().to_string();
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return (
+                                format!("exit_code: {}\nstdout:\n\nstderr:\n", status.code().unwrap_or(-1)),
+                                status.success(),
+                            );
+                        }
+                        bg_procs().lock().unwrap().insert(pid.clone(), child);
+                        return (format!("exit_code: 0\nstatus: running\npid: {pid}\n"), true);
+                    }
+                    Err(e) => return (format!("failed to execute {}: {e}", argv[0]), false),
+                }
+            }
             match std::process::Command::new(&exec_argv[0])
                 .args(&exec_argv[1..])
                 .current_dir(&cwd)
@@ -832,16 +863,46 @@ fn execute_tool(
                             true,
                         )
                     } else {
+                        let code = out.status.code().unwrap_or(-1);
+                        let no_match = code == 1
+                            && stderr.trim().is_empty()
+                            && matches!(
+                                exec_argv.first().map(String::as_str),
+                                Some("lsof" | "grep" | "rg" | "pgrep" | "find" | "test" | "diff")
+                            );
                         (
-                            format!(
-                                "exit_code: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                                out.status.code().unwrap_or(-1)
-                            ),
-                            false,
+                            format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"),
+                            no_match,
                         )
                     }
                 }
                 Err(e) => (format!("failed to execute {}: {e}", argv[0]), false),
+            }
+        }
+        "process_status" => {
+            let pid = args["process_id"].as_str().unwrap_or_default().to_owned();
+            let mut guard = bg_procs().lock().unwrap();
+            let Some(child) = guard.get_mut(&pid) else {
+                return (format!("Error: unknown process {pid}"), false);
+            };
+            match child.try_wait() {
+                Ok(Some(st)) => (
+                    format!("exit_code: {}\nstatus: exited\npid: {pid}\n", st.code().unwrap_or(-1)),
+                    true,
+                ),
+                Ok(None) => (format!("exit_code: 0\nstatus: running\npid: {pid}\n"), true),
+                Err(e) => (format!("Error: {e}"), false),
+            }
+        }
+        "process_stop" => {
+            let pid = args["process_id"].as_str().unwrap_or_default().to_owned();
+            let mut guard = bg_procs().lock().unwrap();
+            if let Some(mut child) = guard.remove(&pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                (format!("exit_code: 0\nstatus: stopped\npid: {pid}\n"), true)
+            } else {
+                (format!("Error: unknown process {pid}"), false)
             }
         }
         other => (format!("error: unsupported tool {other}"), false),
@@ -858,6 +919,7 @@ struct TurnTrace {
     execution_errors: u64,
     sse_errors: Vec<u64>,
     commentary_count: u64,
+    task_progress_count: u64,
     ttft_ms: Option<u64>,
     duration_ms: u64,
 }
@@ -903,6 +965,7 @@ async fn run_streaming_turn(
             execution_errors: 1,
             sse_errors: vec![err_num],
             commentary_count: 0,
+            task_progress_count: 0,
             ttft_ms: None,
             duration_ms: started.elapsed().as_millis() as u64,
         };
@@ -950,6 +1013,7 @@ async fn run_streaming_turn(
             }
             match event_name.as_str() {
                 "commentary" => trace.commentary_count += 1,
+                "task_progress" => trace.task_progress_count += 1,
                 "token" => {
                     if trace.ttft_ms.is_none() {
                         trace.ttft_ms = Some(started.elapsed().as_millis() as u64);
@@ -2092,6 +2156,69 @@ async fn section28_extended_regression_suite() {
         ));
     }
 
+    // R11: Managed background HTTP server + port check + process_status/stop (held_out)
+    {
+        driver.set_task("R11");
+        let ws = TempDir::new().unwrap();
+        let free_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free_listener.local_addr().unwrap().port();
+        drop(free_listener);
+
+        let tr = run_streaming_turn(
+            &http,
+            &base_url,
+            None,
+            json!({
+                "app_id": "cortex",
+                "chat_origin": "cli",
+                "model_id": model,
+                "text": format!(
+                    "1) Check if port {port} is free with `lsof -i :{port}` 2) Create /tmp or workspace index.html with animated CSS text `BONSAI_HTTP_OK` 3) Launch `python3 -m http.server {port}` with background=true and check status/HTTP 200 then stop the background process."
+                ),
+                "stream": true,
+                "client_runtime": { "os": "linux", "cwd": ws.path().display().to_string(), "home": "/root", "system": { "facts": [], "dirs": [] } }
+            }),
+            ws.path(),
+            None,
+            false,
+            None,
+        )
+        .await;
+        // Ensure any leftover background child spawned by the model is reaped cleanly.
+        for (_, mut child) in bg_procs().lock().unwrap().drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let html_created = std::fs::read_to_string(ws.path().join("index.html"))
+            .unwrap_or_default()
+            .contains("BONSAI_HTTP_OK");
+        let has_task_progress = tr.task_progress_count > 0;
+        let used_bg = tr
+            .tool_calls
+            .iter()
+            .any(|(name, args, ok)| name == "run_command" && args.contains("\"background\":true") && *ok);
+        let ok = tr.sse_errors.is_empty() && html_created && used_bg && has_task_progress;
+        tasks.push(summarize_extended_task(
+            "R11",
+            "background_http_server",
+            "held_out",
+            "Background HTTP server in /tmp with lsof port probe, process_status, and TaskProgress",
+            ok,
+            !ok && !tr.text.is_empty(),
+            3,
+            u64::from(html_created) + u64::from(used_bg) + u64::from(has_task_progress),
+            format!(
+                "html_created={html_created}, used_bg={used_bg}, task_progress_events={}, commentary_events={}",
+                tr.task_progress_count, tr.commentary_count
+            ),
+            &["run_command", "process_status", "process_stop"],
+            &[tr],
+            driver.take_stats("R11"),
+            false,
+            false,
+        ));
+    }
+
     stop_mon.store(true, Ordering::Relaxed);
     let resources = mon_handle.await.unwrap();
     let aggregate = aggregate_extended_metrics(&tasks, &resources);
@@ -2140,6 +2267,7 @@ fn extended_regression_suite_tasks_and_15_metrics_validate() {
         execution_errors: 0,
         sse_errors: vec![],
         commentary_count: 2,
+        task_progress_count: 1,
         ttft_ms: Some(15),
         duration_ms: 120,
     }];
