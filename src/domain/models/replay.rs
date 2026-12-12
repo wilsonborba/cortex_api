@@ -76,6 +76,10 @@ impl StoredEvent {
                                             | "run_command"
                                             | "process_status"
                                             | "process_stop"
+                                            | "list_account_conversations"
+                                            | "list_account_files"
+                                            | "search_memory"
+                                            | "web_search"
                                             | "invoke_subagent"
                                     )
                                 })

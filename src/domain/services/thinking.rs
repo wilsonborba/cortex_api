@@ -159,7 +159,13 @@ fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> b
 fn verification_observation_request(request: &crate::domain::models::tools::ToolRequest) -> bool {
     use crate::domain::models::tools::ToolName;
     match request.name {
-        ToolName::ViewFile | ToolName::GrepSearch | ToolName::ProcessStatus => true,
+        ToolName::ViewFile
+        | ToolName::GrepSearch
+        | ToolName::ProcessStatus
+        | ToolName::ListAccountConversations
+        | ToolName::ListAccountFiles
+        | ToolName::SearchMemory
+        | ToolName::WebSearch => true,
         ToolName::RunCommand => {
             if request.arguments.get("background").and_then(|v| v.as_bool()) == Some(true) {
                 return false;
@@ -383,10 +389,7 @@ fn recovery_observations(history: &[ToolExchange], excerpt_bytes: usize) -> Stri
 
 #[cfg(test)]
 use crate::domain::models::tools::answer_call_tokens;
-use crate::domain::models::tools::{
-    ToolValidationError, compact_provider_definition_tokens,
-    provider_definition_tokens as tool_schema_tokens,
-};
+use crate::domain::models::tools::ToolValidationError;
 use std::collections::HashMap;
 
 const MAX_COMMAND_DOC_ENTRIES: usize = 64;
@@ -697,6 +700,10 @@ fn grounded_proposal_commentary(request: &crate::domain::models::tools::ToolRequ
         ToolName::ReplaceFileContent => format!("Updating {target}."),
         ToolName::ProcessStatus => format!("Checking status of background process {target}."),
         ToolName::ProcessStop => format!("Stopping background process {target}."),
+        ToolName::ListAccountConversations => "Listing account conversations across origins.".to_owned(),
+        ToolName::ListAccountFiles => "Listing stored and attached account files.".to_owned(),
+        ToolName::SearchMemory => format!("Searching Hippocampus memories for \"{target}\"."),
+        ToolName::WebSearch => format!("Searching public web sources for \"{target}\"."),
         ToolName::InvokeSubagent => "Delegating bounded subtask to child agent.".to_owned(),
         ToolName::RequestDecision => "Requesting user decision on next step.".to_owned(),
     }
@@ -706,9 +713,13 @@ fn grounded_result_commentary(
     request: &crate::domain::models::tools::ToolRequest,
     output: &str,
 ) -> String {
-    use crate::domain::models::tools::{CommandOutcomeKind, ToolName, classify_command_output};
+    use crate::domain::models::tools::{
+        CommandOutcomeKind, ToolName, classify_command_output, parse_command_streams,
+        summarize_failure_detail,
+    };
     let target = crate::domain::models::execution_ledger::summarize_tool_target(request);
     let parsed = classify_command_output(request, output);
+    let streams = parse_command_streams(output);
     match request.name {
         ToolName::RunCommand => {
             let prog = command_program_name(request).unwrap_or_default();
@@ -721,13 +732,21 @@ fn grounded_result_commentary(
                     }
                 }
                 CommandOutcomeKind::ProcessRunning => {
-                    format!("Background process started and running: {target}.")
+                    let pid_tag = streams
+                        .pid
+                        .map_or_else(String::new, |pid| format!(" (PID {pid})"));
+                    let port_tag = streams
+                        .port
+                        .map_or_else(String::new, |port| format!(" on port {port}"));
+                    format!("Background process started and running{pid_tag}{port_tag}: {target}.")
                 }
                 CommandOutcomeKind::Success => {
                     format!("Completed `{target}` cleanly.")
                 }
                 CommandOutcomeKind::InvalidArguments => {
-                    format!("Command `{prog}` rejected invalid arguments.")
+                    let detail = summarize_failure_detail(output)
+                        .map_or_else(String::new, |d| format!(": {d}"));
+                    format!("Command `{prog}` rejected invalid arguments{detail}.")
                 }
                 CommandOutcomeKind::PermissionDenied => {
                     format!("Command `{prog}` stopped by permission denied.")
@@ -739,10 +758,12 @@ fn grounded_result_commentary(
                     format!("Command `{prog}` exceeded time limit.")
                 }
                 CommandOutcomeKind::Failed => {
+                    let detail = summarize_failure_detail(output)
+                        .map_or_else(String::new, |d| format!(": {d}"));
                     if let Some(code) = parsed.exit_code {
-                        format!("Command `{prog}` exited with status {code}.")
+                        format!("Command `{prog}` exited with status {code}{detail}.")
                     } else {
-                        format!("Command `{target}` failed.")
+                        format!("Command `{target}` failed{detail}.")
                     }
                 }
             }
@@ -761,6 +782,34 @@ fn grounded_result_commentary(
                 format!("Failed to stop process {target}.")
             } else {
                 format!("Stopped background process {target}.")
+            }
+        }
+        ToolName::ListAccountConversations => {
+            if parsed.outcome_kind.counts_as_failure() {
+                "Could not list account conversations.".to_owned()
+            } else {
+                "Listed account conversations.".to_owned()
+            }
+        }
+        ToolName::ListAccountFiles => {
+            if parsed.outcome_kind.counts_as_failure() {
+                "Could not list account files.".to_owned()
+            } else {
+                "Listed account files.".to_owned()
+            }
+        }
+        ToolName::SearchMemory => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Memory search failed for \"{target}\".")
+            } else {
+                format!("Searched memory for \"{target}\".")
+            }
+        }
+        ToolName::WebSearch => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Web search unavailable for \"{target}\".")
+            } else {
+                format!("Completed web search for \"{target}\".")
             }
         }
         ToolName::ViewFile => {
@@ -1002,6 +1051,11 @@ impl Thinking {
         let will_send_tools = matches!(role, "answer" | "tool_verify")
             && input.tools_enabled
             && input.prefix.is_none();
+        let schema_opts = crate::domain::models::tools::ToolSchemaOptions {
+            decisions: input.decision_tool,
+            account_tools: input.account_tools_enabled,
+            web_search: input.web_search_tool_enabled,
+        };
         let mut system = format!("{}\n{instruction}", context.system);
         // The same count as context assembly: Cortex's own instructions at the
         // fixed-text rate, personas at the safe rate (cortex_api#159).
@@ -1010,10 +1064,17 @@ impl Thinking {
                 .saturating_add(cfg.estimate_fixed_tokens(&format!("\n{instruction}")));
         if will_send_tools {
             if cfg.bench_ablation.hierarchical_tool_discovery {
+                let mut index = HIERARCHICAL_TOOL_INDEX.to_owned();
+                if schema_opts.account_tools {
+                    index.push_str(" | Account & Memory (list_account_conversations, list_account_files, search_memory)");
+                }
+                if schema_opts.web_search {
+                    index.push_str(" | Web (web_search)");
+                }
                 system.push('\n');
-                system.push_str(HIERARCHICAL_TOOL_INDEX);
+                system.push_str(&index);
                 system_tokens = system_tokens
-                    .saturating_add(cfg.estimate_fixed_tokens(&format!("\n{HIERARCHICAL_TOOL_INDEX}")));
+                    .saturating_add(cfg.estimate_fixed_tokens(&format!("\n{index}")));
             }
             system.push('\n');
             system.push_str(&cfg.tool_instruction);
@@ -1030,9 +1091,15 @@ impl Thinking {
             if input.model.capability_profile().compact_tool_schemas
                 && cfg.bench_ablation.compact_tool_schemas
             {
-                compact_provider_definition_tokens(cfg, input.decision_tool)
+                crate::domain::models::tools::compact_provider_definition_tokens_with_options(
+                    cfg,
+                    schema_opts,
+                )
             } else {
-                tool_schema_tokens(cfg, input.decision_tool)
+                crate::domain::models::tools::provider_definition_tokens_with_options(
+                    cfg,
+                    schema_opts,
+                )
             }
         } else {
             0
@@ -1041,14 +1108,25 @@ impl Thinking {
             .prefix
             .as_deref()
             .map_or(0, |prefix| cfg.estimate_tokens(prefix));
+        let conversation_history: Vec<crate::domain::models::context::Exchange> =
+            context.history.iter().rev().cloned().collect();
+        let conversation_history_tokens: u64 = conversation_history
+            .iter()
+            .map(|ex| {
+                cfg.estimate_tokens(&ex.input)
+                    .saturating_add(cfg.estimate_tokens(&ex.output))
+            })
+            .sum();
+        let prompt_without_history =
+            crate::domain::services::context::prompt_without_history(cfg, context);
         let question = format!("\nQuestion: {}", context.question);
-        let prefix = context
-            .prompt
+        let prefix = prompt_without_history
             .strip_suffix(&question)
-            .unwrap_or(&context.prompt);
+            .unwrap_or(&prompt_without_history);
         let required_prompt = format!("{prefix}{question}");
         let required_prompt_tokens = system_tokens
             .saturating_add(cfg.estimate_tokens(&required_prompt))
+            .saturating_add(conversation_history_tokens)
             .saturating_add(cfg.chat_template_token_reserve)
             .saturating_add(prefix_tokens)
             .saturating_add(tool_schema_tokens);
@@ -1077,10 +1155,9 @@ impl Thinking {
                 format!("\nNotes:\n{}", encode(cfg.context_format, &notes))
             };
             let question = format!("\nQuestion: {}", context.question);
-            let prefix = context
-                .prompt
+            let prefix = prompt_without_history
                 .strip_suffix(&question)
-                .unwrap_or(&context.prompt);
+                .unwrap_or(&prompt_without_history);
             let prompt = format!("{prefix}{text}{question}");
             (prompt, cfg.estimate_tokens(&text))
         };
@@ -1088,6 +1165,7 @@ impl Thinking {
         let mut packed_history = Vec::new();
         let base_tokens = system_tokens
             .saturating_add(cfg.estimate_tokens(&base_prompt))
+            .saturating_add(conversation_history_tokens)
             .saturating_add(cfg.chat_template_token_reserve)
             .saturating_add(prefix_tokens)
             .saturating_add(tool_schema_tokens);
@@ -1199,6 +1277,7 @@ impl Thinking {
                 );
                 let ledger_tokens = system_tokens
                     .saturating_add(cfg.estimate_tokens(&ledger_prompt))
+                    .saturating_add(conversation_history_tokens)
                     .saturating_add(cfg.chat_template_token_reserve)
                     .saturating_add(prefix_tokens)
                     .saturating_add(tool_schema_tokens)
@@ -1270,6 +1349,7 @@ impl Thinking {
             note_tokens <= cfg.thinking_notes_token_reserve
                 && system_tokens
                     .saturating_add(cfg.estimate_tokens(&prompt))
+                    .saturating_add(conversation_history_tokens)
                     .saturating_add(cfg.chat_template_token_reserve)
                     .saturating_add(prefix_tokens)
                     .saturating_add(tool_schema_tokens)
@@ -1304,6 +1384,7 @@ impl Thinking {
         });
         let prompt_tokens = system_tokens
             .saturating_add(cfg.estimate_tokens(&prompt))
+            .saturating_add(conversation_history_tokens)
             .saturating_add(cfg.chat_template_token_reserve)
             .saturating_add(prefix_tokens)
             .saturating_add(tool_schema_tokens)
@@ -1317,6 +1398,7 @@ impl Thinking {
         Ok(CallInput {
             role: role.into(),
             system,
+            conversation_history,
             prompt,
             images: input.images.clone(),
             temperature: cfg.query_temperature,
@@ -1327,6 +1409,7 @@ impl Thinking {
             prefix: input.prefix.clone(),
             allow_tools: will_send_tools,
             allow_decisions: will_send_tools && input.decision_tool,
+            tool_schema_options: schema_opts,
             tool_history: packed_history,
         })
     }
@@ -1481,6 +1564,7 @@ impl Thinking {
         let call_input = CallInput {
             role: "vision_description".into(),
             system,
+            conversation_history: vec![],
             prompt,
             images,
             temperature: self.config.query_temperature,
@@ -1489,6 +1573,7 @@ impl Thinking {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -1499,6 +1584,10 @@ impl Thinking {
             tools_enabled: false,
             decision_tool: false,
             budget,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let outcome = self
             .call(&input, call_input, CallStreamRole::Queries, events, cancel)
@@ -1582,6 +1671,7 @@ impl Thinking {
         let call_input = CallInput {
             role: "file_map_worker".into(),
             system,
+            conversation_history: vec![],
             prompt,
             images: vec![],
             temperature: self.config.query_temperature,
@@ -1590,6 +1680,7 @@ impl Thinking {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -1600,6 +1691,10 @@ impl Thinking {
             tools_enabled: false,
             decision_tool: false,
             budget,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let outcome = self
             .call(&input, call_input, CallStreamRole::Queries, events, cancel)
@@ -1660,10 +1755,15 @@ impl Thinking {
                 tools_enabled: false,
                 decision_tool: false,
                 budget,
+                effort: Default::default(),
+                server_tools: None,
+                account_tools_enabled: false,
+                web_search_tool_enabled: false,
             },
             CallInput {
                 role: "history_compact".into(),
                 system,
+                conversation_history: vec![],
                 prompt,
                 images: vec![],
                 temperature: self.config.query_temperature,
@@ -1672,6 +1772,7 @@ impl Thinking {
                 prefix: None,
                 allow_tools: false,
                 allow_decisions: false,
+                tool_schema_options: Default::default(),
                 tool_history: vec![],
             },
             CallStreamRole::Context,
@@ -1771,6 +1872,7 @@ impl Thinking {
         let call_input = CallInput {
             role: "critic_verify".into(),
             system,
+            conversation_history: vec![],
             prompt,
             images: vec![],
             temperature: 0.0,
@@ -1779,6 +1881,7 @@ impl Thinking {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let input = ThinkingInput {
@@ -1789,6 +1892,10 @@ impl Thinking {
             tools_enabled: false,
             decision_tool: false,
             budget,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let outcome = self
             .call(&input, call_input, CallStreamRole::Queries, events, cancel)
@@ -1983,7 +2090,12 @@ impl Thinking {
         let mut verification_denials = 0usize;
         let caps = input.model.capability_profile();
         let ablation = self.config.bench_ablation;
-        let max_iterations = caps.max_tool_iterations.saturating_add(ablation.max_iterations_boost);
+        let base_iterations = if input.effort == crate::domain::models::settings::EffortTier::High {
+            caps.max_tool_iterations.max(10)
+        } else {
+            caps.max_tool_iterations
+        };
+        let max_iterations = base_iterations.saturating_add(ablation.max_iterations_boost);
         let mut effective_config = input.model.calibrated_config(&self.config);
         let mut repair_retries_used = 0usize;
         let mut repair_feedback: Option<String> = None;
@@ -2410,6 +2522,40 @@ impl Thinking {
                     continue;
                 }
                 wait_while_paused(&mut execution_rx, &cancel, turn_deadline).await?;
+                if request.name.is_server_executed() {
+                    tool_control.update_ledger(|ledger| {
+                        ledger.record_tool_proposal(&request);
+                    });
+                    events.send(NativeEvent::Commentary {
+                        text: grounded_proposal_commentary(&request),
+                        source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                        related_call_id: Some(request.call_id),
+                    });
+                    let server_output = match &input.server_tools {
+                        Some(executor) => match executor.execute(&request).await {
+                            Ok(output) => output,
+                            Err(err) => format!("Error: {err}"),
+                        },
+                        None => "Not executed: server tool executor unavailable.".to_owned(),
+                    };
+                    if !tool_result_failed_for_request(&request, &server_output) {
+                        suppressed_repeats = 0;
+                    }
+                    tool_control.update_ledger(|ledger| {
+                        ledger.record_tool_result(&request, &server_output);
+                    });
+                    emit_task_progress(events);
+                    events.send(NativeEvent::Commentary {
+                        text: grounded_result_commentary(&request, &server_output),
+                        source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                        related_call_id: Some(request.call_id),
+                    });
+                    exchanges.push(ToolExchange {
+                        request,
+                        output: server_output,
+                    });
+                    continue;
+                }
                 let steered_before_dispatch = tool_control.drain_steers();
                 if !steered_before_dispatch.is_empty() {
                     let mut abort_now = false;
@@ -2698,12 +2844,35 @@ impl Thinking {
                     } else if verdict.trim().eq_ignore_ascii_case("PASS") {
                         true
                     } else if evidence_checks < 2 && Instant::now() < turn_deadline {
-                        active_context.prompt.push_str(&format!("\nIndependent evidence check (not user authority): the draft was not released because its claims or coverage were not supported. Reassess the original request against the recorded action receipts. Use a different justified method or any suitable available tool if needed, under the existing approval policy. Otherwise state the task remains incomplete and identify missing evidence. Corrections: {}",bounded_tool_output(&verdict,2048)));
+                        let lower_verdict = verdict.to_ascii_lowercase();
+                        let needs_execution = input.effort == crate::domain::models::settings::EffortTier::High
+                            && [
+                                "missing",
+                                "not created",
+                                "not started",
+                                "not written",
+                                "uncreated",
+                                "missing_deliverable",
+                                "no file",
+                            ]
+                            .iter()
+                            .any(|cue| lower_verdict.contains(cue));
+                        if needs_execution {
+                            active_context.prompt.push_str(&format!("\nCompletion verifier check: required deliverables remain missing. Execute the missing steps cleanly using the available tools and verify the outcome before finishing. Missing items: {}", bounded_tool_output(&verdict, 2048)));
+                            events.send(NativeEvent::Commentary {
+                                text: "Completion check found missing deliverables; continuing execution.".into(),
+                                source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                                related_call_id: None,
+                            });
+                            verification_boundary = None;
+                        } else {
+                            active_context.prompt.push_str(&format!("\nIndependent evidence check (not user authority): the draft was not released because its claims or coverage were not supported. Reassess the original request against the recorded action receipts. Use a different justified method or any suitable available tool if needed, under the existing approval policy. Otherwise state the task remains incomplete and identify missing evidence. Corrections: {}",bounded_tool_output(&verdict,2048)));
+                            verification_boundary = Some(exchanges.len());
+                        }
                         accumulate_usage(&mut accumulated_usage, outcome.usage);
                         // Allow one revised approach while all earlier failed,
                         // repeated and uncertain-action records remain binding.
                         suppressed_repeats = 0;
-                        verification_boundary = Some(exchanges.len());
                         continue;
                     } else {
                         false
@@ -2901,6 +3070,10 @@ mod child_budget_tests {
             tools_enabled: false,
             decision_tool: false,
             budget: Some(budget),
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         }
     }
 
@@ -5815,6 +5988,10 @@ mod child_budget_tests {
             tools_enabled: true,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (events, _rx, forwarder) = crate::domain::services::events::channel(&config, None);
         let (tx, mut tool_rx) = mpsc::unbounded_channel();
@@ -5954,6 +6131,10 @@ mod child_budget_tests {
             tools_enabled: true,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
         let (tx, mut tool_rx) = mpsc::unbounded_channel();
@@ -6125,6 +6306,10 @@ mod child_budget_tests {
             tools_enabled: true,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
         let (tx, mut tool_rx) = mpsc::unbounded_channel();
@@ -6201,5 +6386,164 @@ mod child_budget_tests {
             output: "File change applied.".into(),
         });
         assert!(repeated_successful_command(&after_write, &lsof).is_none());
+    }
+
+    #[tokio::test]
+    async fn json_failure_commentary_and_server_tools_with_high_effort_continuation() {
+        use crate::domain::models::settings::EffortTier;
+        use crate::domain::models::tools::{ServerToolExecutor, ToolName, ToolRequest};
+
+        let bg_req = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8000"], "background": true}),
+        )
+        .unwrap();
+        let err_json = serde_json::json!({
+            "exit_code": 1,
+            "status": "exited",
+            "outcome_kind": "failed",
+            "pid": 12345,
+            "stdout": "",
+            "stderr": "OSError: [Errno 48] Address already in use"
+        })
+        .to_string();
+        let commentary = grounded_result_commentary(&bg_req, &err_json);
+        assert!(commentary.contains("exited with status 1"), "{commentary}");
+        assert!(commentary.contains("Address already in use"), "{commentary}");
+        assert!(!commentary.contains("Background process started"));
+
+        struct MockServerExecutor;
+        impl ServerToolExecutor for MockServerExecutor {
+            fn execute<'a>(
+                &'a self,
+                request: &'a ToolRequest,
+            ) -> crate::domain::models::usage::Pending<'a, Result<String, String>> {
+                Box::pin(async move {
+                    match request.name {
+                        ToolName::SearchMemory => Ok("Found memory: favorite port is 8089.".into()),
+                        ToolName::ListAccountConversations => Ok("1 chat found".into()),
+                        _ => Err("unsupported".into()),
+                    }
+                })
+            }
+        }
+
+        let mut search_req = outcome(true, 16, 8);
+        search_req.tool_request = Some(
+            ToolRequest::from_provider("search_memory", serde_json::json!({"query": "port"}))
+                .unwrap(),
+        );
+        let mut edit_req = outcome(true, 16, 8);
+        edit_req.tool_request = Some(
+            ToolRequest::from_provider(
+                "replace_file_content",
+                serde_json::json!({"path": "/tmp/app.html", "find": "old", "replace": "new"}),
+            )
+            .unwrap(),
+        );
+        let mut missing_verdict = outcome(true, 16, 8);
+        missing_verdict.text = "MISSING_DELIVERABLE: /tmp/app.html has not been updated yet.".into();
+        let make_read = |path: &str| {
+            let mut r = outcome(true, 16, 8);
+            r.tool_request = Some(
+                ToolRequest::from_provider("view_file", serde_json::json!({"path": path}))
+                    .unwrap(),
+            );
+            r
+        };
+        let make_outcome = |text: &str| {
+            let mut o = outcome(true, 16, 8);
+            o.text = text.into();
+            o
+        };
+
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([
+                search_req,
+                make_outcome("Claimed done early."),
+                make_read("/tmp/app.html"),
+                make_outcome("Claimed done early."),
+                missing_verdict,
+                edit_req,
+                make_outcome("Updated /tmp/app.html and verified."),
+                make_read("/tmp/app.html?verify=2"),
+                make_outcome("Updated /tmp/app.html and verified."),
+                make_outcome("PASS"),
+            ])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::Bonsai25Uncensored,
+            false,
+        );
+        let context = AssembledContext {
+            question: "Check memory for port then update /tmp/app.html".into(),
+            system: "Sys".into(),
+            prompt: "Question: Check memory for port then update /tmp/app.html".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: Some(Arc::new(TokenBudget::new(32768))),
+            effort: EffortTier::High,
+            server_tools: Some(Arc::new(MockServerExecutor)),
+            account_tools_enabled: true,
+            web_search_tool_enabled: false,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx.clone());
+        control.set_evidence_verification_required(true);
+        let responder = tokio::spawn(async move {
+            let mut client_calls = 0usize;
+            while let Some(ev) = rx.recv().await {
+                if let NativeEvent::ToolCall(req) = ev.event {
+                    assert_ne!(req.name, ToolName::SearchMemory, "server tool must not wait on CLI");
+                    client_calls += 1;
+                    let _ = tx.send(ToolResult::output(req.call_id, req.name, "File change applied.".into()));
+                }
+            }
+            client_calls
+        });
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let answer = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        assert!(answer.text.contains("Updated /tmp/app.html"));
+        drop(events);
+        let _ = forwarder.await;
+        let client_calls = responder.await.unwrap();
+        assert_eq!(
+            client_calls, 3,
+            "initial verification read, edit, and post-edit verification readback ran on client while search_memory ran on server"
+        );
     }
 }

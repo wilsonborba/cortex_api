@@ -220,7 +220,7 @@ impl ChatHistory {
         if chat.chat_origin != query.chat_origin {
             return Err(process_numbers::CHAT_NOT_FOUND);
         }
-        let inputs = self
+        let mut inputs = self
             .repo
             .page_inputs(&scope, session, query.before, limit)
             .await
@@ -257,6 +257,26 @@ impl ChatHistory {
                     {
                         item.run = Self::run_metadata(&scope, &item.output, &record);
                     }
+                }
+            }
+        }
+        // Audit restored 1014 blocked-input pairs so a blocked input never
+        // pairs with stray or partial assistant text on chat restore.
+        for item in &mut outputs {
+            let is_security_block = item
+                .run
+                .as_ref()
+                .and_then(|r| r.error_number)
+                == Some(process_numbers::SECURITY_BLOCK.number);
+            if is_security_block {
+                item.output.status = "failed".into();
+                item.output.text = process_numbers::SECURITY_BLOCK.message.into();
+                item.output.thinking_text = None;
+                if let Some(input) = inputs
+                    .iter_mut()
+                    .find(|i| i.input_id == item.output.input_id)
+                {
+                    input.text = "[Blocked by security policy]".into();
                 }
             }
         }
