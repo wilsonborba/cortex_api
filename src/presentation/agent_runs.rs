@@ -1168,6 +1168,12 @@ async fn create_output_action(
             return map_remote_error(error);
         }
     }
+    if let Some(control) = state.runtime.controls.get(output) {
+        let _ = control.mark_approval_wait(
+            pending.call_id,
+            std::time::Duration::from_millis(state.service.action_ttl_ms),
+        );
+    }
     (
         if is_new {
             StatusCode::CREATED
@@ -1275,11 +1281,16 @@ async fn answer_output_action(
             .output_action(&owner, remote_session, chat_session, output, action_id)
             .await
         {
-            Ok(action) => Envelope::new(
-                "Output action answered",
-                OutputActionView::from_action(action, now),
-            )
-            .into_response(),
+            Ok(action) => {
+                if let Some(control) = state.runtime.controls.get(output) {
+                    let _ = control.mark_tool_progress(pending.call_id);
+                }
+                Envelope::new(
+                    "Output action answered",
+                    OutputActionView::from_action(action, now),
+                )
+                .into_response()
+            }
             Err(error) => map_error(error),
         },
         Err(error) => map_remote_error(error),
@@ -1949,6 +1960,22 @@ struct AssessmentContext {
     human_message_count: u32,
 }
 
+fn filter_prior_human_inputs(
+    inputs: Vec<crate::domain::models::storage::ChatInput>,
+    expected_prior_count: usize,
+) -> Option<Vec<crate::domain::models::storage::ChatInput>> {
+    let mut filtered: Vec<_> = inputs
+        .into_iter()
+        .filter(|input| !input.text.starts_with("[steer:"))
+        .take(expected_prior_count)
+        .collect();
+    if filtered.len() != expected_prior_count {
+        return None;
+    }
+    filtered.reverse();
+    Some(filtered)
+}
+
 async fn hydrate_and_verify_command_assessment(
     state: &OutputActionState,
     owner: &str,
@@ -1960,16 +1987,39 @@ async fn hydrate_and_verify_command_assessment(
     body: &mut crate::domain::models::command_safety::Request,
 ) -> Result<(), Response> {
     if !body.task.human_messages.is_empty() || !(1..=1024).contains(&human_message_count) {
+        tracing::warn!(
+            chat_session_id = %task_chat,
+            output_id = %task_output,
+            human_message_count,
+            "command-safety rejected invalid human_message_count or non-empty client human_messages"
+        );
         return Err(map_error(ChildRunError::Conflict));
     }
     let chat = match state.runtime.chats.owned_chat(owner, task_chat).await {
-        Ok(Some(chat))
-            if chat.app_id == "cortex"
-                && chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli =>
-        {
-            chat
+        Ok(Some(chat)) if chat.app_id == "cortex" => chat,
+        Ok(Some(chat)) => {
+            tracing::warn!(
+                chat_session_id = %task_chat,
+                app_id = %chat.app_id,
+                "command-safety rejected non-cortex chat"
+            );
+            return Err(map_error(ChildRunError::NotFound));
         }
-        _ => return Err(map_error(ChildRunError::NotFound)),
+        Ok(None) => {
+            tracing::warn!(
+                chat_session_id = %task_chat,
+                "command-safety chat not found for owner"
+            );
+            return Err(map_error(ChildRunError::NotFound));
+        }
+        Err(err) => {
+            tracing::warn!(
+                chat_session_id = %task_chat,
+                error = ?err,
+                "command-safety owned_chat lookup failed"
+            );
+            return Err(map_error(ChildRunError::NotFound));
+        }
     };
     let scope = crate::domain::models::storage::AppUser {
         app_id: chat.app_id,
@@ -1978,31 +2028,64 @@ async fn hydrate_and_verify_command_assessment(
     let original = match state.runtime.chats.output(&scope, task_output).await {
         Ok(Some(output)) => match state.runtime.chats.input(&scope, output.input_id).await {
             Ok(Some(input)) => input,
-            _ => return Err(map_error(ChildRunError::NotFound)),
+            Ok(None) => {
+                tracing::warn!(output_id = %task_output, "command-safety input row missing");
+                return Err(map_error(ChildRunError::NotFound));
+            }
+            Err(err) => {
+                tracing::warn!(output_id = %task_output, error = ?err, "command-safety input lookup failed");
+                return Err(map_error(ChildRunError::NotFound));
+            }
         },
-        _ => return Err(map_error(ChildRunError::NotFound)),
+        _ => {
+            tracing::warn!(output_id = %task_output, "command-safety output row missing");
+            return Err(map_error(ChildRunError::NotFound));
+        }
     };
-    let mut prior = match state
-        .runtime
-        .chats
-        .page_inputs(
-            &scope,
-            task_chat,
-            Some(original.input_id),
-            human_message_count - 1,
-        )
-        .await
-    {
-        Ok(prior) if prior.len() + 1 == human_message_count as usize => prior,
-        _ => return Err(map_error(ChildRunError::Unavailable)),
+    let expected_prior = (human_message_count - 1) as usize;
+    let fetch_limit = human_message_count.saturating_mul(2).clamp(1, 2048);
+    let raw_prior = if expected_prior == 0 {
+        Vec::new()
+    } else {
+        match state
+            .runtime
+            .chats
+            .page_inputs(&scope, task_chat, Some(original.input_id), fetch_limit)
+            .await
+        {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                tracing::warn!(
+                    chat_session_id = %task_chat,
+                    output_id = %task_output,
+                    error = ?err,
+                    "command-safety page_inputs failed"
+                );
+                return Err(map_error(ChildRunError::Unavailable));
+            }
+        }
     };
-    prior.reverse();
+    let Some(prior) = filter_prior_human_inputs(raw_prior, expected_prior) else {
+        tracing::warn!(
+            chat_session_id = %task_chat,
+            output_id = %task_output,
+            expected_prior,
+            "command-safety prior input count mismatch"
+        );
+        return Err(map_error(ChildRunError::Unavailable));
+    };
     body.task.human_messages = prior
         .into_iter()
         .map(|input| input.text)
         .chain(std::iter::once(original.text))
         .collect();
     if !assessment_matches_digest(body, pending, action_digest) {
+        tracing::warn!(
+            chat_session_id = %task_chat,
+            output_id = %task_output,
+            human_message_count,
+            "command-safety request failed digest/pending verification"
+        );
         return Err(map_error(ChildRunError::Conflict));
     }
     Ok(())
@@ -2021,8 +2104,19 @@ async fn assess_chat_command_safety(
     let pending =
         match live_pending_for_chat(&state, &owner, &context, chat_session, output).await {
             Ok(pending) => pending,
-            Err(error) => return error,
+            Err(error) => {
+                tracing::warn!(
+                    chat_session_id = %chat_session,
+                    output_id = %output,
+                    status = error.status().as_u16(),
+                    "command-safety rejected because no live pending tool exists"
+                );
+                return error;
+            }
         };
+    if let Some(control) = state.runtime.controls.get(output) {
+        let _ = control.mark_approval_wait(pending.call_id, std::time::Duration::from_secs(600));
+    }
     let expected_digest = crate::domain::models::tools::action_digest(
         pending.call_id,
         pending.name,
@@ -2052,16 +2146,43 @@ async fn assess_chat_command_safety(
                     now.call_id == pending.call_id && now.arguments == pending.arguments
                 })
             {
+                tracing::info!(
+                    chat_session_id = %chat_session,
+                    output_id = %output,
+                    lancet_status = %assessment.lancet.status,
+                    shellkeeper_status = %assessment.shellkeeper.status,
+                    "command-safety first-party verdict served"
+                );
                 (
                     [(axum::http::header::CACHE_CONTROL, "no-store")],
                     Envelope::new("Advisory command assessment", assessment),
                 )
                     .into_response()
             } else {
+                tracing::warn!(
+                    chat_session_id = %chat_session,
+                    output_id = %output,
+                    "command-safety pending tool changed before assessment completed"
+                );
                 map_error(ChildRunError::Conflict)
             }
         }
-        _ => map_error(ChildRunError::Unavailable),
+        Ok(crate::dal::local::command_safety::LocalResult::Busy) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "command-safety assessor returned Busy");
+            map_error(ChildRunError::Unavailable)
+        }
+        Ok(crate::dal::local::command_safety::LocalResult::Failed) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "command-safety assessor returned Failed");
+            map_error(ChildRunError::Unavailable)
+        }
+        Ok(crate::dal::local::command_safety::LocalResult::Unavailable) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "command-safety assessor returned Unavailable");
+            map_error(ChildRunError::Unavailable)
+        }
+        Err(err) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, error = %err, "command-safety blocking task failed");
+            map_error(ChildRunError::Unavailable)
+        }
     }
 }
 
@@ -2084,8 +2205,19 @@ async fn assess_output_action(
     .await
     {
         Ok(pending) => pending,
-        Err(error) => return error,
+        Err(error) => {
+            tracing::warn!(
+                chat_session_id = %chat_session,
+                output_id = %output,
+                status = error.status().as_u16(),
+                "action assessment rejected because no live pending tool exists"
+            );
+            return error;
+        }
     };
+    if let Some(control) = state.runtime.controls.get(output) {
+        let _ = control.mark_approval_wait(pending.call_id, std::time::Duration::from_secs(600));
+    }
     let stored = match state
         .service
         .store
@@ -2169,16 +2301,43 @@ async fn assess_output_action(
                     now.call_id == pending.call_id && now.arguments == pending.arguments
                 })
             {
+                tracing::info!(
+                    chat_session_id = %chat_session,
+                    output_id = %output,
+                    lancet_status = %assessment.lancet.status,
+                    shellkeeper_status = %assessment.shellkeeper.status,
+                    "action assessment first-party verdict served"
+                );
                 (
                     [(axum::http::header::CACHE_CONTROL, "no-store")],
                     Envelope::new("Advisory command assessment", assessment),
                 )
                     .into_response()
             } else {
+                tracing::warn!(
+                    chat_session_id = %chat_session,
+                    output_id = %output,
+                    "action assessment pending/action state changed before completion"
+                );
                 map_error(ChildRunError::Conflict)
             }
         }
-        _ => map_error(ChildRunError::Unavailable),
+        Ok(crate::dal::local::command_safety::LocalResult::Busy) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "action assessment assessor returned Busy");
+            map_error(ChildRunError::Unavailable)
+        }
+        Ok(crate::dal::local::command_safety::LocalResult::Failed) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "action assessment assessor returned Failed");
+            map_error(ChildRunError::Unavailable)
+        }
+        Ok(crate::dal::local::command_safety::LocalResult::Unavailable) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, "action assessment assessor returned Unavailable");
+            map_error(ChildRunError::Unavailable)
+        }
+        Err(err) => {
+            tracing::warn!(chat_session_id = %chat_session, output_id = %output, error = %err, "action assessment blocking task failed");
+            map_error(ChildRunError::Unavailable)
+        }
     }
 }
 
@@ -2324,5 +2483,29 @@ mod command_assessment_tests {
         assert!(assessment_matches_digest(&body, &pending, &action.action_digest));
         let wrong_digest = "0".repeat(64);
         assert!(!assessment_matches_digest(&body, &pending, &wrong_digest));
+    }
+
+    #[test]
+    fn filter_prior_human_inputs_skips_steer_audit_entries_in_chronological_order() {
+        use crate::domain::models::storage::ChatInput;
+        let mk = |text: &str| ChatInput {
+            input_id: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
+            text: text.to_owned(),
+            needs_web: false,
+            web_mode: "fast".into(),
+            use_memory: false,
+            memory_topic: None,
+            thinking: false,
+            model_id: "cortex-t0".into(),
+            created_at: Utc::now(),
+        };
+        // page_inputs returns newest-first (DESC)
+        let rows = vec![mk("[steer:inject_next_step] hurry"), mk("second turn"), mk("first turn")];
+        let out = filter_prior_human_inputs(rows, 2).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text, "first turn");
+        assert_eq!(out[1].text, "second turn");
+        assert!(filter_prior_human_inputs(vec![mk("[steer:x] only")], 1).is_none());
     }
 }
