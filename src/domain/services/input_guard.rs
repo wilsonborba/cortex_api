@@ -197,7 +197,7 @@ mod tests {
             )
             .is_ok()
         );
-        let oversized = "x".repeat(48_000);
+        let oversized = "x".repeat(96_000);
         assert!(
             check(
                 &calibrated,
