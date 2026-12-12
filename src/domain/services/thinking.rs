@@ -949,7 +949,7 @@ impl Thinking {
             command_docs: CommandDocCache::default(),
         }
     }
-    /// Keep every earlier role label, trimming note text to the fixed reserve.
+    #[cfg(test)]
     fn call_input(
         &self,
         input: &ThinkingInput<'_>,
@@ -961,6 +961,7 @@ impl Thinking {
         self.call_input_with_tool_history(input, notes, &[], role, instruction, max_tokens)
     }
 
+    #[cfg(test)]
     fn call_input_with_tool_history(
         &self,
         input: &ThinkingInput<'_>,
@@ -970,7 +971,8 @@ impl Thinking {
         instruction: &str,
         max_tokens: u32,
     ) -> Result<CallInput, DriverError> {
-        self.call_input_using_context(
+        self.call_input_using_context_with_config(
+            &self.config,
             input,
             input.context,
             notes,
@@ -981,6 +983,7 @@ impl Thinking {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn call_input_using_context(
         &self,
@@ -1911,37 +1914,38 @@ impl Thinking {
         cancel: watch::Receiver<bool>,
     ) -> ThinkingResult {
         let mut result = ThinkingResult::default();
-        let deadline = Instant::now() + self.config.thinking_timeout;
+        let effective_config = input.model.calibrated_config(&self.config);
+        let deadline = Instant::now() + effective_config.thinking_timeout;
         for (index, (role, kind, round, instruction)) in [
             (
                 "plan",
                 ThinkingRole::Plan,
                 1,
-                &self.config.thinking_plan_instruction,
+                &effective_config.thinking_plan_instruction,
             ),
             (
                 "work",
                 ThinkingRole::Work,
                 1,
-                &self.config.thinking_work_instruction,
+                &effective_config.thinking_work_instruction,
             ),
             (
                 "check",
                 ThinkingRole::Check,
                 1,
-                &self.config.thinking_check_instruction,
+                &effective_config.thinking_check_instruction,
             ),
             (
                 "work",
                 ThinkingRole::Work,
                 2,
-                &self.config.thinking_work_instruction,
+                &effective_config.thinking_work_instruction,
             ),
             (
                 "check",
                 ThinkingRole::Check,
                 2,
-                &self.config.thinking_check_instruction,
+                &effective_config.thinking_check_instruction,
             ),
         ]
         .into_iter()
@@ -1962,12 +1966,15 @@ impl Thinking {
                 result.notice = Some(process_numbers::THINKING_TIME_LIMIT);
                 break;
             }
-            let call = match self.call_input(
+            let call = match self.call_input_using_context_with_config(
+                &effective_config,
                 input,
+                input.context,
                 &result.notes,
+                &[],
                 role,
                 instruction,
-                self.config.thinking_output_tokens,
+                effective_config.thinking_output_tokens,
             ) {
                 Ok(call) => call,
                 Err(error) => {

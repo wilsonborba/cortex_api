@@ -17,6 +17,7 @@ pub const MAX_FAILED_OPERATIONS: usize = 4;
 pub const MAX_PENDING_ACTIONS: usize = 4;
 pub const MAX_EVIDENCE_FACTS: usize = 6;
 pub const MAX_ACTIVE_PROCESSES: usize = 8;
+pub const MAX_COMPLETED_TURN_SUMMARIES: usize = 4;
 pub const MAX_LEDGER_PROMPT_TOKENS: u64 = 380;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +112,8 @@ pub struct ExecutionLedger {
     pub task_steps: Vec<TaskStep>,
     #[serde(default)]
     pub active_processes: Vec<ActiveProcessEntry>,
+    #[serde(default)]
+    pub completed_turn_summaries: Vec<String>,
 }
 
 impl Default for ExecutionLedger {
@@ -126,6 +129,7 @@ impl Default for ExecutionLedger {
             evidence_facts: Vec::new(),
             task_steps: Vec::new(),
             active_processes: Vec::new(),
+            completed_turn_summaries: Vec::new(),
         }
     }
 }
@@ -276,6 +280,39 @@ fn split_plan_steps(question: &str) -> Vec<TaskStep> {
 }
 
 impl ExecutionLedger {
+    /// Start a new non-steering turn: archive any finished prior-turn steps into
+    /// compact turn summaries and clear per-turn task_steps and pending_actions,
+    /// while preserving durable session state (active_processes, executor, file_state).
+    pub fn begin_turn(&mut self, question: &str) {
+        let next_obj = clip(question, 220);
+        if !self.objective.is_empty() && self.objective != next_obj {
+            let has_finished = self.task_steps.iter().any(|s| {
+                matches!(
+                    s.status,
+                    TaskStepStatus::Completed | TaskStepStatus::Failed | TaskStepStatus::Cancelled
+                )
+            });
+            if has_finished {
+                let done = self
+                    .task_steps
+                    .iter()
+                    .filter(|s| s.status == TaskStepStatus::Completed)
+                    .count();
+                let summary = format!("{} ({done}/{})", clip(&self.objective, 90), self.task_steps.len());
+                if self.completed_turn_summaries.last().map(String::as_str) != Some(summary.as_str()) {
+                    self.completed_turn_summaries.push(summary);
+                    while self.completed_turn_summaries.len() > MAX_COMPLETED_TURN_SUMMARIES {
+                        self.completed_turn_summaries.remove(0);
+                    }
+                }
+            }
+            self.task_steps.clear();
+        }
+        self.pending_actions.clear();
+        self.failed_operations.retain(|f| !f.resolved);
+        self.set_objective(question);
+    }
+
     pub fn set_objective(&mut self, question: &str) {
         let clipped = clip(question, 220);
         if !clipped.is_empty() {
@@ -664,6 +701,7 @@ impl ExecutionLedger {
             || !self.pending_actions.is_empty()
             || !self.evidence_facts.is_empty()
             || !self.active_processes.is_empty()
+            || !self.completed_turn_summaries.is_empty()
     }
 
     pub fn render_bounded(&self, bytes_per_token: u64, max_tokens: u64) -> String {
@@ -694,6 +732,12 @@ impl ExecutionLedger {
                 .map(|s| format!("{}:{:?}", s.id, s.status))
                 .collect();
             lines.push(format!("Steps ({done}/{total}): {}", summary.join(", ")));
+        }
+        if !self.completed_turn_summaries.is_empty() {
+            lines.push(format!(
+                "Prior turns: {}",
+                self.completed_turn_summaries.join("; ")
+            ));
         }
         if !self.file_state.is_empty() {
             let items: Vec<String> = self
@@ -898,5 +942,45 @@ mod tests {
         let stop = ToolRequest::from_provider("process_stop", serde_json::json!({"process_id": "9002"})).unwrap();
         ledger.record_tool_result(&stop, "exit code: 0\nstdout:\nstopped\nstderr:\n");
         assert!(ledger.active_processes.is_empty());
+    }
+
+    #[test]
+    fn begin_turn_archives_finished_tasks_and_preserves_active_processes() {
+        let mut ledger = ExecutionLedger::default();
+        ledger.begin_turn("1) Check port 8000 with lsof 2) Start server in /tmp");
+        assert_eq!(ledger.task_steps.len(), 2);
+        let bg = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8000"], "background": true}),
+        )
+        .unwrap();
+        ledger.record_tool_result(
+            &bg,
+            &serde_json::json!({
+                "exit_code": null,
+                "status": "running",
+                "outcome_kind": "process_running",
+                "pid": 44100,
+                "stdout": "Serving HTTP",
+                "stderr": "",
+                "command": "python3 -m http.server 8000",
+                "cwd": "/tmp",
+                "port": 8000
+            })
+            .to_string(),
+        );
+        ledger.finalize_task_steps(true, false);
+        assert!(ledger.task_progress().is_some_and(|(done, total, _)| done == 2 && total == 2));
+
+        // Unrelated next turn must clear prior finished tasks while keeping live PID.
+        ledger.begin_turn("Search GTA 6 release news");
+        assert!(ledger.task_steps.is_empty(), "stale completed steps must not leak across turns");
+        assert!(ledger.task_progress().is_none());
+        assert_eq!(ledger.completed_turn_summaries.len(), 1);
+        assert_eq!(ledger.active_processes.len(), 1);
+        assert_eq!(ledger.active_processes[0].pid, Some(44100));
+        let rendered = ledger.render_bounded(3, MAX_LEDGER_PROMPT_TOKENS);
+        assert!(rendered.contains("Prior turns:"));
+        assert!(!rendered.contains("Steps (2/2)"));
     }
 }

@@ -391,7 +391,9 @@ impl Prism {
         Box::pin(async move {
             let max_ctx = output
                 .local_profile()
-                .map_or(8192, |profile| profile.context_tokens(&self.config))
+                .map_or(self.config.bonsai_context_tokens, |profile| {
+                    profile.context_tokens(&self.config)
+                })
                 .clamp(1024, 32_768);
             if !self.config.bonsai_enabled
                 || !self.config.prism_url_is_loopback()

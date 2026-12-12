@@ -76,6 +76,26 @@ pub struct FastWeb {
 }
 
 pub(crate) fn notice(output: &mut GatheredWeb, process: ProcessNumber, source: Option<String>) {
+    // Deduplicate repeated per-host WEB_SOURCE_BLOCKED (1055) notices while
+    // keeping coverage diagnostics intact.
+    if process.number == process_numbers::WEB_SOURCE_BLOCKED.number {
+        let host = source
+            .as_deref()
+            .and_then(|s| page_url(s).ok())
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let already = output.notices.iter().any(|existing| {
+            if existing.process.number != process.number {
+                return false;
+            }
+            match (&host, existing.source.as_deref().and_then(|s| page_url(s).ok()).and_then(|u| u.host_str().map(str::to_ascii_lowercase))) {
+                (Some(a), Some(b)) => a.as_str() == b.as_str(),
+                _ => existing.source == source,
+            }
+        });
+        if already {
+            return;
+        }
+    }
     // The stage reporter emits these once with the final Gather result.
     output.notices.push(SourceNotice {
         process,
@@ -644,6 +664,7 @@ impl FastWeb {
         } else {
             None
         };
+        let mut search_hits = Vec::new();
         while search.is_some() || !pages.is_empty() {
             tokio::select! {
                 _=tokio::time::sleep_until(deadline)=>{notice(&mut output,process_numbers::WEB_TIME_LIMIT,None);break;}
@@ -660,9 +681,13 @@ impl FastWeb {
                             ledger.record(EvidenceItem {
                                 canonical_url: url_str.clone(),
                                 publication_id: None,
-                                title: hit.hit.title,
+                                title: hit.hit.title.clone(),
                                 source_host: host,
                                 stage: EvidenceStage::FoundLink,
+                            });
+                            search_hits.push(crate::domain::models::search::SearchHit {
+                                title: hit.hit.title,
+                                url: url_str.clone(),
                             });
                             if seen.insert(url_str.clone()) {
                                 candidates.push(url_str);
@@ -720,7 +745,26 @@ impl FastWeb {
         )
         .await;
         output.evidence = ledger.all_items().to_vec();
-        if output.texts.is_empty() && !output.evidence.is_empty() {
+        // Retain verified SearchHit headlines/URLs for hits whose downstream
+        // page reads were blocked (1055) or failed (1024) even when another page succeeded.
+        let cited_urls: HashSet<String> = output
+            .sources
+            .iter()
+            .map(|s| canonicalize_url(&s.url))
+            .collect();
+        let unfetched_hits: Vec<String> = search_hits
+            .iter()
+            .filter(|hit| !cited_urls.contains(&canonicalize_url(&hit.url)))
+            .take(8)
+            .map(|hit| format!("- {} ({})", hit.title, hit.url))
+            .collect();
+        if !unfetched_hits.is_empty() && output.texts.len() < self.config.context_chunk_count {
+            output.texts.push(ContextText {
+                label: "Web search headlines".into(),
+                source: Some("web-search-hits".into()),
+                text: unfetched_hits.join("\n"),
+            });
+        } else if output.texts.is_empty() && !output.evidence.is_empty() {
             let summary_lines: Vec<String> = output
                 .evidence
                 .iter()
@@ -826,5 +870,92 @@ pub(crate) async fn select(
         step.progress = Some([output.texts.len() as u64, candidates as u64]);
         events.send(NativeEvent::Step(step));
         events.send(NativeEvent::Sources(output.sources.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        models::{
+            search::{SearchAdapter, SearchFailure, SearchHit},
+            security::{ClassifierUnavailable, InjectionClassifier},
+            usage::Pending,
+        },
+        services::{events::channel, search::WebSearch},
+    };
+    use axum::{Router, http::StatusCode, routing::get};
+
+    struct SafeClassifier;
+    impl InjectionClassifier for SafeClassifier {
+        fn probability(&self, _: &str) -> Result<f32, ClassifierUnavailable> {
+            Ok(0.0)
+        }
+    }
+
+    struct StaticSearch(Vec<SearchHit>);
+    impl SearchAdapter for StaticSearch {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+        fn search<'a>(&'a self, _: &'a str) -> Pending<'a, Result<Vec<SearchHit>, SearchFailure>> {
+            let hits = self.0.clone();
+            Box::pin(async move { Ok(hits) })
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_downstream_hosts_deduplicate_1055_and_preserve_search_hits() {
+        let app = Router::new()
+            .route("/blocked-1", get(|| async { (StatusCode::FORBIDDEN, "blocked") }))
+            .route("/blocked-2", get(|| async { (StatusCode::FORBIDDEN, "blocked again") }))
+            .route(
+                "/ok",
+                get(|| async {
+                    ([("content-type", "text/html")], "<html><head><title>Wiki</title></head><body><article><p>General background summary text repeated enough to extract cleanly.</p></article></body></html>")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+        let config = Config::default();
+        let hits = vec![
+            SearchHit {
+                title: "GTA 6 News One (2026-12-09)".into(),
+                url: format!("{base}/blocked-1"),
+            },
+            SearchHit {
+                title: "GTA 6 News Two (2026-12-10)".into(),
+                url: format!("{base}/blocked-2"),
+            },
+            SearchHit {
+                title: "GTA 6 Wiki".into(),
+                url: format!("{base}/ok"),
+            },
+        ];
+        let search = WebSearch::with_adapters(&config, vec![Arc::new(StaticSearch(hits))]);
+        let reader = PageReader::new(&config).unwrap();
+        let shield = Arc::new(SecurityShield::new(&config, Arc::new(SafeClassifier)).unwrap());
+        let fw = FastWeb::new(&config, search, reader, shield);
+        let (sink, _rx, forwarder) = channel(&config, None);
+        let gathered = fw.gather("GTA 6", true, &sink).await;
+        drop(sink);
+        forwarder.await.unwrap();
+        srv.abort();
+
+        let n1055 = gathered
+            .notices
+            .iter()
+            .filter(|n| n.process.number == process_numbers::WEB_SOURCE_BLOCKED.number)
+            .count();
+        assert_eq!(n1055, 1, "repeated 1055 for the same host must be deduplicated");
+        assert!(
+            gathered
+                .texts
+                .iter()
+                .any(|t| t.text.contains("GTA 6 News One") && t.text.contains("GTA 6 News Two")),
+            "verified SearchHit headlines must remain in context even when blocked hosts fail crawl"
+        );
     }
 }

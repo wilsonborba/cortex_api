@@ -101,7 +101,13 @@ impl OutputModel {
     pub fn calibrated_config(&self, base: &Config) -> Config {
         match &self.source {
             ModelSource::Local(profile) => profile.calibrated_config(base),
-            ModelSource::OpenRouter(_) => base.clone(),
+            ModelSource::OpenRouter(_) => {
+                let effective_ctx = self.context_tokens(base);
+                let mut cfg = base.clone();
+                cfg.model_context_tokens = effective_ctx;
+                cfg.apply_proportional_budgets(effective_ctx);
+                cfg
+            }
         }
     }
     pub fn name<'a>(&'a self, config: &'a Config) -> &'a str {
