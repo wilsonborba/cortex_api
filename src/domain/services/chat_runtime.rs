@@ -1440,7 +1440,11 @@ impl StageServices<Turn> for Run {
                 } else {
                     Default::default()
                 };
-                ledger.set_objective(&accepted.question);
+                if accepted.continuation.is_some() {
+                    ledger.set_objective(&accepted.question);
+                } else {
+                    ledger.begin_turn(&accepted.question);
+                }
                 let (exec_env, legacy_rt) = match turn.request.as_ref() {
                     TurnRequest::New(b) => {
                         (b.execution_environment.as_ref(), b.client_runtime.as_ref())
@@ -1656,10 +1660,12 @@ impl StageServices<Turn> for Run {
                     crate::domain::services::recall::RecallMode::Global
                 }
             };
+            let recalled_cfg = accepted.model.calibrated_config(&self.runtime.config);
             let recalled = self
                 .runtime
                 .recall
-                .gather_scoped(
+                .gather_scoped_with_config(
+                    &recalled_cfg,
                     &turn.caller.storage_scope(),
                     &accepted.question,
                     recall_mode,
@@ -1756,6 +1762,11 @@ impl StageServices<Turn> for Run {
             let mut compaction_calls = vec![];
             let mut compaction_notice = false;
             let calibrated_cfg = accepted.model.calibrated_config(&rt.config);
+            let turn_caps = crate::domain::models::thinking::TurnCapabilities::for_turn(
+                accepted.tools_enabled,
+                accepted.decision_tool,
+                accepted.needs_web,
+            );
             let ledger_text = if rt.config.bench_ablation.use_persistent_ledger {
                 let bpt = calibrated_cfg.token_estimate_bytes_per_token;
                 turn.execution_ledger
@@ -1783,12 +1794,8 @@ impl StageServices<Turn> for Run {
                         workspace_context: accepted.workspace_context.clone(),
                         call_tokens: crate::domain::models::tools::answer_call_tokens_with_options(
                             &calibrated_cfg,
-                            accepted.tools_enabled,
-                            crate::domain::models::tools::ToolSchemaOptions {
-                                decisions: accepted.decision_tool,
-                                account_tools: accepted.tools_enabled,
-                                web_search: accepted.tools_enabled && accepted.needs_web,
-                            },
+                            turn_caps.tools_enabled,
+                            turn_caps.tool_schema_options(),
                         ),
                         ..Default::default()
                     },
@@ -1800,12 +1807,8 @@ impl StageServices<Turn> for Run {
                         .saturating_add(context.reserved_notes_tokens)
                         .saturating_add(crate::domain::models::tools::answer_call_tokens_with_options(
                             &calibrated_cfg,
-                            accepted.tools_enabled,
-                            crate::domain::models::tools::ToolSchemaOptions {
-                                decisions: accepted.decision_tool,
-                                account_tools: accepted.tools_enabled,
-                                web_search: accepted.tools_enabled && accepted.needs_web,
-                            },
+                            turn_caps.tools_enabled,
+                            turn_caps.tool_schema_options(),
                         ))
                 });
                 let compacted = super::history_compaction::prepare_with_ledger(
@@ -1858,13 +1861,27 @@ impl StageServices<Turn> for Run {
                     },
                 );
             }
-            let mut context_config = calibrated_cfg;
+            if !turn.memories.is_empty() || !turn.web.is_empty() || turn_caps.tools_enabled {
+                files.push(ContextText {
+                    label: "Authoritative live evidence".into(),
+                    source: Some("live-evidence-boundary".into()),
+                    text: format!(
+                        "Current turn live context overrides any earlier assistant refusal or missing-access claim in prior history: memories_loaded={}, web_items_loaded={}, account_tools_enabled={}, web_search_tool_enabled={}.",
+                        turn.memories.len(),
+                        turn.web.len(),
+                        turn_caps.account_tools_enabled,
+                        turn_caps.web_search_tool_enabled,
+                    ),
+                });
+            }
+            let mut context_config = calibrated_cfg.clone();
             if !accepted.history.is_empty() {
                 context_config.system_instruction.push_str(" You have direct access to this conversation's prior turns below (both new and resumed).");
             }
-            if accepted.tools_enabled {
+            if turn_caps.tools_enabled {
                 context_config.system_instruction.push_str(" Consult the Runtime capability manifest and call list_account_conversations, list_account_files, search_memory, or web_search before claiming missing access.");
             }
+            context_config.system_instruction.push_str(" Current-turn verified Hippocampus memories, current-turn web search hits/pages, current uploaded attachments, and the Runtime capability manifest are authoritative live evidence for this turn and override any earlier assistant refusal or missing-access claim in prior history.");
             if !turn.current_attachments.is_empty() {
                 context_config.system_instruction.push_str(" Current attachments are the sources explicitly selected for this request. Use their canonical excerpts for claims about those files. Earlier attachments and answers are historical context; do not substitute their facts for a different current source. If an excerpt is partial or missing, disclose the limitation instead of inventing its content.");
                 if accepted.tools_enabled {
@@ -1916,8 +1933,8 @@ impl StageServices<Turn> for Run {
             let assembled = context::assemble_with_coverage(
                 &context_config,
                 ContextInput {
-                    context_tokens: Some(accepted.model.context_tokens(&self.runtime.config)),
-                    output_tokens: Some(accepted.model.max_output_tokens(&self.runtime.config)),
+                    context_tokens: Some(accepted.model.context_tokens(&calibrated_cfg)),
+                    output_tokens: Some(accepted.model.max_output_tokens(&calibrated_cfg)),
                     question: accepted.question.clone(),
                     thinking: accepted.thinking,
                     history,
@@ -1931,12 +1948,8 @@ impl StageServices<Turn> for Run {
                     named_personas: turn.personas.named.clone(),
                     call_tokens: crate::domain::models::tools::answer_call_tokens_with_options(
                         &context_config,
-                        accepted.tools_enabled,
-                        crate::domain::models::tools::ToolSchemaOptions {
-                            decisions: accepted.decision_tool,
-                            account_tools: accepted.tools_enabled,
-                            web_search: accepted.tools_enabled && accepted.needs_web,
-                        },
+                        turn_caps.tools_enabled,
+                        turn_caps.tool_schema_options(),
                     ),
                 },
             );
@@ -2019,6 +2032,11 @@ impl StageServices<Turn> for Run {
             let mut turn = previous.output.data.clone();
             let accepted = turn.accepted.clone().expect("accepted");
             let context = turn.context.clone().expect("assembled");
+            let turn_caps = crate::domain::models::thinking::TurnCapabilities::for_turn(
+                accepted.tools_enabled,
+                accepted.decision_tool,
+                accepted.needs_web,
+            );
             let result = self
                 .runtime
                 .thinking
@@ -2036,14 +2054,15 @@ impl StageServices<Turn> for Run {
                             accepted.images.clone()
                         },
                         prefix: None,
-                        tools_enabled: accepted.tools_enabled,
-                        decision_tool: accepted.decision_tool,
+                        tools_enabled: turn_caps.tools_enabled,
+                        decision_tool: turn_caps.decision_tool,
                         budget: turn.token_budget.clone(),
                         effort: accepted.effort,
                         server_tools: None,
-                        account_tools_enabled: false,
-                        web_search_tool_enabled: false,
-                    },
+                        account_tools_enabled: turn_caps.account_tools_enabled,
+                        web_search_tool_enabled: turn_caps.web_search_tool_enabled,
+                    }
+                    .with_capabilities(turn_caps),
                     &self.events,
                     self.stop.clone(),
                     self.cancel.clone(),
@@ -2152,6 +2171,11 @@ impl StageServices<Turn> for Run {
             self.control.tools.set_evidence_verification_required(
                 accepted.effort == crate::domain::models::settings::EffortTier::High,
             );
+            let turn_caps = crate::domain::models::thinking::TurnCapabilities::for_turn(
+                accepted.tools_enabled,
+                accepted.decision_tool,
+                accepted.needs_web,
+            );
             let server_tools: Arc<dyn crate::domain::models::tools::ServerToolExecutor> =
                 Arc::new(TurnServerToolExecutor {
                     runtime: self.runtime.clone(),
@@ -2159,7 +2183,7 @@ impl StageServices<Turn> for Run {
                     scope: turn.caller.storage_scope(),
                     session_id: accepted.ids.session_id,
                     memory_scope: accepted.memory_scope,
-                    web_search_enabled: accepted.needs_web,
+                    web_search_enabled: turn_caps.needs_web,
                     events: self.events.clone(),
                 });
             let mut tool_results = self.tool_results.lock().await;
@@ -2180,14 +2204,15 @@ impl StageServices<Turn> for Run {
                             accepted.images.clone()
                         },
                         prefix: continuation.as_ref().map(|c| c.prefix.clone()),
-                        tools_enabled: accepted.tools_enabled,
-                        decision_tool: accepted.decision_tool,
+                        tools_enabled: turn_caps.tools_enabled,
+                        decision_tool: turn_caps.decision_tool,
                         budget: turn.token_budget.clone(),
                         effort: accepted.effort,
                         server_tools: Some(server_tools),
-                        account_tools_enabled: accepted.tools_enabled,
-                        web_search_tool_enabled: accepted.tools_enabled && accepted.needs_web,
-                    },
+                        account_tools_enabled: turn_caps.account_tools_enabled,
+                        web_search_tool_enabled: turn_caps.web_search_tool_enabled,
+                    }
+                    .with_capabilities(turn_caps),
                     &thinking_result,
                     &self.events,
                     self.cancel.clone(),
@@ -3784,5 +3809,24 @@ mod v223_reliability_tests {
         assert_eq!(manifest["web_search"]["tool"], "web_search");
         assert_eq!(manifest["web_search"]["prefetched_hits"], 3);
         assert_eq!(manifest["execution"]["active_processes"][0]["pid"], 41200);
+    }
+
+    #[test]
+    fn turn_capabilities_keep_think_and_answer_parity() {
+        use crate::domain::models::thinking::TurnCapabilities;
+
+        let caps = TurnCapabilities::for_turn(true, false, true);
+        assert!(caps.tools_enabled);
+        assert!(caps.account_tools_enabled);
+        assert!(caps.web_search_tool_enabled);
+        let opts = caps.tool_schema_options();
+        assert!(!opts.decisions);
+        assert!(opts.account_tools);
+        assert!(opts.web_search);
+
+        let no_web = TurnCapabilities::for_turn(true, true, false);
+        assert!(no_web.account_tools_enabled);
+        assert!(!no_web.web_search_tool_enabled);
+        assert!(no_web.tool_schema_options().decisions);
     }
 }

@@ -378,17 +378,21 @@ mod tests {
     }
     #[test]
     fn planner_keeps_a_whole_ordered_prefix_and_never_skips_an_oversized_source() {
+        let config = Config {
+            model_context_tokens: 8192,
+            ..Config::default()
+        };
         let rows = vec![
             source("old fact"),
             source(&"x".repeat(10000)),
             source("later fact"),
         ];
-        let selected = select_whole_exchanges(&Config::default(), &model(), None, None, None, &rows);
+        let selected = select_whole_exchanges(&config, &model(), None, None, None, &rows);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].input_id, rows[0].input_id);
         assert_eq!(selected[0].input, rows[0].input);
         assert!(
-            select_whole_exchanges(&Config::default(), &model(), None, None, None, &rows[1..])
+            select_whole_exchanges(&config, &model(), None, None, None, &rows[1..])
                 .is_empty()
         );
     }
@@ -418,6 +422,10 @@ mod tests {
     }
     #[test]
     fn prior_summary_is_counted_and_raw_payloads_are_data() {
+        let config = Config {
+            model_context_tokens: 8192,
+            ..Config::default()
+        };
         let previous = HistorySummary {
             through_input_id: Uuid::new_v4(),
             covered_turn_count: 5,
@@ -425,7 +433,7 @@ mod tests {
         };
         assert!(
             select_whole_exchanges(
-                &Config::default(),
+                &config,
                 &model(),
                 None,
                 Some(&previous),

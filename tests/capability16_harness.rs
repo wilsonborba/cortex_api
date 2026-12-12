@@ -248,11 +248,13 @@ async fn c01_to_c16_reliability_matrix_and_ablation_checks() {
     let bad = ToolRequest::from_provider_detailed("run_command", r#"{"cwd":"/tmp"}"#).unwrap_err();
     assert!(bad.repair_hint.contains("argv"));
 
-    // C13 & C14: Model profile differentiation (Bonsai 16K compact vs T0 8K).
+    // C13 & C14: Model profile differentiation (Bonsai 32K compact vs T0 32K + proportional budgets).
     let bonsai = OutputModel::for_profile(&actor, Uuid::now_v7(), ModelProfile::Bonsai25Uncensored, false);
     let t0 = OutputModel::for_profile(&actor, Uuid::now_v7(), ModelProfile::CortexT0, false);
-    assert_eq!(bonsai.context_tokens(&config), 16_384);
-    assert_eq!(t0.context_tokens(&config), 8192);
+    assert_eq!(bonsai.context_tokens(&config), 32_768);
+    assert_eq!(t0.context_tokens(&config), 32_768);
+    assert!(bonsai.calibrated_config(&config).history_context_tokens >= 14_000);
+    assert!(t0.calibrated_config(&config).history_context_tokens >= 14_000);
     assert!(bonsai.capability_profile().compact_tool_schemas);
     assert!(!t0.capability_profile().compact_tool_schemas);
     let compact_len = compact_provider_definitions_with_options(ToolSchemaOptions {

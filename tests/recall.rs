@@ -105,7 +105,7 @@ async fn exact_scope_topic_empty_results_and_disabled_flag() {
     assert!(result.memories.is_empty() && result.notices.is_empty());
     assert_eq!(
         state.requests.lock().unwrap()[0],
-        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"user-a","text":"question","tags":["topic"],"expand":0,"limit":5})
+        json!({"workspace_id":"cortex","app_id":"cortex","user_uuid_id":"user-a","text":"question","tags":["topic"],"expand":0,"limit":12})
     );
     let a2a = AppUser {
         app_id: "certifications".into(),
@@ -125,6 +125,8 @@ async fn preserves_rank_five_and_encoded_budget_for_both_formats() {
     for format in [ContextFormat::Json, ContextFormat::Toon] {
         let (state, mut config, task) = server().await;
         config.context_format = format;
+        config.memory_context_count = 5;
+        config.memory_context_tokens = 1500;
         *state.response.lock().unwrap() = json!({"data":(0..8).map(|i|memory(&i.to_string(),"semantic", "memory text ")).collect::<Vec<_>>()});
         let recall = recall(&config);
         let (sink, _rx, events) = channel(&config, None);

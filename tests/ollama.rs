@@ -59,7 +59,7 @@ async fn ps(State(s): State<Double>) -> Json<Value> {
     if s.unload_started.load(Ordering::SeqCst) {
         if s.unload_stuck.load(Ordering::SeqCst) {
             return Json(
-                json!({"models":loaded.as_ref().map(|name|vec![json!({"name":name,"context_length":8192})]).unwrap_or_default()}),
+                json!({"models":loaded.as_ref().map(|name|vec![json!({"name":name,"context_length":32768})]).unwrap_or_default()}),
             );
         }
         let stale = s.unload_residual_ps.load(Ordering::SeqCst);
@@ -70,7 +70,7 @@ async fn ps(State(s): State<Double>) -> Json<Value> {
         }
     }
     Json(
-        json!({"models":loaded.as_ref().map(|name|vec![json!({"name":name,"context_length":8192})]).unwrap_or_default()}),
+        json!({"models":loaded.as_ref().map(|name|vec![json!({"name":name,"context_length":32768})]).unwrap_or_default()}),
     )
 }
 async fn generate(State(s): State<Double>, Json(body): Json<Value>) -> Response {
@@ -94,7 +94,7 @@ async fn generate(State(s): State<Double>, Json(body): Json<Value>) -> Response 
             *s.loaded.lock().unwrap() = None;
         }
     } else {
-        assert_eq!(body["options"]["num_ctx"], 8192);
+        assert_eq!(body["options"]["num_ctx"], 32768);
         s.operations.lock().unwrap().push(format!("load:{model}"));
         s.unload_started.store(false, Ordering::SeqCst);
         *s.loaded.lock().unwrap() = Some(model.into());
@@ -130,7 +130,7 @@ async fn chat(State(s): State<Double>, Json(body): Json<Value>) -> Response {
             .body(Body::from("{\"error\":\"logprobs not supported\"}\n"))
             .unwrap();
     }
-    assert_eq!(body["options"]["num_ctx"], 8192);
+    assert_eq!(body["options"]["num_ctx"], 32768);
     assert_eq!(body["options"]["num_predict"], 32);
     assert_eq!(body["options"]["temperature"], 0.0);
     assert!(body["stream"].as_bool().unwrap());
