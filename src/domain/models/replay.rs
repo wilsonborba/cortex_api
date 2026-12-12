@@ -26,6 +26,7 @@ impl StoredEvent {
                 "stage"
                     | "step"
                     | "commentary"
+                    | "task_progress"
                     | "sources"
                     | "memories"
                     | "thinking"
@@ -73,6 +74,8 @@ impl StoredEvent {
                                             | "grep_search"
                                             | "replace_file_content"
                                             | "run_command"
+                                            | "process_status"
+                                            | "process_stop"
                                             | "invoke_subagent"
                                     )
                                 })

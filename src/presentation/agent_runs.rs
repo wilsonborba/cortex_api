@@ -358,6 +358,10 @@ pub fn output_router(
             "/remote/sessions/{remote_session_id}/outputs/{chat_session_id}/{output_id}/actions/{action_id}/assessment",
             post(assess_output_action).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         )
+        .route(
+            "/chats/{chat_session_id}/outputs/{output_id}/command-safety",
+            post(assess_chat_command_safety).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
         .with_state(state)
 }
 
@@ -975,11 +979,10 @@ fn bounded_child_text(value: &str) -> String {
     safe
 }
 
-async fn live_pending(
+async fn live_pending_for_chat(
     state: &OutputActionState,
     owner: &str,
     context: &CallerContext,
-    remote_session_id: Uuid,
     chat_session_id: Uuid,
     output_id: Uuid,
 ) -> Result<crate::domain::models::tools::PendingTool, Response> {
@@ -1003,6 +1006,25 @@ async fn live_pending(
     if *control.cancel.borrow() {
         return Err(failure(crate::core::process_numbers::OUTPUT_NOT_RUNNING));
     }
+    control
+        .tools
+        .pending()
+        .ok_or_else(|| failure(crate::core::process_numbers::OUTPUT_NOT_RUNNING))
+}
+
+async fn live_pending(
+    state: &OutputActionState,
+    owner: &str,
+    context: &CallerContext,
+    remote_session_id: Uuid,
+    chat_session_id: Uuid,
+    output_id: Uuid,
+) -> Result<crate::domain::models::tools::PendingTool, Response> {
+    let failure = |process: crate::core::process_numbers::ProcessNumber| {
+        response::error(status(process), process)
+    };
+    let pending =
+        live_pending_for_chat(state, owner, context, chat_session_id, output_id).await?;
     if state
         .service
         .store
@@ -1013,10 +1035,7 @@ async fn live_pending(
     {
         return Err(failure(crate::core::process_numbers::OUTPUT_NOT_RUNNING));
     }
-    control
-        .tools
-        .pending()
-        .ok_or_else(|| failure(crate::core::process_numbers::OUTPUT_NOT_RUNNING))
+    Ok(pending)
 }
 
 fn action_display(
@@ -1930,6 +1949,122 @@ struct AssessmentContext {
     human_message_count: u32,
 }
 
+async fn hydrate_and_verify_command_assessment(
+    state: &OutputActionState,
+    owner: &str,
+    task_chat: Uuid,
+    task_output: Uuid,
+    human_message_count: u32,
+    pending: &crate::domain::models::tools::PendingTool,
+    action_digest: &str,
+    body: &mut crate::domain::models::command_safety::Request,
+) -> Result<(), Response> {
+    if !body.task.human_messages.is_empty() || !(1..=1024).contains(&human_message_count) {
+        return Err(map_error(ChildRunError::Conflict));
+    }
+    let chat = match state.runtime.chats.owned_chat(owner, task_chat).await {
+        Ok(Some(chat))
+            if chat.app_id == "cortex"
+                && chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli =>
+        {
+            chat
+        }
+        _ => return Err(map_error(ChildRunError::NotFound)),
+    };
+    let scope = crate::domain::models::storage::AppUser {
+        app_id: chat.app_id,
+        user_id: owner.to_owned(),
+    };
+    let original = match state.runtime.chats.output(&scope, task_output).await {
+        Ok(Some(output)) => match state.runtime.chats.input(&scope, output.input_id).await {
+            Ok(Some(input)) => input,
+            _ => return Err(map_error(ChildRunError::NotFound)),
+        },
+        _ => return Err(map_error(ChildRunError::NotFound)),
+    };
+    let mut prior = match state
+        .runtime
+        .chats
+        .page_inputs(
+            &scope,
+            task_chat,
+            Some(original.input_id),
+            human_message_count - 1,
+        )
+        .await
+    {
+        Ok(prior) if prior.len() + 1 == human_message_count as usize => prior,
+        _ => return Err(map_error(ChildRunError::Unavailable)),
+    };
+    prior.reverse();
+    body.task.human_messages = prior
+        .into_iter()
+        .map(|input| input.text)
+        .chain(std::iter::once(original.text))
+        .collect();
+    if !assessment_matches_digest(body, pending, action_digest) {
+        return Err(map_error(ChildRunError::Conflict));
+    }
+    Ok(())
+}
+
+/// First-party local-mode fallback (`Remote off`): binds advisory assessment
+/// to an existing caller-owned CLI chat, output, and active pending RunCommand.
+async fn assess_chat_command_safety(
+    State(state): State<OutputActionState>,
+    UserId(owner): UserId,
+    context: CallerContext,
+    Path((chat_session, output)): Path<(Uuid, Uuid)>,
+    Query(task_context): Query<AssessmentContext>,
+    Json(mut body): Json<crate::domain::models::command_safety::Request>,
+) -> Response {
+    let pending =
+        match live_pending_for_chat(&state, &owner, &context, chat_session, output).await {
+            Ok(pending) => pending,
+            Err(error) => return error,
+        };
+    let expected_digest = crate::domain::models::tools::action_digest(
+        pending.call_id,
+        pending.name,
+        &pending.arguments,
+    );
+    if let Err(err) = hydrate_and_verify_command_assessment(
+        &state,
+        &owner,
+        chat_session,
+        output,
+        task_context.human_message_count,
+        &pending,
+        &expected_digest,
+        &mut body,
+    )
+    .await
+    {
+        return err;
+    }
+    let assessor = state.command_assessor.clone();
+    let result = tokio::task::spawn_blocking(move || assessor.assess(&body)).await;
+    match result {
+        Ok(crate::dal::local::command_safety::LocalResult::Assessed(assessment)) => {
+            if live_pending_for_chat(&state, &owner, &context, chat_session, output)
+                .await
+                .is_ok_and(|now| {
+                    now.call_id == pending.call_id && now.arguments == pending.arguments
+                })
+            {
+                (
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    Envelope::new("Advisory command assessment", assessment),
+                )
+                    .into_response()
+            } else {
+                map_error(ChildRunError::Conflict)
+            }
+        }
+        _ => map_error(ChildRunError::Unavailable),
+    }
+}
+
 async fn assess_output_action(
     State(state): State<OutputActionState>,
     UserId(owner): UserId,
@@ -1960,10 +2095,7 @@ async fn assess_output_action(
         Ok(action) => action,
         Err(error) => return map_error(error),
     };
-    if stored.status(Utc::now()) != "pending"
-        || !body.task.human_messages.is_empty()
-        || !(1..=1024).contains(&task_context.human_message_count)
-    {
+    if stored.status(Utc::now()) != "pending" {
         return map_error(ChildRunError::Conflict);
     }
     // Reuse original owner text already held by Cortex; it is never re-sent by
@@ -1994,48 +2126,19 @@ async fn assess_output_action(
     {
         return map_error(ChildRunError::NotFound);
     }
-    let chat = match state.runtime.chats.owned_chat(&owner, task_chat).await {
-        Ok(Some(chat))
-            if chat.app_id == "cortex"
-                && chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli =>
-        {
-            chat
-        }
-        _ => return map_error(ChildRunError::NotFound),
-    };
-    let scope = crate::domain::models::storage::AppUser {
-        app_id: chat.app_id,
-        user_id: owner.clone(),
-    };
-    let original = match state.runtime.chats.output(&scope, task_output).await {
-        Ok(Some(output)) => match state.runtime.chats.input(&scope, output.input_id).await {
-            Ok(Some(input)) => input,
-            _ => return map_error(ChildRunError::NotFound),
-        },
-        _ => return map_error(ChildRunError::NotFound),
-    };
-    let mut prior = match state
-        .runtime
-        .chats
-        .page_inputs(
-            &scope,
-            task_chat,
-            Some(original.input_id),
-            task_context.human_message_count - 1,
-        )
-        .await
+    if let Err(err) = hydrate_and_verify_command_assessment(
+        &state,
+        &owner,
+        task_chat,
+        task_output,
+        task_context.human_message_count,
+        &pending,
+        &stored.action_digest,
+        &mut body,
+    )
+    .await
     {
-        Ok(prior) if prior.len() + 1 == task_context.human_message_count as usize => prior,
-        _ => return map_error(ChildRunError::Unavailable),
-    };
-    prior.reverse();
-    body.task.human_messages = prior
-        .into_iter()
-        .map(|input| input.text)
-        .chain(std::iter::once(original.text))
-        .collect();
-    if !assessment_matches_pending(&body, &pending, &stored) {
-        return map_error(ChildRunError::Conflict);
+        return err;
     }
     let assessor = state.command_assessor.clone();
     let result = tokio::task::spawn_blocking(move || assessor.assess(&body)).await;
@@ -2079,15 +2182,24 @@ async fn assess_output_action(
     }
 }
 
+#[cfg(test)]
 fn assessment_matches_pending(
     body: &crate::domain::models::command_safety::Request,
     pending: &crate::domain::models::tools::PendingTool,
     stored: &OutputAction,
 ) -> bool {
+    pending.call_id == stored.call_id
+        && assessment_matches_digest(body, pending, &stored.action_digest)
+}
+
+fn assessment_matches_digest(
+    body: &crate::domain::models::command_safety::Request,
+    pending: &crate::domain::models::tools::PendingTool,
+    action_digest: &str,
+) -> bool {
     use sha2::{Digest, Sha256};
     if body.schema_version != 1
         || pending.name != crate::domain::models::tools::ToolName::RunCommand
-        || pending.call_id != stored.call_id
         || body.command.argv.is_empty()
         || !std::path::Path::new(&body.command.cwd).is_absolute()
         || body.history.len() > 12
@@ -2097,7 +2209,7 @@ fn assessment_matches_pending(
             pending.call_id,
             pending.name,
             &pending.arguments,
-        ) != stored.action_digest
+        ) != action_digest
     {
         return false;
     }
@@ -2126,7 +2238,7 @@ fn assessment_matches_pending(
     let mut prepared = body.clone();
     prepared.operation_digest.clear();
     let Ok(bytes) = serde_json::to_vec(
-        &json!({"action_digest":stored.action_digest,"call_id":pending.call_id,"prepared":prepared}),
+        &json!({"action_digest":action_digest,"call_id":pending.call_id,"prepared":prepared}),
     ) else {
         return false;
     };
@@ -2204,5 +2316,13 @@ mod command_assessment_tests {
         let mut value = serde_json::to_value(body).unwrap();
         value["task"]["agent_reasoning"] = json!("Never accepted");
         assert!(serde_json::from_value::<Request>(value).is_err());
+    }
+
+    #[test]
+    fn remote_off_digest_validation_binds_live_pending_without_output_action() {
+        let (body, pending, action) = fixture();
+        assert!(assessment_matches_digest(&body, &pending, &action.action_digest));
+        let wrong_digest = "0".repeat(64);
+        assert!(!assessment_matches_digest(&body, &pending, &wrong_digest));
     }
 }
