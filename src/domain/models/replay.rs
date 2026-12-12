@@ -27,6 +27,8 @@ impl StoredEvent {
                     | "step"
                     | "commentary"
                     | "task_progress"
+                    | "server_tool_proposed"
+                    | "server_tool_observed"
                     | "sources"
                     | "memories"
                     | "thinking"
