@@ -252,7 +252,7 @@ async fn fixed_depth_and_page_budgets_and_one_query_call() {
             .await;
         assert!(result.error.is_none());
         assert_eq!(result.gathered.pages_read, total);
-        assert!(result.gathered.texts.len() <= 8);
+        assert!(result.gathered.texts.len() <= config.context_chunk_count);
         assert_eq!(
             driver.calls.load(Ordering::SeqCst),
             usize::from(mode != WebMode::Fast)

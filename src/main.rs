@@ -166,7 +166,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             120_000,
             4,
             2,
-            8192,
+            u32::try_from(config.model_context_tokens.max(config.bonsai_context_tokens))
+                .unwrap_or(u32::MAX),
         )
         .with_remote_cli(remote_cli.clone());
         let runtime = std::sync::Arc::new(ChatRuntime {
