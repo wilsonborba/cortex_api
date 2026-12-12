@@ -203,6 +203,23 @@ pub struct SteerCommand {
     pub mode: SteerMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStepStatus {
+    Completed,
+    InProgress,
+    Pending,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub id: String,
+    pub title: String,
+    pub status: TaskStepStatus,
+}
+
 #[derive(Clone)]
 pub enum NativeEvent {
     Stage(StageProgress),
@@ -211,6 +228,11 @@ pub enum NativeEvent {
         text: String,
         source: CommentarySource,
         related_call_id: Option<Uuid>,
+    },
+    TaskProgress {
+        completed: usize,
+        total: usize,
+        steps: Vec<TaskStep>,
     },
     Sources(Vec<Source>),
     Memories(Vec<Memory>),
@@ -250,6 +272,7 @@ impl NativeEvent {
             Self::Stage(_) => "stage",
             Self::Step(_) => "step",
             Self::Commentary { .. } => "commentary",
+            Self::TaskProgress { .. } => "task_progress",
             Self::Sources(_) => "sources",
             Self::Memories(_) => "memories",
             Self::Thinking { .. } => "thinking",
@@ -273,6 +296,7 @@ impl NativeEvent {
             }
             Self::Step(s) => s.step.message(),
             Self::Commentary { .. } => "Execution commentary",
+            Self::TaskProgress { .. } => "Task progress",
             Self::Sources(_) => "Sources found",
             Self::Memories(_) => "Memories used",
             Self::Thinking { .. } => "Thinking",
@@ -297,6 +321,15 @@ impl NativeEvent {
                 "text": text,
                 "source": source,
                 "related_call_id": related_call_id,
+            }),
+            Self::TaskProgress {
+                completed,
+                total,
+                steps,
+            } => json!({
+                "completed": completed,
+                "total": total,
+                "steps": steps,
             }),
             Self::Sources(s) => json!({"sources":s}),
             Self::Memories(m) => json!({"memories":m}),
