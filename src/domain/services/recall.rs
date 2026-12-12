@@ -97,6 +97,33 @@ impl MemoryRecall {
         topic: Option<&str>,
         events: &EventSink,
     ) -> Recalled {
+        self.gather_scoped_with_config(
+            &self.config,
+            scope,
+            question,
+            mode,
+            explicit_global,
+            has_prior_history,
+            session_file_count,
+            topic,
+            events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gather_scoped_with_config(
+        &self,
+        budget_config: &Config,
+        scope: &AppUser,
+        question: &str,
+        mode: RecallMode,
+        explicit_global: bool,
+        has_prior_history: bool,
+        session_file_count: usize,
+        topic: Option<&str>,
+        events: &EventSink,
+    ) -> Recalled {
         let mut result = Recalled::default();
         let session_filter = match mode {
             RecallMode::Off => return result,
@@ -120,7 +147,7 @@ impl MemoryRecall {
                 question,
                 topic,
                 session_filter.as_deref(),
-                self.config.memory_context_count,
+                budget_config.memory_context_count,
             )
             .await
         {
@@ -197,7 +224,7 @@ impl MemoryRecall {
             .collect();
         // Apply the same encoded 1500-token limit as the final context assembler.
         if let Ok(bounded) = assemble(
-            &self.config,
+            budget_config,
             ContextInput {
                 memories: std::mem::take(&mut result.memories),
                 ..Default::default()

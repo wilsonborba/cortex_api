@@ -141,8 +141,8 @@ impl ModelProfile {
         match self {
             Self::CortexT0 => ModelCapabilityProfile {
                 model_id: "cortex-t0",
-                context_tokens: 8192,
-                max_output_tokens: 1024,
+                context_tokens: 32_768,
+                max_output_tokens: 2048,
                 default_bytes_per_token: 2,
                 supports_native_tools: true,
                 parallel_tool_calls: false,
@@ -154,7 +154,7 @@ impl ModelProfile {
             },
             Self::Bonsai25Uncensored | Self::Bonsai25Official => ModelCapabilityProfile {
                 model_id: self.id(),
-                context_tokens: 16_384,
+                context_tokens: 32_768,
                 max_output_tokens: 2048,
                 default_bytes_per_token: 3,
                 supports_native_tools: true,
@@ -169,8 +169,11 @@ impl ModelProfile {
     }
 
     pub fn calibrated_config(self, base: &Config) -> Config {
+        let effective_ctx = self.context_tokens(base);
         let caps = self.capability_profile();
         let mut cfg = base.clone();
+        cfg.model_context_tokens = effective_ctx;
+        cfg.apply_proportional_budgets(effective_ctx);
         if base.bench_ablation.measured_bpt_calibration {
             cfg.token_estimate_bytes_per_token = base
                 .token_estimate_bytes_per_token
@@ -369,7 +372,7 @@ mod tests {
     #[test]
     fn bonsai_capability_profile_spec_settings() {
         let caps = ModelProfile::Bonsai25Uncensored.capability_profile();
-        assert_eq!(caps.context_tokens, 16_384);
+        assert_eq!(caps.context_tokens, 32_768);
         assert_eq!(caps.max_output_tokens, 2048);
         assert_eq!(caps.default_bytes_per_token, 3);
         assert_eq!(caps.max_tool_iterations, 8);
@@ -381,7 +384,8 @@ mod tests {
         let base = crate::core::config::Config::default();
         let cal = ModelProfile::Bonsai25Uncensored.calibrated_config(&base);
         assert_eq!(cal.token_estimate_bytes_per_token, 3);
-        assert_eq!(ModelProfile::Bonsai25Uncensored.context_tokens(&base), 16_384);
+        assert_eq!(ModelProfile::Bonsai25Uncensored.context_tokens(&base), 32_768);
+        assert_eq!(ModelProfile::CortexT0.context_tokens(&base), 32_768);
     }
 
     #[test]

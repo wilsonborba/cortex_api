@@ -202,7 +202,12 @@ fn context(config: &Config) -> cortex_api::domain::models::context::AssembledCon
 #[tokio::test]
 async fn none_path_and_second_round_cap_stream_every_role_with_one_model() {
     for (claims, total) in [(false, 4), (true, 6)] {
-        let config = Config::default();
+        let config = Config {
+            model_context_tokens: 8192,
+            answer_token_reserve: 1024,
+            thinking_notes_token_reserve: 1024,
+            ..Config::default()
+        };
         let driver = double(claims, false);
         let service = Thinking::new(&config, driver.clone());
         let context = context(&config);
