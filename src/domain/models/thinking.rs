@@ -102,6 +102,10 @@ pub struct ThinkingInput<'a> {
     /// The client negotiated tool protocol mapped-v3 (Cortex 1.8).
     pub decision_tool: bool,
     pub budget: Option<Arc<TokenBudget>>,
+    pub effort: crate::domain::models::settings::EffortTier,
+    pub server_tools: Option<std::sync::Arc<dyn crate::domain::models::tools::ServerToolExecutor>>,
+    pub account_tools_enabled: bool,
+    pub web_search_tool_enabled: bool,
 }
 #[derive(Default)]
 pub struct ThinkingResult {

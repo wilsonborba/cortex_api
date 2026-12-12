@@ -62,6 +62,7 @@ async fn measure_8192_context_through_the_real_queue() {
         let input = CallInput {
             role: "answer".into(),
             system: "Answer the request briefly.".into(),
+            conversation_history: vec![],
             prompt: if vision {
                 "Describe the image in one short sentence.".into()
             } else {
@@ -78,6 +79,7 @@ async fn measure_8192_context_through_the_real_queue() {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let result = tokio::time::timeout(

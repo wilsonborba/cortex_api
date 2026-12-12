@@ -158,6 +158,7 @@ impl OutputModel {
 pub struct CallInput {
     pub role: String,
     pub system: String,
+    pub conversation_history: Vec<crate::domain::models::context::Exchange>,
     pub prompt: String,
     pub images: Vec<String>,
     pub temperature: f64,
@@ -170,6 +171,7 @@ pub struct CallInput {
     pub allow_tools: bool,
     /// Offer request_decision too (tool protocol mapped-v3, Cortex 1.8).
     pub allow_decisions: bool,
+    pub tool_schema_options: crate::domain::models::tools::ToolSchemaOptions,
     /// Provider-native assistant tool call and exact CLI result pairs.
     pub tool_history: Vec<ToolExchange>,
 }
