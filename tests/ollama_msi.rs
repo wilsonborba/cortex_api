@@ -19,7 +19,8 @@ use uuid::Uuid;
 #[ignore = "requires an owner-approved MSI GPU window and Cortex test stores"]
 async fn measure_8192_context_through_the_real_queue() {
     dotenvy::dotenv().ok();
-    let config = Config::default();
+    let mut config = Config::default();
+    config.model_context_tokens = 8192;
     assert_eq!(config.ollama_url, "http://127.0.0.1:11434");
     assert_eq!(config.model_context_tokens, 8192);
     let actor = Uuid::new_v4().to_string();

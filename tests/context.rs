@@ -12,6 +12,19 @@ fn text(label: &str, source: &str, value: &str) -> ContextText {
         text: value.into(),
     }
 }
+fn legacy_8k_config() -> Config {
+    Config {
+        model_context_tokens: 8192,
+        history_context_tokens: 2000,
+        history_compaction_keep_recent: 4,
+        memory_context_tokens: 1500,
+        memory_context_count: 5,
+        context_chunk_count: 8,
+        answer_token_reserve: 1024,
+        thinking_notes_token_reserve: 1024,
+        ..Config::default()
+    }
+}
 fn input() -> ContextInput {
     ContextInput {
         question: "What is the answer?".into(),
@@ -57,7 +70,7 @@ fn json_and_toon_encode_the_same_data() {
 }
 #[test]
 fn files_first_share_eight_chunks_and_three_per_page() {
-    let config = Config::default();
+    let config = legacy_8k_config();
     let mut data = input();
     data.files = (0..6)
         .map(|i| {
@@ -106,7 +119,7 @@ fn files_first_share_eight_chunks_and_three_per_page() {
 }
 #[test]
 fn web_texts_keep_half_of_the_slots_when_earlier_files_fill_the_chat() {
-    let config = Config::default();
+    let config = legacy_8k_config();
     // A chat with six earlier files at high effort: one manifest, six file
     // digests and six file chunks, all on different pages.
     let files: Vec<_> = (0..13)
@@ -163,7 +176,7 @@ fn oversized_sources_never_overflow_and_history_is_whole() {
         for thinking in [false, true] {
             let config = Config {
                 context_format: format,
-                ..Default::default()
+                ..legacy_8k_config()
             };
             let mut data = input();
             data.thinking = thinking;
@@ -234,7 +247,7 @@ fn personas_share_one_budget_and_named_precede_memories() {
 }
 #[test]
 fn maximum_accepted_question_leaves_reserves_and_drops_optional_data() {
-    let config = Config::default();
+    let config = legacy_8k_config();
     let question = "x".repeat(
         cortex_api::domain::models::model_profile::ModelProfile::legacy_default()
             .max_input_tokens(&config) as usize,
