@@ -147,7 +147,7 @@ impl ModelProfile {
                 supports_native_tools: true,
                 parallel_tool_calls: false,
                 max_tool_iterations: 32,
-                max_repair_retries_per_turn: 1,
+                max_repair_retries_per_turn: 2,
                 compact_tool_schemas: false,
                 requires_explicit_task_state: false,
                 requires_json_mode_for_structured_output: false,
