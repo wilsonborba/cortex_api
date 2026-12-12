@@ -81,6 +81,141 @@ fn tool_result_failed_for_request(
         .counts_as_failure()
 }
 
+fn tool_plan_instruction(base: &str, input: &ThinkingInput<'_>) -> String {
+    let mut extras = vec![
+        "Workspace tools (view_file, grep_search, replace_file_content, run_command, process_status, process_stop) are enabled for this turn.",
+    ];
+    if input.account_tools_enabled {
+        extras.push(
+            "Account and memory tools (list_account_conversations, list_account_files, search_memory) are enabled for this turn.",
+        );
+    }
+    if input.web_search_tool_enabled {
+        extras.push("Public web search (web_search) is enabled for this turn.");
+    }
+    extras.push(
+        "Plan how to invoke these active tools during the answer stage. Never claim missing web, account, memory, file, or command access before calling them.",
+    );
+    format!("{base}\n{}", extras.join(" "))
+}
+
+fn detect_zero_tool_defection(
+    text: &str,
+    opts: crate::domain::models::tools::ToolSchemaOptions,
+    has_history: bool,
+) -> Option<&'static str> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    let deferred_cues = [
+        "please wait while i",
+        "wait while i",
+        "hold on while i",
+        "let me proceed with these steps",
+        "here's what i'll do",
+        "here is what i'll do",
+        "here is what i will do",
+        "i will now run",
+        "i'll now run",
+        "i am going to run",
+        "i'm going to run",
+        "i will set this up",
+        "i'll set this up",
+        "let me check that for you now",
+    ];
+    if deferred_cues.iter().any(|cue| lower.contains(cue)) {
+        return Some(
+            "Do not narrate future steps or ask the user to wait. Issue the required tool call immediately.",
+        );
+    }
+
+    if opts.web_search {
+        let web_refusal_cues = [
+            "cannot search the web",
+            "can't search the web",
+            "cannot directly search the web",
+            "can't directly search the web",
+            "do not have web access",
+            "don't have web access",
+            "no web search",
+            "no internet access",
+            "cannot access the internet",
+            "can't access the internet",
+            "unable to search the web",
+            "unable to browse",
+            "cannot browse the web",
+            "don't have access to real-time",
+            "do not have access to real-time",
+        ];
+        if web_refusal_cues.iter().any(|cue| lower.contains(cue)) {
+            return Some(
+                "Web search is enabled for this turn. Call `web_search` now instead of claiming web search is unavailable.",
+            );
+        }
+    }
+
+    if opts.account_tools {
+        let account_refusal_cues = [
+            "cannot access your account",
+            "can't access your account",
+            "cannot list your conversations",
+            "cannot list conversations",
+            "cannot access previous conversations",
+            "cannot access earlier conversations",
+            "no access to earlier conversations",
+            "cannot access your files",
+            "cannot list account files",
+            "do not have access to memory",
+            "don't have access to memory",
+            "no persistent memory",
+            "do not have persistent memory",
+        ];
+        if account_refusal_cues.iter().any(|cue| lower.contains(cue)) {
+            return Some(
+                "Account and memory tools (`list_account_conversations`, `list_account_files`, `search_memory`) are enabled for this turn. Call the matching tool now instead of claiming no access.",
+            );
+        }
+    }
+
+    if has_history {
+        let history_refusal_cues = [
+            "don't have access to previous messages",
+            "do not have access to previous messages",
+            "cannot see earlier turns",
+            "can't see our previous conversation",
+            "no conversation history",
+            "don't have access to our conversation history",
+            "do not have access to our conversation history",
+        ];
+        if history_refusal_cues.iter().any(|cue| lower.contains(cue)) {
+            return Some(
+                "Prior conversation history for this session is loaded in your prompt messages. Answer directly from the conversation history instead of claiming you cannot see it.",
+            );
+        }
+    }
+
+    let workspace_refusal_cues = [
+        "cannot run commands",
+        "can't run commands",
+        "unable to run commands",
+        "do not have access to run commands",
+        "don't have a terminal",
+        "cannot execute commands",
+        "can't execute shell",
+        "no access to your filesystem",
+        "cannot read or write files",
+    ];
+    if workspace_refusal_cues.iter().any(|cue| lower.contains(cue)) {
+        return Some(
+            "Workspace tools (`run_command`, `view_file`, `grep_search`, `replace_file_content`) are enabled for this turn. Invoke the appropriate tool now instead of claiming command or file access is unavailable.",
+        );
+    }
+
+    None
+}
+
 /// This is a loop-recovery classification, never an execution permission.
 /// Shells and commands with known write/exec flags keep their normal semantics.
 fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> bool {
@@ -1915,6 +2050,8 @@ impl Thinking {
     ) -> ThinkingResult {
         let mut result = ThinkingResult::default();
         let effective_config = input.model.calibrated_config(&self.config);
+        let plan_instruction_owned = (input.tools_enabled && input.prefix.is_none())
+            .then(|| tool_plan_instruction(&effective_config.thinking_plan_instruction, input));
         let deadline = Instant::now() + effective_config.thinking_timeout;
         for (index, (role, kind, round, instruction)) in [
             (
@@ -1966,6 +2103,13 @@ impl Thinking {
                 result.notice = Some(process_numbers::THINKING_TIME_LIMIT);
                 break;
             }
+            let effective_instruction = if role == "plan" {
+                plan_instruction_owned
+                    .as_deref()
+                    .unwrap_or(instruction)
+            } else {
+                instruction
+            };
             let call = match self.call_input_using_context_with_config(
                 &effective_config,
                 input,
@@ -1973,7 +2117,7 @@ impl Thinking {
                 &result.notes,
                 &[],
                 role,
-                instruction,
+                effective_instruction,
                 effective_config.thinking_output_tokens,
             ) {
                 Ok(call) => call,
@@ -2043,7 +2187,11 @@ impl Thinking {
                 3 => result.error = Some(DriverError::Cancelled),
                 _ => {}
             }
-            if reason != 0 || result.error.is_some() || complete == Some(true) {
+            if reason != 0
+                || result.error.is_some()
+                || complete == Some(true)
+                || (role == "plan" && input.tools_enabled && input.prefix.is_none())
+            {
                 break;
             }
         }
@@ -2180,6 +2328,7 @@ impl Thinking {
             let iteration_budget_exhausted =
                 exchanges.len() >= max_iterations && verification_boundary.is_none();
             let summarize_only = suppressed_repeats >= 2 || iteration_budget_exhausted;
+            let allow_tools_now = input.tools_enabled && input.prefix.is_none() && !summarize_only;
             let mut final_instruction = if summarize_only {
                 format!(
                     "{}\nThe action loop reached its limit or made no further progress. No more tools are available for this turn. Write a final plain-text answer, never tool-call XML or a new action request. Answer the original request using only completed tool observations. State any missing measurement, incomplete coverage, failures or uncertain effects plainly; do not guess missing facts and do not claim a blocked call executed.",
@@ -2191,6 +2340,11 @@ impl Thinking {
             {
                 format!(
                     "{}\nFinal step: write or return the requested output now.",
+                    self.config.thinking_final_instruction
+                )
+            } else if allow_tools_now && exchanges.is_empty() && verification_boundary.is_none() {
+                format!(
+                    "{}\nInvoke active tools immediately when inspection, search, file changes, or commands are needed instead of narrating future steps or asking the user to wait. Never claim you lack access to files, workspace commands, web search, memory, or conversation history when active tools or loaded history can supply them.",
                     self.config.thinking_final_instruction
                 )
             } else {
@@ -2312,8 +2466,12 @@ impl Thinking {
                 return Err(DriverError::ToolTurnTimeout);
             }
             let (provider_cancel, provider_cancel_rx) = watch::channel(false);
-            let buffer_answer =
-                tool_control.evidence_verification_required() && (input.tools_enabled || had_tool);
+            let guard_zero_tool_turn = call.allow_tools
+                && exchanges.is_empty()
+                && repair_retries_used < caps.max_repair_retries_per_turn;
+            let buffer_answer = (tool_control.evidence_verification_required()
+                && (input.tools_enabled || had_tool))
+                || guard_zero_tool_turn;
             let sent_prompt_bytes = call
                 .system
                 .len()
@@ -2533,6 +2691,17 @@ impl Thinking {
                     tool_control.update_ledger(|ledger| {
                         ledger.record_tool_proposal(&request);
                     });
+                    let proposal_summary =
+                        crate::domain::models::public_work::PublicWorkPayload::proposal(
+                            &request, None,
+                        )
+                        .summary;
+                    events.send(NativeEvent::ServerToolProposed {
+                        call_id: request.call_id,
+                        name: request.name,
+                        summary: proposal_summary,
+                        request: request.clone(),
+                    });
                     events.send(NativeEvent::Commentary {
                         text: grounded_proposal_commentary(&request),
                         source: crate::domain::models::events::CommentarySource::HarnessGrounded,
@@ -2552,6 +2721,20 @@ impl Thinking {
                         ledger.record_tool_result(&request, &server_output);
                     });
                     emit_task_progress(events);
+                    let observed_summary =
+                        crate::domain::models::public_work::PublicWorkPayload::observed(
+                            &request,
+                            &server_output,
+                            None,
+                        )
+                        .summary;
+                    events.send(NativeEvent::ServerToolObserved {
+                        call_id: request.call_id,
+                        name: request.name,
+                        summary: observed_summary,
+                        request: request.clone(),
+                        output: server_output.clone(),
+                    });
                     events.send(NativeEvent::Commentary {
                         text: grounded_result_commentary(&request, &server_output),
                         source: crate::domain::models::events::CommentarySource::HarnessGrounded,
@@ -2758,6 +2941,20 @@ impl Thinking {
                 continue;
             }
             let mut outcome = outcome;
+            if guard_zero_tool_turn
+                && outcome.error.is_none()
+                && verification_boundary.is_none()
+                && let Some(reason) = detect_zero_tool_defection(
+                    &outcome.text,
+                    call.tool_schema_options,
+                    !active_context.history.is_empty(),
+                )
+            {
+                repair_retries_used += 1;
+                repair_feedback = Some(format!("\nTool invocation required: {reason}"));
+                accumulate_usage(&mut accumulated_usage, outcome.usage);
+                continue;
+            }
             if summarize_only
                 && (outcome.text.trim().is_empty()
                     || outcome.text.trim_start().starts_with("<tool_call>"))
@@ -6651,5 +6848,180 @@ mod child_budget_tests {
         let _ = forwarder.await;
         assert!(answer.text.contains("project-zephyr"));
         assert!(!answer.text.contains("could not independently verify"));
+    }
+
+    #[tokio::test]
+    async fn think_with_tools_enabled_runs_single_tool_aware_plan_step() {
+        let mut plan_outcome = outcome(true, 10, 8);
+        plan_outcome.text = "1. Call web_search.\n2. Verify sources.".into();
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([plan_outcome])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::CortexT0,
+            false,
+        );
+        let context = AssembledContext {
+            question: "gta 6".into(),
+            system: "Sys".into(),
+            prompt: "Question: gta 6".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: None,
+            effort: crate::domain::models::settings::EffortTier::High,
+            server_tools: None,
+            account_tools_enabled: true,
+            web_search_tool_enabled: true,
+        };
+        let (events, _rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (_stop_tx, stop) = watch::channel(false);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let result = thinking.think(&input, &events, stop, cancel).await;
+        drop(events);
+        let _ = forwarder.await;
+        assert!(result.error.is_none());
+        let calls = driver.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].role, "plan");
+        assert!(calls[0].system.contains("web_search"));
+        assert!(calls[0].system.contains("list_account_conversations"));
+    }
+
+    #[tokio::test]
+    async fn deferred_action_and_false_refusal_retry_with_repair_feedback() {
+        use crate::domain::models::settings::EffortTier;
+        use crate::domain::models::tools::{ServerToolExecutor, ToolName, ToolRequest};
+
+        struct WebExec;
+        impl ServerToolExecutor for WebExec {
+            fn execute<'a>(
+                &'a self,
+                request: &'a ToolRequest,
+            ) -> crate::domain::models::usage::Pending<'a, Result<String, String>> {
+                Box::pin(async move {
+                    assert_eq!(request.name, ToolName::WebSearch);
+                    Ok("{\"hits\":[{\"title\":\"GTA 6\",\"url\":\"https://example.org/gta6\"}]}".into())
+                })
+            }
+        }
+
+        let mut deferred = outcome(true, 10, 6);
+        deferred.text = "Please wait while I search for GTA 6 updates.".into();
+        let mut false_refusal = outcome(true, 10, 6);
+        false_refusal.text = "I cannot directly search the web right now.".into();
+        let mut search_req = outcome(true, 12, 8);
+        search_req.tool_request = Some(
+            ToolRequest::from_provider("web_search", serde_json::json!({"query": "gta 6"}))
+                .unwrap(),
+        );
+        let mut draft1 = outcome(true, 14, 8);
+        draft1.text = "GTA 6 update found.".into();
+        let mut draft2 = outcome(true, 14, 8);
+        draft2.text = "GTA 6 update found.".into();
+        let mut pass_verdict = outcome(true, 8, 3);
+        pass_verdict.text = "PASS".into();
+
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([
+                deferred,
+                false_refusal,
+                search_req,
+                draft1,
+                draft2,
+                pass_verdict,
+            ])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::CortexT0,
+            false,
+        );
+        let context = AssembledContext {
+            question: "gta 6".into(),
+            system: "Sys".into(),
+            prompt: "Question: gta 6".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: Some(Arc::new(TokenBudget::new(32768))),
+            effort: EffortTier::High,
+            server_tools: Some(Arc::new(WebExec)),
+            account_tools_enabled: false,
+            web_search_tool_enabled: true,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx);
+        control.set_evidence_verification_required(true);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let answer = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        drop(events);
+        let _ = forwarder.await;
+        assert!(answer.text.contains("GTA 6 update found."));
+        let calls = driver.calls.lock().unwrap();
+        assert!(calls[0].system.contains("Invoke active tools immediately"));
+        assert!(calls[1].prompt.contains("Tool invocation required:"));
+        assert!(calls[2].prompt.contains("Web search is enabled"));
+        let mut token_texts = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if let NativeEvent::Token(t) = ev.event {
+                token_texts.push(t);
+            }
+        }
+        assert_eq!(token_texts, vec!["GTA 6 update found."]);
     }
 }

@@ -1,7 +1,10 @@
 //! Public execution observations only. Provider thinking and token events never
 //! enter this model; payloads are redacted before CouchDB or SSE publication.
 use crate::core::logs::Redactor;
-use crate::domain::models::tools::ToolRequest;
+use crate::domain::models::execution_ledger::summarize_tool_target;
+use crate::domain::models::tools::{
+    CommandOutcomeKind, ToolName, ToolRequest, classify_command_output, parse_command_streams,
+};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "public_work";
@@ -201,28 +204,167 @@ impl PublicWorkPayload {
     pub fn proposal(request: &ToolRequest, provider_key: Option<&str>) -> Self {
         if sensitive_request(request) {
             return Self::new(
-                &format!("Proposed · {}", request.name.as_str()),
+                &format!("Protected operation · {}", request.name.as_str()),
                 "Sensitive file operation; content details withheld from public work history.",
                 provider_key,
             );
         }
+        let safe_args = safe_arguments(&request.arguments);
+        let safe_req = ToolRequest {
+            call_id: request.call_id,
+            name: request.name,
+            arguments: safe_args.clone(),
+            reason: None,
+        };
+        let target = summarize_tool_target(&safe_req);
+        let summary = match request.name {
+            ToolName::RunCommand => {
+                if safe_args.get("background").and_then(|v| v.as_bool()) == Some(true) {
+                    format!("Start background process: {target}")
+                } else {
+                    format!("Run {target}")
+                }
+            }
+            ToolName::ViewFile => format!("Read {target}"),
+            ToolName::GrepSearch => format!("Search workspace for \"{target}\""),
+            ToolName::ReplaceFileContent => format!("Update {target}"),
+            ToolName::ProcessStatus => format!("Check process {target}"),
+            ToolName::ProcessStop => format!("Stop process {target}"),
+            ToolName::ListAccountConversations => {
+                format!("List account conversations ({target})")
+            }
+            ToolName::ListAccountFiles => "List account files".to_owned(),
+            ToolName::SearchMemory => format!("Search memory for \"{target}\""),
+            ToolName::WebSearch => format!("Search web for \"{target}\""),
+            ToolName::InvokeSubagent => "Run bounded subtask".to_owned(),
+            ToolName::RequestDecision => "Request user decision".to_owned(),
+        };
         Self::new(
-            &format!("Proposed · {}", request.name.as_str()),
-            &serde_json::to_string_pretty(&safe_arguments(&request.arguments)).unwrap_or_default(),
+            &summary,
+            &serde_json::to_string_pretty(&safe_args).unwrap_or_default(),
             provider_key,
         )
     }
 
     pub fn observed(request: &ToolRequest, output: &str, provider_key: Option<&str>) -> Self {
-        Self::new(
-            &format!("Observed executor result · {}", request.name.as_str()),
-            if sensitive_request(request) {
-                "Sensitive file operation; result content withheld from public work history."
-            } else {
-                output
+        if sensitive_request(request) {
+            return Self::new(
+                &format!("Protected operation result · {}", request.name.as_str()),
+                "Sensitive file operation; result content withheld from public work history.",
+                provider_key,
+            );
+        }
+        let safe_args = safe_arguments(&request.arguments);
+        let safe_req = ToolRequest {
+            call_id: request.call_id,
+            name: request.name,
+            arguments: safe_args,
+            reason: None,
+        };
+        let target = summarize_tool_target(&safe_req);
+        let parsed = classify_command_output(request, output);
+        let streams = parse_command_streams(output);
+        let failed = parsed.outcome_kind.counts_as_failure();
+        let summary = match request.name {
+            ToolName::RunCommand => match parsed.outcome_kind {
+                CommandOutcomeKind::Success => format!("Ran {target}"),
+                CommandOutcomeKind::NoMatches => format!("Checked {target} (no matches)"),
+                CommandOutcomeKind::ProcessRunning => {
+                    let pid = streams
+                        .pid
+                        .map_or_else(String::new, |p| format!(" (PID {p})"));
+                    format!("Started background {target}{pid}")
+                }
+                _ => {
+                    if let Some(code) = parsed.exit_code {
+                        format!("Command failed (exit {code}): {target}")
+                    } else {
+                        format!("Command failed: {target}")
+                    }
+                }
             },
-            provider_key,
-        )
+            ToolName::ViewFile => {
+                if failed {
+                    format!("Read failed: {target}")
+                } else {
+                    format!("Read {target}")
+                }
+            }
+            ToolName::GrepSearch => {
+                if failed {
+                    format!("Search failed: \"{target}\"")
+                } else {
+                    format!("Searched workspace for \"{target}\"")
+                }
+            }
+            ToolName::ReplaceFileContent => {
+                if failed {
+                    format!("Update failed: {target}")
+                } else {
+                    format!("Updated {target}")
+                }
+            }
+            ToolName::ProcessStatus => format!("Checked process {target}"),
+            ToolName::ProcessStop => format!("Stopped process {target}"),
+            ToolName::ListAccountConversations => {
+                if failed {
+                    "List account conversations failed".to_owned()
+                } else {
+                    "Listed account conversations".to_owned()
+                }
+            }
+            ToolName::ListAccountFiles => {
+                if failed {
+                    "List account files failed".to_owned()
+                } else {
+                    "Listed account files".to_owned()
+                }
+            }
+            ToolName::SearchMemory => {
+                if failed {
+                    format!("Memory search failed: \"{target}\"")
+                } else {
+                    format!("Searched memory for \"{target}\"")
+                }
+            }
+            ToolName::WebSearch => {
+                if failed {
+                    format!("Web search failed: \"{target}\"")
+                } else {
+                    format!("Searched web for \"{target}\"")
+                }
+            }
+            ToolName::InvokeSubagent => {
+                if failed {
+                    "Subtask failed".to_owned()
+                } else {
+                    "Completed subtask".to_owned()
+                }
+            }
+            ToolName::RequestDecision => "Recorded user decision".to_owned(),
+        };
+        Self::new(&summary, output, provider_key)
+    }
+
+    pub fn commentary(
+        text: &str,
+        source: crate::domain::models::events::CommentarySource,
+        related_call_id: Option<uuid::Uuid>,
+        provider_key: Option<&str>,
+    ) -> Self {
+        let first_line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Execution commentary")
+            .trim();
+        let summary: String = first_line.chars().take(160).collect();
+        let details = serde_json::json!({
+            "source": source,
+            "related_call_id": related_call_id,
+            "text": text,
+        })
+        .to_string();
+        Self::new(&summary, &details, provider_key)
     }
 
     pub fn valid(&self) -> bool {
@@ -490,5 +632,42 @@ mod tests {
                 .unwrap()
                 .contains("private reason")
         );
+    }
+
+    #[test]
+    fn proposal_observed_and_commentary_use_human_readable_summaries() {
+        use crate::domain::models::events::CommentarySource;
+        let search_req = ToolRequest {
+            call_id: uuid::Uuid::new_v4(),
+            name: ToolName::WebSearch,
+            arguments: serde_json::json!({"query": "gta 6"}),
+            reason: None,
+        };
+        let p = PublicWorkPayload::proposal(&search_req, None);
+        assert_eq!(p.summary, "Search web for \"gta 6\"");
+        assert!(p.valid());
+
+        let o = PublicWorkPayload::observed(&search_req, "{\"hits\":[]}", None);
+        assert_eq!(o.summary, "Searched web for \"gta 6\"");
+        assert!(o.valid());
+
+        let run_req = ToolRequest {
+            call_id: uuid::Uuid::new_v4(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8000"]}),
+            reason: None,
+        };
+        let ro = PublicWorkPayload::observed(&run_req, "exit code: 0\n\nstdout:\nok\n", None);
+        assert_eq!(ro.summary, "Ran python3 -m http.server 8000");
+
+        let c = PublicWorkPayload::commentary(
+            "Searching public web sources for \"gta 6\".",
+            CommentarySource::HarnessGrounded,
+            Some(search_req.call_id),
+            None,
+        );
+        assert!(c.summary.contains("Searching public web sources"));
+        assert!(c.details.contains("harness_grounded"));
+        assert!(c.valid());
     }
 }
