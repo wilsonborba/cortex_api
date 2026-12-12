@@ -39,10 +39,18 @@ MAX_REQUEST = 131072
 
 
 def cache_default():
-    return (
-        Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-        / "asodya/cortex/command-safety"
-    )
+    override = os.environ.get("CORTEX_COMMAND_SAFETY_DIR")
+    if override and os.path.isabs(override):
+        return Path(override)
+    cwd = Path.cwd()
+    if (cwd / "models/command-safety").is_dir() or (cwd / "models/prompt-guard-2-22m").is_dir():
+        return cwd / "models/command-safety"
+    repo_root = HERE.parent.parent
+    if (repo_root / "models/command-safety").is_dir() or (
+        repo_root / "models/prompt-guard-2-22m"
+    ).is_dir():
+        return repo_root / "models/command-safety"
+    return Path("/tmp/cortex-command-safety")
 
 
 def directory(cache, name):
