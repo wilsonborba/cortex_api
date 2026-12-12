@@ -1117,6 +1117,7 @@ pub struct ToolControl {
     pending: Arc<Mutex<Option<PendingTool>>>,
     result_tx: mpsc::UnboundedSender<ToolResult>,
     progress_tx: tokio::sync::watch::Sender<Option<(Uuid, tokio::time::Instant)>>,
+    approval_wait_tx: tokio::sync::watch::Sender<Option<(Uuid, tokio::time::Instant)>>,
     deadline: Arc<Mutex<tokio::time::Instant>>,
     evidence_verification_required: Arc<std::sync::atomic::AtomicBool>,
     evidence_verification_handled: Arc<std::sync::atomic::AtomicBool>,
@@ -1130,6 +1131,7 @@ impl ToolControl {
     pub fn new(result_tx: mpsc::UnboundedSender<ToolResult>) -> Self {
         let now = tokio::time::Instant::now();
         let (progress_tx, _) = tokio::sync::watch::channel(None);
+        let (approval_wait_tx, _) = tokio::sync::watch::channel(None);
         let (execution_tx, _) = tokio::sync::watch::channel(
             crate::domain::models::events::ExecutionState::Running,
         );
@@ -1140,6 +1142,7 @@ impl ToolControl {
             pending: Arc::new(Mutex::new(None)),
             result_tx,
             progress_tx,
+            approval_wait_tx,
             deadline: Arc::new(Mutex::new(now + std::time::Duration::from_secs(900))),
             execution_tx,
             steer_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
@@ -1268,6 +1271,12 @@ impl ToolControl {
         self.progress_tx.subscribe()
     }
 
+    pub fn approval_wait_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<(Uuid, tokio::time::Instant)>> {
+        self.approval_wait_tx.subscribe()
+    }
+
     /// Refreshes the idle wait only while this exact call is still pending.
     pub fn mark_progress(&self, call_id: Uuid) -> bool {
         if self
@@ -1278,6 +1287,19 @@ impl ToolControl {
         }
         self.progress_tx
             .send_replace(Some((call_id, tokio::time::Instant::now())));
+        true
+    }
+
+    /// Extends the idle wait while a human approval prompt is active for `call_id`.
+    pub fn mark_approval_wait(&self, call_id: Uuid, hold_until: tokio::time::Instant) -> bool {
+        if self
+            .pending()
+            .is_none_or(|pending| pending.call_id != call_id)
+        {
+            return false;
+        }
+        self.approval_wait_tx
+            .send_replace(Some((call_id, hold_until)));
         true
     }
 

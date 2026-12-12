@@ -849,6 +849,13 @@ async fn tool_progress(
                 .await
                 .map_err(failure)?
         };
+    if matches!(
+        state,
+        "awaiting_approval" | "awaiting_decision" | "awaiting_delegation"
+    ) {
+        let hold = std::time::Duration::from_millis(remaining_ms.min(600_000));
+        let _ = control.mark_approval_wait(body.call_id, hold);
+    }
     if !control.mark_tool_progress(body.call_id) {
         return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
     }
