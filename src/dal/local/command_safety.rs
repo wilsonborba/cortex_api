@@ -166,13 +166,30 @@ fn read_line_bounded(reader: &mut impl BufRead) -> Option<Vec<u8>> {
 }
 impl Worker {
     fn start(cache: &Path, location: &'static str) -> Option<Self> {
-        let runtime = cache.join("runtime").canonicalize().ok()?;
-        if !runtime.starts_with(cache.canonicalize().ok()?.join("runtimes")) {
+        let runtime = match cache.join("runtime").canonicalize() {
+            Ok(path) => path,
+            Err(err) => {
+                tracing::warn!(location, error = %err, "command-safety runtime symlink missing");
+                return None;
+            }
+        };
+        let Ok(canon_cache) = cache.canonicalize() else {
+            tracing::warn!(location, "command-safety cache directory canonicalize failed");
+            return None;
+        };
+        if !runtime.starts_with(canon_cache.join("runtimes")) {
+            tracing::warn!(location, "command-safety runtime escapes cache runtimes directory");
             return None;
         }
         let python = runtime.join("bin/python"); // preserve venv; never canonicalize this symlink
-        let scripts = bundle(cache).ok()?;
-        let mut child = Command::new(python)
+        let scripts = match bundle(cache) {
+            Ok(dir) => dir,
+            Err(err) => {
+                tracing::warn!(location, error = %err, "command-safety bundle check failed");
+                return None;
+            }
+        };
+        let mut child = match Command::new(python)
             .arg("-I")
             .arg(scripts.join("worker.py"))
             .args(["--serve", "--location", location, "--deadline-ms", "3000"])
@@ -185,7 +202,13 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
+        {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(location, error = %err, "command-safety worker spawn failed");
+                return None;
+            }
+        };
         let input = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let stderr = child.stderr.take()?;
@@ -227,7 +250,20 @@ impl Worker {
             ready: false,
             location,
         };
-        worker.ready = ready_rx.recv_timeout(Duration::from_secs(30)).ok()?;
+        worker.ready = match ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(ready) => {
+                if !ready {
+                    tracing::warn!(location, "command-safety worker reported models not ready");
+                } else {
+                    tracing::info!(location, "command-safety worker started and ready");
+                }
+                ready
+            }
+            Err(err) => {
+                tracing::warn!(location, error = %err, "command-safety worker readiness timed out");
+                return None;
+            }
+        };
         Some(worker)
     }
     fn assess(&mut self, request: &Request) -> Option<Assessment> {
@@ -243,7 +279,7 @@ impl Worker {
         self.input.flush().ok()?;
         let line = self
             .output
-            .recv_timeout(Duration::from_millis(3500))
+            .recv_timeout(Duration::from_millis(4500))
             .ok()??;
         let mut assessment: Assessment = serde_json::from_slice(&line).ok()?;
         assessment.worker_bundle_sha256 = bundle_fingerprint();
@@ -296,12 +332,15 @@ impl Supervisor {
 
     pub fn assess(&self, request: &Request) -> LocalResult {
         let Ok(mut state) = self.state.try_lock() else {
+            tracing::warn!(location = self.location, "command-safety assessor busy (mutex contended)");
             return LocalResult::Busy;
         };
         if state.retry_after.is_some_and(|at| Instant::now() < at) {
+            tracing::warn!(location = self.location, "command-safety assessor in cooldown window");
             return LocalResult::Busy;
         }
         let Some(cache) = cache() else {
+            tracing::warn!(location = self.location, "command-safety cache path unavailable");
             return LocalResult::Unavailable;
         };
         if state
@@ -313,17 +352,20 @@ impl Supervisor {
         }
         if state.worker.is_none() {
             if !cache.join("runtime").exists() {
+                tracing::warn!(location = self.location, "command-safety runtime symlink not found");
                 state.retry_after = Some(Instant::now() + Duration::from_secs(60));
                 return LocalResult::Unavailable;
             }
             state.worker = Worker::start(&cache, self.location);
             if state.worker.is_none() {
+                tracing::warn!(location = self.location, "command-safety worker failed to start");
                 state.retry_after = Some(Instant::now() + Duration::from_secs(60));
                 return LocalResult::Failed;
             }
         }
         let worker = state.worker.as_mut().expect("initialized");
         if !worker.ready {
+            tracing::warn!(location = self.location, "command-safety worker not ready");
             state.worker = None;
             state.retry_after = Some(Instant::now() + Duration::from_secs(60));
             return LocalResult::Unavailable;
@@ -336,6 +378,11 @@ impl Supervisor {
                 .as_ref()
                 .is_some_and(|a| a.lancet.status == "timeout" || a.shellkeeper.status == "timeout")
         {
+            tracing::warn!(
+                location = self.location,
+                failed = result.is_none(),
+                "command-safety assessment failed or timed out; recycling worker"
+            );
             state.worker = None;
             state.retry_after = Some(Instant::now() + Duration::from_secs(60));
         }
@@ -422,5 +469,32 @@ mod tests {
         let resolved_from_exe = cache_from(None, Some(other_cwd), Some(exe)).unwrap();
         assert_eq!(resolved_from_exe, service_root.join("models/command-safety"));
         assert!(!resolved_from_exe.to_string_lossy().contains(".cache"));
+    }
+
+    #[test]
+    #[ignore = "requires local models/command-safety LANCET and ShellKeeper weights"]
+    fn first_party_supervisor_assesses_real_command() {
+        let supervisor = Supervisor::first_party();
+        let request = crate::domain::models::command_safety::Request {
+            schema_version: 1,
+            operation_digest: "b".repeat(64),
+            command: crate::domain::models::command_safety::Command {
+                argv: vec!["ls".into(), "-la".into(), "/tmp".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv".into(),
+                shell: None,
+            },
+            task: crate::domain::models::command_safety::Task {
+                human_messages: vec!["List files in /tmp".into()],
+            },
+            history: vec![],
+        };
+        let LocalResult::Assessed(assessment) = supervisor.assess(&request) else {
+            panic!("expected Assessed result from first_party LANCET+ShellKeeper");
+        };
+        assert_eq!(assessment.location, "first_party");
+        assert_eq!(assessment.worker_bundle_sha256, bundle_fingerprint());
+        assert_eq!(assessment.lancet.status, "ok");
+        assert_eq!(assessment.shellkeeper.status, "ok");
     }
 }
