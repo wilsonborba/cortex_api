@@ -42,12 +42,45 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/command-safety/NOTICE-LANCET.txt"),
     ),
 ];
-pub fn cache() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
+fn has_service_models_dir(root: &Path) -> bool {
+    root.join("models/command-safety").is_dir() || root.join("models/prompt-guard-2-22m").is_dir()
+}
+
+fn cache_from(
+    env_override: Option<std::ffi::OsString>,
+    cwd: Option<PathBuf>,
+    exe_path: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = env_override
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
-        .map(|p| p.join("asodya/cortex/command-safety"))
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
+    }
+    if let Some(dir) = cwd.as_ref().filter(|dir| has_service_models_dir(dir)) {
+        return Some(dir.join("models/command-safety"));
+    }
+    if let Some(mut cursor) = exe_path.as_deref().and_then(Path::parent) {
+        loop {
+            if has_service_models_dir(cursor) {
+                return Some(cursor.join("models/command-safety"));
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+    }
+    cwd.map(|dir| dir.join("models/command-safety"))
+}
+
+pub fn cache() -> Option<PathBuf> {
+    cache_from(
+        std::env::var_os("CORTEX_COMMAND_SAFETY_DIR"),
+        std::env::current_dir().ok(),
+        std::env::current_exe().ok(),
+    )
 }
 pub fn bundle_fingerprint() -> String {
     let mut hash = Sha256::new();
@@ -354,5 +387,40 @@ mod tests {
         );
         assert!(read_line_bounded(&mut BufReader::new(&b"{}"[..])).is_none());
         assert!(read_line_bounded(&mut BufReader::new(vec![b'a'; 131073].as_slice())).is_none());
+    }
+    #[test]
+    fn resolves_service_models_dir_and_override_without_home_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service_root = tmp.path().join("cortex_api");
+        fs::create_dir_all(service_root.join("models/prompt-guard-2-22m")).unwrap();
+        let exe = service_root.join("target/release/cortex-api");
+
+        // Absolute CORTEX_COMMAND_SAFETY_DIR wins over service working directory.
+        let override_dir = tmp.path().join("custom-safety");
+        assert_eq!(
+            cache_from(
+                Some(override_dir.as_os_str().to_os_string()),
+                Some(service_root.clone()),
+                Some(exe.clone()),
+            ),
+            Some(override_dir)
+        );
+
+        // Relative or empty override falls back to <WorkingDirectory>/models/command-safety.
+        let other_cwd = tmp.path().join("other");
+        fs::create_dir_all(&other_cwd).unwrap();
+        assert_eq!(
+            cache_from(
+                Some("relative/path".into()),
+                Some(service_root.clone()),
+                Some(exe.clone()),
+            ),
+            Some(service_root.join("models/command-safety"))
+        );
+
+        // When invoked outside WorkingDirectory, walk executable ancestors to find repo models/.
+        let resolved_from_exe = cache_from(None, Some(other_cwd), Some(exe)).unwrap();
+        assert_eq!(resolved_from_exe, service_root.join("models/command-safety"));
+        assert!(!resolved_from_exe.to_string_lossy().contains(".cache"));
     }
 }
