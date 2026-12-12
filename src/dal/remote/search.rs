@@ -270,6 +270,19 @@ fn extract_tag_inner(block: &str, tag: &str) -> Option<String> {
     Some(strip_xml_tags(stripped))
 }
 
+fn unwrap_rss_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed)
+        && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("www.bing.com") || h.eq_ignore_ascii_case("bing.com"))
+        && parsed.path() == "/news/apiclick.aspx"
+        && let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "url")
+        && let Some(canon) = canonical_url(&target)
+    {
+        return Some(canon);
+    }
+    canonical_url(trimmed)
+}
+
 pub fn rss_xml(body: &str, limit: usize) -> Result<Vec<SearchHit>, SearchFailure> {
     if !body.contains("<rss") && !body.contains("<feed") && !body.contains("<channel") {
         return Err(SearchFailure::InvalidResponse);
@@ -292,7 +305,7 @@ pub fn rss_xml(body: &str, limit: usize) -> Result<Vec<SearchHit>, SearchFailure
         let Some(raw_link) = extract_tag_inner(block, "link") else {
             continue;
         };
-        let Some(url) = canonical_url(raw_link.trim()) else {
+        let Some(url) = unwrap_rss_link(&raw_link) else {
             continue;
         };
         let pub_date = extract_tag_inner(block, "pubDate").unwrap_or_default();
@@ -451,7 +464,28 @@ impl SearchAdapter for WikipediaSearch {
                 return Err(SearchFailure::Unavailable);
             }
             let bytes = body(response, self.bytes).await?;
-            wikipedia_search_json(&bytes, self.limit)
+            let hits = wikipedia_search_json(&bytes, self.limit)?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+            let response = self
+                .client
+                .get(&self.endpoint)
+                .query(&[
+                    ("action", "opensearch"),
+                    ("search", query),
+                    ("limit", &limit),
+                    ("namespace", "0"),
+                    ("format", "json"),
+                ])
+                .send()
+                .await
+                .map_err(|_| SearchFailure::Unavailable)?;
+            if !response.status().is_success() {
+                return Err(SearchFailure::Unavailable);
+            }
+            let bytes = body(response, self.bytes).await?;
+            wikipedia_json(&bytes, self.limit)
         })
     }
 }
