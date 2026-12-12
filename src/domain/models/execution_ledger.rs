@@ -4,7 +4,9 @@
 use crate::domain::models::{
     chat_session::{ClientRuntime, ExecutionEnvironment},
     events::{TaskStep, TaskStepStatus},
-    tools::{CommandOutcomeKind, ToolName, ToolRequest, classify_command_output},
+    tools::{
+        CommandOutcomeKind, ToolName, ToolRequest, classify_command_output, parse_command_streams,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,7 @@ pub const MAX_FILE_STATES: usize = 12;
 pub const MAX_FAILED_OPERATIONS: usize = 4;
 pub const MAX_PENDING_ACTIONS: usize = 4;
 pub const MAX_EVIDENCE_FACTS: usize = 6;
+pub const MAX_ACTIVE_PROCESSES: usize = 8;
 pub const MAX_LEDGER_PROMPT_TOKENS: u64 = 380;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +79,19 @@ pub struct PendingActionEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveProcessEntry {
+    pub process_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+    pub command: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub status: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionLedger {
     pub schema_version: u16,
     pub objective: String,
@@ -93,6 +109,8 @@ pub struct ExecutionLedger {
     pub evidence_facts: Vec<String>,
     #[serde(default)]
     pub task_steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub active_processes: Vec<ActiveProcessEntry>,
 }
 
 impl Default for ExecutionLedger {
@@ -107,6 +125,7 @@ impl Default for ExecutionLedger {
             pending_actions: Vec::new(),
             evidence_facts: Vec::new(),
             task_steps: Vec::new(),
+            active_processes: Vec::new(),
         }
     }
 }
@@ -160,6 +179,19 @@ pub fn summarize_tool_target(request: &ToolRequest) -> String {
             .and_then(|v| v.as_str())
             .map(|id| clip(id, 48))
             .unwrap_or_else(|| clip(&request.arguments.to_string(), 48)),
+        ToolName::ListAccountConversations => request
+            .arguments
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .map(|o| clip(o, 24))
+            .unwrap_or_else(|| "all".to_owned()),
+        ToolName::ListAccountFiles => "account_files".to_owned(),
+        ToolName::SearchMemory | ToolName::WebSearch => request
+            .arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|q| clip(q, 64))
+            .unwrap_or_else(|| clip(&request.arguments.to_string(), 64)),
         ToolName::InvokeSubagent | ToolName::RequestDecision => {
             clip(&request.arguments.to_string(), 96)
         }
@@ -329,6 +361,7 @@ impl ExecutionLedger {
                     .retain(|f| f.status == FileStateKind::Attached);
                 self.pending_actions.clear();
                 self.completed_actions.clear();
+                self.active_processes.clear();
             }
         }
         self.executor = Some(next_snapshot);
@@ -395,7 +428,18 @@ impl ExecutionLedger {
         }
 
         let parsed = classify_command_output(request, output);
+        let streams = parse_command_streams(output);
         if parsed.outcome_kind.counts_as_failure() {
+            if matches!(request.name, ToolName::ProcessStatus | ToolName::ProcessStop)
+                && let Some(pid_ref) = request.arguments.get("process_id").and_then(|v| v.as_str())
+            {
+                let lower = output.to_ascii_lowercase();
+                if lower.contains("not found") || lower.contains("exited") || lower.contains("not running") {
+                    self.active_processes.retain(|p| {
+                        p.process_id != pid_ref && p.pid.map(|n| n.to_string()).as_deref() != Some(pid_ref)
+                    });
+                }
+            }
             let reason = format!(
                 "{}: {}",
                 parsed.outcome_kind.as_str(),
@@ -454,6 +498,10 @@ impl ExecutionLedger {
             ToolName::ProcessStop => "stopped".to_owned(),
             ToolName::InvokeSubagent => format!("subagent ok ({}B)", output.len()),
             ToolName::RequestDecision => "decision recorded".to_owned(),
+            ToolName::ListAccountConversations
+            | ToolName::ListAccountFiles
+            | ToolName::SearchMemory
+            | ToolName::WebSearch => format!("ok ({}B)", output.len()),
         };
         self.completed_actions
             .retain(|c| !(c.tool == tool && c.target == target));
@@ -483,6 +531,75 @@ impl ExecutionLedger {
         }
 
         match request.name {
+            ToolName::RunCommand if parsed.outcome_kind == CommandOutcomeKind::ProcessRunning => {
+                let req_cmd = request
+                    .arguments
+                    .get("argv")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let req_cwd = request
+                    .arguments
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let pid = streams.pid;
+                let process_id = streams
+                    .process_id
+                    .clone()
+                    .or_else(|| pid.map(|p| p.to_string()))
+                    .unwrap_or_else(|| clip(&req_cmd, 32));
+                self.upsert_active_process(ActiveProcessEntry {
+                    process_id,
+                    pid,
+                    command: clip(&streams.command.unwrap_or(req_cmd), 96),
+                    cwd: clip(&streams.cwd.unwrap_or(req_cwd), 96),
+                    port: streams.port,
+                    status: "running".to_owned(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+            ToolName::ProcessStatus => {
+                if let Some(pid_ref) = request.arguments.get("process_id").and_then(|v| v.as_str()) {
+                    if streams.status.as_deref() == Some("exited")
+                        || output.to_ascii_lowercase().contains("exited")
+                    {
+                        self.active_processes.retain(|p| {
+                            p.process_id != pid_ref
+                                && p.pid.map(|n| n.to_string()).as_deref() != Some(pid_ref)
+                        });
+                    } else if parsed.outcome_kind == CommandOutcomeKind::ProcessRunning {
+                        for proc_entry in &mut self.active_processes {
+                            if proc_entry.process_id == pid_ref
+                                || proc_entry.pid.map(|n| n.to_string()).as_deref() == Some(pid_ref)
+                            {
+                                proc_entry.status = "running".to_owned();
+                                if proc_entry.port.is_none() {
+                                    proc_entry.port = streams.port;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ToolName::ProcessStop => {
+                if let Some(pid_ref) = request.arguments.get("process_id").and_then(|v| v.as_str()) {
+                    self.active_processes.retain(|p| {
+                        p.process_id != pid_ref
+                            && p.pid.map(|n| n.to_string()).as_deref() != Some(pid_ref)
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        match request.name {
             ToolName::ViewFile => self.upsert_file_state(FileStateEntry {
                 path: target,
                 status: FileStateKind::Inspected,
@@ -505,6 +622,17 @@ impl ExecutionLedger {
         };
         if let Some(fact) = summary_fact {
             self.add_evidence_fact(&format!("{}: {}", request.name.as_str(), fact));
+        }
+    }
+
+    fn upsert_active_process(&mut self, entry: ActiveProcessEntry) {
+        self.active_processes.retain(|p| {
+            p.process_id != entry.process_id
+                && !(entry.pid.is_some() && p.pid == entry.pid)
+        });
+        self.active_processes.push(entry);
+        while self.active_processes.len() > MAX_ACTIVE_PROCESSES {
+            self.active_processes.remove(0);
         }
     }
 
@@ -535,6 +663,7 @@ impl ExecutionLedger {
             || !self.failed_operations.is_empty()
             || !self.pending_actions.is_empty()
             || !self.evidence_facts.is_empty()
+            || !self.active_processes.is_empty()
     }
 
     pub fn render_bounded(&self, bytes_per_token: u64, max_tokens: u64) -> String {
@@ -604,6 +733,17 @@ impl ExecutionLedger {
                 .map(|p| format!("{}({}:{})", p.tool, p.target, p.status))
                 .collect();
             lines.push(format!("Pending: {}", items.join(", ")));
+        }
+        if !self.active_processes.is_empty() {
+            let items: Vec<String> = self
+                .active_processes
+                .iter()
+                .map(|p| {
+                    let port_tag = p.port.map_or_else(String::new, |port| format!(" port={port}"));
+                    format!("id={}({}) {} cwd={}{}", p.process_id, p.status, p.command, p.cwd, port_tag)
+                })
+                .collect();
+            lines.push(format!("Active background processes: {}", items.join("; ")));
         }
         if !self.evidence_facts.is_empty() {
             let items: Vec<String> = self.evidence_facts.iter().rev().take(4).rev().cloned().collect();
@@ -713,5 +853,50 @@ mod tests {
         assert_eq!(done1, 1);
         assert_eq!(steps[0].status, TaskStepStatus::Completed);
         assert_eq!(steps[1].status, TaskStepStatus::InProgress);
+    }
+
+    #[test]
+    fn active_processes_persist_on_start_ignore_exited_failures_and_clear_on_stop() {
+        let mut ledger = ExecutionLedger::default();
+        let bg = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp/web", "argv": ["python3", "-m", "http.server", "8000"], "background": true}),
+        )
+        .unwrap();
+        let failed_json = serde_json::json!({
+            "exit_code": 1,
+            "status": "exited",
+            "outcome_kind": "failed",
+            "pid": 9001,
+            "stdout": "",
+            "stderr": "OSError: [Errno 48] Address already in use",
+            "port": 8000
+        })
+        .to_string();
+        ledger.record_tool_result(&bg, &failed_json);
+        assert!(ledger.active_processes.is_empty(), "exited failure never enters active_processes");
+        assert_eq!(ledger.failed_operations.len(), 1);
+
+        let running_json = serde_json::json!({
+            "exit_code": null,
+            "status": "running",
+            "outcome_kind": "process_running",
+            "pid": 9002,
+            "stdout": "Serving HTTP on 0.0.0.0 port 8000",
+            "stderr": "",
+            "command": "python3 -m http.server 8000",
+            "cwd": "/tmp/web",
+            "port": 8000
+        })
+        .to_string();
+        ledger.record_tool_result(&bg, &running_json);
+        assert_eq!(ledger.active_processes.len(), 1);
+        assert_eq!(ledger.active_processes[0].pid, Some(9002));
+        assert_eq!(ledger.active_processes[0].port, Some(8000));
+        assert!(ledger.render_bounded(3, MAX_LEDGER_PROMPT_TOKENS).contains("9002"));
+
+        let stop = ToolRequest::from_provider("process_stop", serde_json::json!({"process_id": "9002"})).unwrap();
+        ledger.record_tool_result(&stop, "exit code: 0\nstdout:\nstopped\nstderr:\n");
+        assert!(ledger.active_processes.is_empty());
     }
 }

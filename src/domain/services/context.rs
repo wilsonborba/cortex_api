@@ -51,6 +51,33 @@ pub fn question_fits(
     render(config, question, &[], &[], &texts, workspace.is_some()).2 <= available
 }
 
+/// Builds a prompt string with the flattened conversation history removed so
+/// chat providers can pass `context.history` as role-separated messages.
+pub fn prompt_without_history(config: &Config, context: &AssembledContext) -> String {
+    if context.history.is_empty() {
+        return context.prompt.clone();
+    }
+    let mut history_block = String::new();
+    for exchange in &context.history {
+        history_block.push_str(&format!(
+            "Input: {}\nAnswer: {}\n",
+            exchange.input, exchange.output
+        ));
+    }
+    let short_prefix = if config.estimate_tokens(&context.question) <= config.question_repeat_max_tokens
+    {
+        format!("Question: {}\n", context.question)
+    } else {
+        String::new()
+    };
+    if let Some(after_prefix) = context.prompt.strip_prefix(&short_prefix)
+        && let Some(rest) = after_prefix.strip_prefix(&history_block)
+    {
+        return format!("{short_prefix}{rest}");
+    }
+    context.prompt.clone()
+}
+
 fn render(
     config: &Config,
     question: &str,

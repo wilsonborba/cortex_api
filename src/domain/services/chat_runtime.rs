@@ -284,7 +284,7 @@ pub(crate) fn extract_current_attachment_name(label: &str) -> Option<&str> {
 }
 
 /// Filter current and ranked file chunks through the security shield, dropping
-/// flagged chunks while forwarding non-block notices (9.5).
+/// flagged chunks while forwarding notices (including SECURITY_BLOCK 1014 for files).
 async fn filter_file_chunks(
     shield: &SecurityShield,
     current_attachments: Vec<ContextText>,
@@ -297,7 +297,6 @@ async fn filter_file_chunks(
         flagged_current
             .into_iter()
             .chain(flagged)
-            .filter(|p| p.number != process_numbers::SECURITY_BLOCK.number)
             .map(|process| SourceNotice {
                 process,
                 label: "files".into(),
@@ -305,6 +304,292 @@ async fn filter_file_chunks(
             }),
     );
     (safe_current, safe)
+}
+
+#[derive(Clone)]
+struct TurnServerToolExecutor {
+    runtime: Arc<ChatRuntime>,
+    caller: crate::domain::models::identity::Caller,
+    scope: crate::domain::models::storage::AppUser,
+    session_id: Uuid,
+    memory_scope: crate::domain::models::settings::MemoryScope,
+    web_search_enabled: bool,
+    events: EventSink,
+}
+
+impl crate::domain::models::tools::ServerToolExecutor for TurnServerToolExecutor {
+    fn execute<'a>(
+        &'a self,
+        request: &'a crate::domain::models::tools::ToolRequest,
+    ) -> crate::domain::models::usage::Pending<'a, Result<String, String>> {
+        use crate::domain::models::tools::ToolName;
+        Box::pin(async move {
+            let user_id = self
+                .caller
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "Authenticated caller identity is required.".to_owned())?;
+            match request.name {
+                ToolName::ListAccountConversations => {
+                    let origin = request
+                        .arguments
+                        .get("origin")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| *s != "all");
+                    let limit = request
+                        .arguments
+                        .get("limit")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(20);
+                    let rows = self
+                        .runtime
+                        .chats
+                        .list_account_conversations(user_id, origin, limit)
+                        .await
+                        .map_err(|_| "Could not load account conversations.".to_owned())?;
+                    Ok(serde_json::json!({
+                        "count": rows.len(),
+                        "conversations": rows,
+                    })
+                    .to_string())
+                }
+                ToolName::ListAccountFiles => {
+                    let limit = request
+                        .arguments
+                        .get("limit")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(20);
+                    let rows = self
+                        .runtime
+                        .chats
+                        .list_account_files(user_id, limit)
+                        .await
+                        .map_err(|_| "Could not load account files.".to_owned())?;
+                    let unique: std::collections::HashSet<String> =
+                        rows.iter().map(|r| r.file_id.clone()).collect();
+                    let metadata = self
+                        .runtime
+                        .files
+                        .hippocampus
+                        .attachment_refs(&self.scope, unique)
+                        .await;
+                    let enriched: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|row| {
+                            let meta = metadata.get(&row.file_id);
+                            serde_json::json!({
+                                "file_id": row.file_id,
+                                "name": meta.and_then(|m| m.name.clone()),
+                                "content_type": meta.and_then(|m| m.content_type.clone()),
+                                "size_bytes": meta.and_then(|m| m.size_bytes),
+                                "chat_id": row.session_id,
+                                "chat_title": row.chat_title,
+                                "origin": row.origin,
+                                "created_at": row.created_at,
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::json!({
+                        "count": enriched.len(),
+                        "files": enriched,
+                    })
+                    .to_string())
+                }
+                ToolName::SearchMemory => {
+                    let query = request
+                        .arguments
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let requested_scope = request
+                        .arguments
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto");
+                    let limit = request
+                        .arguments
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(8)
+                        .clamp(1, 20) as usize;
+                    let effective_scope = match requested_scope {
+                        "local" => crate::domain::models::settings::MemoryScope::Local,
+                        "global" => crate::domain::models::settings::MemoryScope::Global,
+                        _ => self.memory_scope,
+                    };
+                    if effective_scope == crate::domain::models::settings::MemoryScope::Off {
+                        return Ok(serde_json::json!({
+                            "scope": "off",
+                            "count": 0,
+                            "memories": [],
+                        })
+                        .to_string());
+                    }
+                    let session_filter = match effective_scope {
+                        crate::domain::models::settings::MemoryScope::Local => {
+                            Some(self.session_id.to_string())
+                        }
+                        crate::domain::models::settings::MemoryScope::Global => None,
+                        crate::domain::models::settings::MemoryScope::Off => unreachable!(),
+                    };
+                    let memories = self
+                        .runtime
+                        .files
+                        .hippocampus
+                        .search_scoped(
+                            &self.scope,
+                            query,
+                            None,
+                            session_filter.as_deref(),
+                            limit,
+                        )
+                        .await
+                        .map_err(|_| "Hippocampus memory search failed.".to_owned())?;
+                    let items: Vec<serde_json::Value> = memories
+                        .into_iter()
+                        .map(|m| {
+                            serde_json::json!({
+                                "id": m.id,
+                                "title": m.title,
+                                "memory_type": m.memory_type,
+                                "content": m.content,
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::json!({
+                        "scope": effective_scope.as_str(),
+                        "count": items.len(),
+                        "memories": items,
+                    })
+                    .to_string())
+                }
+                ToolName::WebSearch => {
+                    if !self.web_search_enabled {
+                        return Err("Web search is disabled for this turn.".to_owned());
+                    }
+                    let query = request
+                        .arguments
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let limit = request
+                        .arguments
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(5)
+                        .clamp(1, 10) as usize;
+                    let gathered = self.runtime.web.fast_search(query, &self.events).await;
+                    let snippets: Vec<serde_json::Value> = gathered
+                        .texts
+                        .into_iter()
+                        .take(limit)
+                        .map(|t| {
+                            serde_json::json!({
+                                "title": t.label,
+                                "url": t.source,
+                                "excerpt": t.text.chars().take(600).collect::<String>(),
+                            })
+                        })
+                        .collect();
+                    let sources: Vec<serde_json::Value> = gathered
+                        .sources
+                        .into_iter()
+                        .take(limit)
+                        .map(|s| serde_json::json!({"title": s.title, "url": s.url}))
+                        .collect();
+                    Ok(serde_json::json!({
+                        "query": query,
+                        "sources": sources,
+                        "results": snippets,
+                        "notices": gathered.notices.iter().map(|n| n.process.number).collect::<Vec<_>>(),
+                    })
+                    .to_string())
+                }
+                _ => Err("Tool is executed on client, not server.".to_owned()),
+            }
+        })
+    }
+}
+
+fn build_capability_manifest_json(
+    accepted: &AcceptedTurn,
+    request: &TurnRequest,
+    ledger: Option<&crate::domain::models::execution_ledger::ExecutionLedger>,
+    prefetched_hits: usize,
+) -> String {
+    let exec_snapshot = ledger.and_then(|l| l.executor.as_ref());
+    let (env_os, env_cwd) = match request {
+        TurnRequest::New(b) => (
+            b.execution_environment
+                .as_ref()
+                .map(|e| e.active_executor.os.clone())
+                .or_else(|| b.client_runtime.as_ref().map(|r| r.os.clone())),
+            b.execution_environment
+                .as_ref()
+                .map(|e| e.active_executor.cwd.clone())
+                .or_else(|| b.client_runtime.as_ref().map(|r| r.cwd.clone())),
+        ),
+        TurnRequest::Next(_, b) => (
+            b.execution_environment
+                .as_ref()
+                .map(|e| e.active_executor.os.clone())
+                .or_else(|| b.client_runtime.as_ref().map(|r| r.os.clone())),
+            b.execution_environment
+                .as_ref()
+                .map(|e| e.active_executor.cwd.clone())
+                .or_else(|| b.client_runtime.as_ref().map(|r| r.cwd.clone())),
+        ),
+    };
+    let os = exec_snapshot
+        .map(|e| e.os.clone())
+        .or(env_os)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let cwd = exec_snapshot
+        .map(|e| e.cwd.clone())
+        .or(env_cwd)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let active_processes = ledger.map_or_else(Vec::new, |l| l.active_processes.clone());
+    let web_mode = if !accepted.needs_web {
+        "off"
+    } else {
+        match accepted.web_mode {
+            WebMode::Fast => "fast",
+            WebMode::Medium => "medium",
+            WebMode::Deep => "deep",
+        }
+    };
+    serde_json::json!({
+        "conversation_history": {
+            "available": true,
+            "turns_included": accepted.history.len(),
+            "resumed": accepted.history_total_count > 0 || !accepted.history.is_empty(),
+        },
+        "memory": {
+            "scope": accepted.memory_scope.as_str(),
+            "search_tool": if accepted.tools_enabled { Some("search_memory") } else { None },
+        },
+        "account_discovery": {
+            "conversations_tool": if accepted.tools_enabled { Some("list_account_conversations") } else { None },
+            "files_tool": if accepted.tools_enabled { Some("list_account_files") } else { None },
+        },
+        "web_search": {
+            "enabled": accepted.needs_web,
+            "mode": web_mode,
+            "tool": if accepted.tools_enabled && accepted.needs_web { Some("web_search") } else { None },
+            "prefetched_hits": prefetched_hits,
+        },
+        "execution": {
+            "os": os,
+            "cwd": cwd,
+            "background_supported": accepted.tools_enabled,
+            "active_processes": active_processes,
+        }
+    })
+    .to_string()
 }
 struct Run {
     runtime: Arc<ChatRuntime>,
@@ -470,6 +755,19 @@ impl Run {
             || rt.config.clone(),
             |profile| profile.calibrated_config(&rt.config),
         );
+        let answer_tools_enabled = turn.tools_enabled
+            && provider
+                .as_ref()
+                .is_none_or(|selection| selection.model.supports_tools());
+        let decision_tools_enabled = turn.decision_tool
+            && provider
+                .as_ref()
+                .is_none_or(|selection| selection.model.supports_tools());
+        let guard_schema_opts = crate::domain::models::tools::ToolSchemaOptions {
+            decisions: decision_tools_enabled,
+            account_tools: answer_tools_enabled,
+            web_search: answer_tools_enabled && effective.needs_web,
+        };
         // The guard uses the budget and rendering of context assembly for this
         // turn, tools included, so an accepted question always fits (#159).
         input_guard::check(
@@ -492,16 +790,10 @@ impl Run {
                 },
                 |selection| selection.model.max_output_tokens,
             ),
-            crate::domain::models::tools::answer_call_tokens(
+            crate::domain::models::tools::answer_call_tokens_with_options(
                 &guard_config,
-                turn.tools_enabled
-                    && provider
-                        .as_ref()
-                        .is_none_or(|selection| selection.model.supports_tools()),
-                turn.decision_tool
-                    && provider
-                        .as_ref()
-                        .is_none_or(|selection| selection.model.supports_tools()),
+                answer_tools_enabled,
+                guard_schema_opts,
             ),
         )
         .map_err(|_| process_numbers::INPUT_TOKEN_LIMIT)?;
@@ -1489,10 +1781,14 @@ impl StageServices<Turn> for Run {
                         question: accepted.question.clone(),
                         thinking: accepted.thinking,
                         workspace_context: accepted.workspace_context.clone(),
-                        call_tokens: crate::domain::models::tools::answer_call_tokens(
+                        call_tokens: crate::domain::models::tools::answer_call_tokens_with_options(
                             &calibrated_cfg,
                             accepted.tools_enabled,
-                            accepted.decision_tool,
+                            crate::domain::models::tools::ToolSchemaOptions {
+                                decisions: accepted.decision_tool,
+                                account_tools: accepted.tools_enabled,
+                                web_search: accepted.tools_enabled && accepted.needs_web,
+                            },
                         ),
                         ..Default::default()
                     },
@@ -1502,10 +1798,14 @@ impl StageServices<Turn> for Run {
                         .estimated_input_tokens
                         .saturating_add(context.reserved_output_tokens)
                         .saturating_add(context.reserved_notes_tokens)
-                        .saturating_add(crate::domain::models::tools::answer_call_tokens(
+                        .saturating_add(crate::domain::models::tools::answer_call_tokens_with_options(
                             &calibrated_cfg,
                             accepted.tools_enabled,
-                            accepted.decision_tool,
+                            crate::domain::models::tools::ToolSchemaOptions {
+                                decisions: accepted.decision_tool,
+                                account_tools: accepted.tools_enabled,
+                                web_search: accepted.tools_enabled && accepted.needs_web,
+                            },
                         ))
                 });
                 let compacted = super::history_compaction::prepare_with_ledger(
@@ -1534,9 +1834,23 @@ impl StageServices<Turn> for Run {
                 compaction_notice = compacted.notice;
             }
             let mut files = std::mem::take(&mut turn.files);
+            let manifest_json = build_capability_manifest_json(
+                &accepted,
+                &turn.request,
+                turn.execution_ledger.as_ref(),
+                turn.sources.len(),
+            );
+            files.insert(
+                0,
+                ContextText {
+                    label: "Runtime capability manifest (authoritative for this turn)".into(),
+                    source: Some("capability-manifest".into()),
+                    text: manifest_json,
+                },
+            );
             if let Some(ledger_body) = ledger_text {
                 files.insert(
-                    0,
+                    1,
                     ContextText {
                         label: "Execution ledger".into(),
                         source: Some("execution-ledger".into()),
@@ -1545,6 +1859,12 @@ impl StageServices<Turn> for Run {
                 );
             }
             let mut context_config = calibrated_cfg;
+            if !accepted.history.is_empty() {
+                context_config.system_instruction.push_str(" You have direct access to this conversation's prior turns below (both new and resumed).");
+            }
+            if accepted.tools_enabled {
+                context_config.system_instruction.push_str(" Consult the Runtime capability manifest and call list_account_conversations, list_account_files, search_memory, or web_search before claiming missing access.");
+            }
             if !turn.current_attachments.is_empty() {
                 context_config.system_instruction.push_str(" Current attachments are the sources explicitly selected for this request. Use their canonical excerpts for claims about those files. Earlier attachments and answers are historical context; do not substitute their facts for a different current source. If an excerpt is partial or missing, disclose the limitation instead of inventing its content.");
                 if accepted.tools_enabled {
@@ -1609,10 +1929,14 @@ impl StageServices<Turn> for Run {
                     self_persona: turn.personas.self_persona.clone(),
                     bot_persona: turn.personas.bot_persona.clone(),
                     named_personas: turn.personas.named.clone(),
-                    call_tokens: crate::domain::models::tools::answer_call_tokens(
-                        &self.runtime.config,
+                    call_tokens: crate::domain::models::tools::answer_call_tokens_with_options(
+                        &context_config,
                         accepted.tools_enabled,
-                        accepted.decision_tool,
+                        crate::domain::models::tools::ToolSchemaOptions {
+                            decisions: accepted.decision_tool,
+                            account_tools: accepted.tools_enabled,
+                            web_search: accepted.tools_enabled && accepted.needs_web,
+                        },
                     ),
                 },
             );
@@ -1715,6 +2039,10 @@ impl StageServices<Turn> for Run {
                         tools_enabled: accepted.tools_enabled,
                         decision_tool: accepted.decision_tool,
                         budget: turn.token_budget.clone(),
+                        effort: accepted.effort,
+                        server_tools: None,
+                        account_tools_enabled: false,
+                        web_search_tool_enabled: false,
                     },
                     &self.events,
                     self.stop.clone(),
@@ -1824,6 +2152,16 @@ impl StageServices<Turn> for Run {
             self.control.tools.set_evidence_verification_required(
                 accepted.effort == crate::domain::models::settings::EffortTier::High,
             );
+            let server_tools: Arc<dyn crate::domain::models::tools::ServerToolExecutor> =
+                Arc::new(TurnServerToolExecutor {
+                    runtime: self.runtime.clone(),
+                    caller: turn.caller.clone(),
+                    scope: turn.caller.storage_scope(),
+                    session_id: accepted.ids.session_id,
+                    memory_scope: accepted.memory_scope,
+                    web_search_enabled: accepted.needs_web,
+                    events: self.events.clone(),
+                });
             let mut tool_results = self.tool_results.lock().await;
             let outcome = self
                 .runtime
@@ -1845,6 +2183,10 @@ impl StageServices<Turn> for Run {
                         tools_enabled: accepted.tools_enabled,
                         decision_tool: accepted.decision_tool,
                         budget: turn.token_budget.clone(),
+                        effort: accepted.effort,
+                        server_tools: Some(server_tools),
+                        account_tools_enabled: accepted.tools_enabled,
+                        web_search_tool_enabled: accepted.tools_enabled && accepted.needs_web,
                     },
                     &thinking_result,
                     &self.events,
@@ -1981,6 +2323,13 @@ impl StageServices<Turn> for Run {
                 _ => FinishedStatus::Done,
             };
             let mut done = self.finish(&turn, status);
+            if matches!(
+                previous.status,
+                StageStatus::Failed(p) if p.number == process_numbers::SECURITY_BLOCK.number
+            ) {
+                done.text = process_numbers::SECURITY_BLOCK.message.into();
+                done.thinking_text = None;
+            }
             let rt = &self.runtime;
             let scope = turn.caller.storage_scope();
             let mut value = StageValue::ok(turn.clone());
@@ -3007,7 +3356,7 @@ mod current_attachment_security_tests {
     }
 
     #[tokio::test]
-    async fn current_attachments_are_filtered_by_security_shield_and_keep_non_block_notices() {
+    async fn current_attachments_are_filtered_by_security_shield_and_preserve_notices() {
         let clean_shield =
             SecurityShield::new(&Config::default(), Arc::new(StubClassifier { unavailable: false }))
                 .unwrap();
@@ -3034,7 +3383,11 @@ mod current_attachment_security_tests {
         assert_eq!(safe_current.len(), 1);
         assert_eq!(safe_current[0].source.as_deref(), Some("safe-id#chunk=1"));
         assert_eq!(safe_ranked.len(), 1);
-        assert!(notices.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].process.number,
+            crate::core::process_numbers::SECURITY_BLOCK.number
+        );
 
         let down_shield =
             SecurityShield::new(&Config::default(), Arc::new(StubClassifier { unavailable: true }))
@@ -3275,5 +3628,161 @@ mod current_attachment_security_tests {
         assert_eq!(received.len(), 3);
         assert!(matches!(received[1].event, NativeEvent::Token(_)));
         assert!(matches!(received[2].event, NativeEvent::Done { .. }));
+    }
+}
+
+#[cfg(test)]
+mod v223_reliability_tests {
+    use super::*;
+
+    #[test]
+    fn capability_manifest_and_error_classes_cover_1003_1012_1014_1061_1062() {
+        use crate::domain::models::execution_ledger::{ActiveProcessEntry, ExecutionLedger};
+        use crate::domain::models::identity::Caller;
+        use crate::domain::models::settings::{
+            MemoryScope, UserChatDefaults, resolve_turn_settings,
+        };
+
+        let defaults = UserChatDefaults::with_default_values("u-1");
+        let resolved = resolve_turn_settings(
+            &defaults,
+            None,
+            Some("global"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(resolved.memory_scope, MemoryScope::Global);
+        assert!(resolved.explicit_global_memory);
+
+        assert_eq!(
+            match driver_status(DriverError::InvalidInput) {
+                StageStatus::Failed(p) => p.number,
+                _ => 0,
+            },
+            1003
+        );
+        assert_eq!(
+            match driver_status(DriverError::Ollama) {
+                StageStatus::Failed(p) => p.number,
+                _ => 0,
+            },
+            1012
+        );
+        assert_eq!(process_numbers::SECURITY_BLOCK.number, 1014);
+        assert_eq!(
+            match driver_status(DriverError::ToolTurnTimeout) {
+                StageStatus::Failed(p) => p.number,
+                _ => 0,
+            },
+            1061
+        );
+        assert_eq!(
+            match driver_status(DriverError::ToolIdleTimeout) {
+                StageStatus::Failed(p) => p.number,
+                _ => 0,
+            },
+            1062
+        );
+
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("u-1".into()),
+            is_admin: false,
+        };
+        let accepted = AcceptedTurn {
+            model: OutputModel::for_profile(
+                &caller,
+                Uuid::now_v7(),
+                crate::domain::models::model_profile::ModelProfile::Bonsai25Uncensored,
+                false,
+            ),
+            ids: InputIds {
+                session_id: Uuid::now_v7(),
+                input_id: Uuid::now_v7(),
+                output_id: Uuid::now_v7(),
+            },
+            temporary: false,
+            tools_enabled: true,
+            tools_protocol_v2: true,
+            decision_tool: false,
+            question: "Check status".into(),
+            needs_web: true,
+            web_mode: WebMode::Fast,
+            use_memory: true,
+            memory_scope: MemoryScope::Global,
+            explicit_global_memory: true,
+            effort: crate::domain::models::settings::EffortTier::High,
+            memory_topic: None,
+            thinking: false,
+            persona_id: None,
+            images: vec![],
+            history_total_count: 2,
+            history: vec![Exchange {
+                input: "Turn 1".into(),
+                output: "Reply 1".into(),
+            }],
+            temporary_files: vec![],
+            workspace_context: None,
+            workspace_context_snapshot: None,
+            continuation: None,
+        };
+        let req = TurnRequest::New(crate::domain::models::chat_session::NewChat {
+            app_id: "cortex".into(),
+            text: "Check status".into(),
+            file_ids: vec![],
+            temporary: false,
+            needs_web: true,
+            web_mode: WebMode::Fast,
+            use_memory: true,
+            memory_topic: None,
+            thinking: false,
+            persona_id: None,
+            model_id: None,
+            workspace_context_file_id: None,
+            client_runtime: None,
+            execution_environment: None,
+            chat_origin: crate::domain::models::storage::ChatOrigin::Cli,
+            remote_session_id: None,
+            effort: Some(crate::domain::models::settings::EffortTier::High),
+            memory_scope: Some(MemoryScope::Global),
+            stream: false,
+        });
+        let mut ledger = ExecutionLedger::default();
+        ledger.active_processes.push(ActiveProcessEntry {
+            process_id: "41200".into(),
+            pid: Some(41200),
+            command: "python3 -m http.server 8000".into(),
+            cwd: "/tmp/demo".into(),
+            port: Some(8000),
+            status: "running".into(),
+            started_at: "2026-12-12T00:00:00Z".into(),
+        });
+        let raw = build_capability_manifest_json(&accepted, &req, Some(&ledger), 3);
+        let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(manifest["conversation_history"]["available"], true);
+        assert_eq!(manifest["conversation_history"]["turns_included"], 1);
+        assert_eq!(manifest["conversation_history"]["resumed"], true);
+        assert_eq!(manifest["memory"]["scope"], "global");
+        assert_eq!(manifest["memory"]["search_tool"], "search_memory");
+        assert_eq!(
+            manifest["account_discovery"]["conversations_tool"],
+            "list_account_conversations"
+        );
+        assert_eq!(
+            manifest["account_discovery"]["files_tool"],
+            "list_account_files"
+        );
+        assert_eq!(manifest["web_search"]["enabled"], true);
+        assert_eq!(manifest["web_search"]["mode"], "fast");
+        assert_eq!(manifest["web_search"]["tool"], "web_search");
+        assert_eq!(manifest["web_search"]["prefetched_hits"], 3);
+        assert_eq!(manifest["execution"]["active_processes"][0]["pid"], 41200);
     }
 }

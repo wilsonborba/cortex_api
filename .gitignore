@@ -49,3 +49,4 @@ var/whisper-models/
 /var/bench-venv/
 /var/build-target/
 /var/bench-runs/
+/.cache/
