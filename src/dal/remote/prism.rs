@@ -410,6 +410,8 @@ impl Prism {
                 "messages": messages,
                 "temperature": input.temperature,
                 "max_tokens": input.max_tokens,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.15,
                 "stream": true,
                 "stream_options": {"include_usage": true},
                 "chat_template_kwargs": {"enable_thinking": false},
@@ -1268,7 +1270,9 @@ mod tests {
                         assert!(headers.starts_with("POST /v1/chat/completions "));
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body["parallel_tool_calls"], false);
-                        assert!(body["tools"].as_array().is_some_and(|tools| tools.len() == 5));
+                        assert!(body["tools"].as_array().is_some_and(|tools| tools.len() == 7));
+                        assert!(body.get("repeat_penalty").is_some());
+                        assert!(body.get("presence_penalty").is_some());
                         assert!(body.get("logprobs").is_none());
                         assert!(body.get("top_logprobs").is_none());
                         let frames = [

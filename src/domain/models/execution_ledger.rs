@@ -3,7 +3,8 @@
 //! failures, pending actions, and grounded evidence facts across turns.
 use crate::domain::models::{
     chat_session::{ClientRuntime, ExecutionEnvironment},
-    tools::{ToolName, ToolRequest},
+    events::{TaskStep, TaskStepStatus},
+    tools::{CommandOutcomeKind, ToolName, ToolRequest, classify_command_output},
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +91,8 @@ pub struct ExecutionLedger {
     pub pending_actions: Vec<PendingActionEntry>,
     #[serde(default)]
     pub evidence_facts: Vec<String>,
+    #[serde(default)]
+    pub task_steps: Vec<TaskStep>,
 }
 
 impl Default for ExecutionLedger {
@@ -103,6 +106,7 @@ impl Default for ExecutionLedger {
             failed_operations: Vec::new(),
             pending_actions: Vec::new(),
             evidence_facts: Vec::new(),
+            task_steps: Vec::new(),
         }
     }
 }
@@ -150,34 +154,132 @@ pub fn summarize_tool_target(request: &ToolRequest) -> String {
                 .unwrap_or_else(|| request.arguments.to_string());
             clip(&argv, 96)
         }
+        ToolName::ProcessStatus | ToolName::ProcessStop => request
+            .arguments
+            .get("process_id")
+            .and_then(|v| v.as_str())
+            .map(|id| clip(id, 48))
+            .unwrap_or_else(|| clip(&request.arguments.to_string(), 48)),
         ToolName::InvokeSubagent | ToolName::RequestDecision => {
             clip(&request.arguments.to_string(), 96)
         }
     }
 }
 
-fn output_is_failure(output: &str) -> bool {
-    if let Some(rest) = output.strip_prefix("exit code: ") {
-        let code = rest
-            .lines()
-            .next()
-            .and_then(|line| line.trim().parse::<i32>().ok());
-        return code != Some(0);
+fn split_plan_steps(question: &str) -> Vec<TaskStep> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
-    output.starts_with("Error:")
-        || output.starts_with("Not executed:")
-        || output.starts_with("Read failed:")
-        || output.starts_with("Edit failed:")
-        || output.starts_with("Search failed:")
-        || output.starts_with("Action cancelled")
-        || output.starts_with("Execution outcome uncertain")
+    let normalized = trimmed
+        .replace("; then ", " |STEP| ")
+        .replace(", then ", " |STEP| ")
+        .replace(" and then ", " |STEP| ")
+        .replace("; ", " |STEP| ");
+    let mut parts: Vec<String> = normalized
+        .split("|STEP|")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clip(s, 72))
+        .collect();
+    if parts.len() < 2 {
+        let with_breaks = trimmed
+            .split_whitespace()
+            .enumerate()
+            .fold(String::new(), |mut acc, (idx, tok)| {
+                let is_marker = tok.len() == 2
+                    && tok.as_bytes()[0].is_ascii_digit()
+                    && matches!(tok.as_bytes()[1], b'.' | b')');
+                if is_marker && idx > 0 {
+                    acc.push('\n');
+                } else if !acc.is_empty() {
+                    acc.push(' ');
+                }
+                acc.push_str(tok);
+                acc
+            });
+        let source = if trimmed.lines().count() > 1 {
+            trimmed.to_owned()
+        } else {
+            with_breaks
+        };
+        let numbered: Vec<String> = source
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                (l.len() > 3
+                    && l.as_bytes()[0].is_ascii_digit()
+                    && matches!(l.as_bytes()[1], b'.' | b')'))
+                    || l.starts_with("- ")
+            })
+            .map(|l| {
+                let text = l
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-')
+                    .trim();
+                clip(text, 72)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if numbered.len() >= 2 {
+            parts = numbered;
+        }
+    }
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    parts
+        .into_iter()
+        .take(6)
+        .enumerate()
+        .map(|(idx, title)| TaskStep {
+            id: format!("step_{}", idx + 1),
+            title,
+            status: if idx == 0 {
+                TaskStepStatus::InProgress
+            } else {
+                TaskStepStatus::Pending
+            },
+        })
+        .collect()
 }
 
 impl ExecutionLedger {
     pub fn set_objective(&mut self, question: &str) {
         let clipped = clip(question, 220);
         if !clipped.is_empty() {
+            if self.objective != clipped && self.task_steps.is_empty() {
+                self.task_steps = split_plan_steps(question);
+            }
             self.objective = clipped;
+        }
+    }
+
+    pub fn task_progress(&self) -> Option<(usize, usize, Vec<TaskStep>)> {
+        if self.task_steps.len() < 2 {
+            return None;
+        }
+        let completed = self
+            .task_steps
+            .iter()
+            .filter(|s| s.status == TaskStepStatus::Completed)
+            .count();
+        Some((completed, self.task_steps.len(), self.task_steps.clone()))
+    }
+
+    pub fn finalize_task_steps(&mut self, succeeded: bool, cancelled: bool) {
+        if self.task_steps.len() < 2 {
+            return;
+        }
+        for step in &mut self.task_steps {
+            if matches!(step.status, TaskStepStatus::InProgress | TaskStepStatus::Pending) {
+                step.status = if cancelled {
+                    TaskStepStatus::Cancelled
+                } else if succeeded {
+                    TaskStepStatus::Completed
+                } else {
+                    TaskStepStatus::Failed
+                };
+            }
         }
     }
 
@@ -269,6 +371,17 @@ impl ExecutionLedger {
         while self.pending_actions.len() > MAX_PENDING_ACTIONS {
             self.pending_actions.remove(0);
         }
+        if let Some(idx) = self
+            .task_steps
+            .iter()
+            .position(|s| s.status == TaskStepStatus::Pending)
+            && !self
+                .task_steps
+                .iter()
+                .any(|s| s.status == TaskStepStatus::InProgress)
+        {
+            self.task_steps[idx].status = TaskStepStatus::InProgress;
+        }
     }
 
     pub fn record_tool_result(&mut self, request: &ToolRequest, output: &str) {
@@ -281,8 +394,20 @@ impl ExecutionLedger {
             return;
         }
 
-        if output_is_failure(output) {
-            let reason = clip(output, 140);
+        let parsed = classify_command_output(request, output);
+        if parsed.outcome_kind.counts_as_failure() {
+            let reason = format!(
+                "{}: {}",
+                parsed.outcome_kind.as_str(),
+                clip(
+                    if parsed.stderr.trim().is_empty() {
+                        output
+                    } else {
+                        &parsed.stderr
+                    },
+                    120
+                )
+            );
             self.failed_operations
                 .retain(|f| !(f.tool == tool && f.target == target));
             self.failed_operations.push(FailedOperationEntry {
@@ -293,6 +418,13 @@ impl ExecutionLedger {
             });
             while self.failed_operations.len() > MAX_FAILED_OPERATIONS {
                 self.failed_operations.remove(0);
+            }
+            if let Some(active) = self
+                .task_steps
+                .iter_mut()
+                .find(|s| s.status == TaskStepStatus::InProgress)
+            {
+                active.status = TaskStepStatus::Failed;
             }
             return;
         }
@@ -307,7 +439,19 @@ impl ExecutionLedger {
             ToolName::ViewFile => format!("read {}B", output.len()),
             ToolName::GrepSearch => format!("matched {}B", output.len()),
             ToolName::ReplaceFileContent => "edited".to_owned(),
-            ToolName::RunCommand => format!("exit 0 ({}B)", output.len()),
+            ToolName::RunCommand => match parsed.outcome_kind {
+                CommandOutcomeKind::NoMatches => "no_matches (exit 1)".to_owned(),
+                CommandOutcomeKind::ProcessRunning => {
+                    if let Some(code) = parsed.exit_code {
+                        format!("running (exit {code})")
+                    } else {
+                        "running".to_owned()
+                    }
+                }
+                _ => format!("exit 0 ({}B)", output.len()),
+            },
+            ToolName::ProcessStatus => format!("{} ({}B)", parsed.outcome_kind.as_str(), output.len()),
+            ToolName::ProcessStop => "stopped".to_owned(),
             ToolName::InvokeSubagent => format!("subagent ok ({}B)", output.len()),
             ToolName::RequestDecision => "decision recorded".to_owned(),
         };
@@ -320,6 +464,22 @@ impl ExecutionLedger {
         });
         while self.completed_actions.len() > MAX_COMPLETED_ACTIONS {
             self.completed_actions.remove(0);
+        }
+
+        if let Some(idx) = self
+            .task_steps
+            .iter()
+            .position(|s| matches!(s.status, TaskStepStatus::InProgress | TaskStepStatus::Failed))
+        {
+            self.task_steps[idx].status = TaskStepStatus::Completed;
+            if let Some(next) = self
+                .task_steps
+                .iter_mut()
+                .skip(idx + 1)
+                .find(|s| s.status == TaskStepStatus::Pending)
+            {
+                next.status = TaskStepStatus::InProgress;
+            }
         }
 
         match request.name {
@@ -336,7 +496,13 @@ impl ExecutionLedger {
             _ => {}
         }
 
-        let summary_fact = first_informative_line(output);
+        let summary_fact = if !parsed.stdout.trim().is_empty() {
+            first_informative_line(&parsed.stdout)
+        } else if parsed.outcome_kind == CommandOutcomeKind::NoMatches {
+            Some("no matching process or entries (exit 1)".to_owned())
+        } else {
+            first_informative_line(output)
+        };
         if let Some(fact) = summary_fact {
             self.add_evidence_fact(&format!("{}: {}", request.name.as_str(), fact));
         }
@@ -392,6 +558,13 @@ impl ExecutionLedger {
                 "Executor: os={} userland={} cwd={}{}",
                 exec.os, exec.userland, exec.cwd, stale_tag
             ));
+        }
+        if let Some((done, total, steps)) = self.task_progress() {
+            let summary: Vec<String> = steps
+                .iter()
+                .map(|s| format!("{}:{:?}", s.id, s.status))
+                .collect();
+            lines.push(format!("Steps ({done}/{total}): {}", summary.join(", ")));
         }
         if !self.file_state.is_empty() {
             let items: Vec<String> = self
@@ -515,5 +688,30 @@ mod tests {
         let rendered = ledger.render_bounded(3, MAX_LEDGER_PROMPT_TOKENS);
         assert!(rendered.contains("[ExecutionLedger]"));
         assert!(rendered.contains("stale_prior=true"));
+    }
+
+    #[test]
+    fn no_match_probe_and_multi_step_task_progress_are_tracked_cleanly() {
+        let mut ledger = ExecutionLedger::default();
+        ledger.set_objective("Reply with OK");
+        assert!(ledger.task_progress().is_none(), "trivial 1-step task skips progress");
+
+        let mut multi = ExecutionLedger::default();
+        multi.set_objective("1) Check port 8000 with lsof 2) Start Python HTTP server in /tmp 3) Verify HTTP 200");
+        let (done0, total, _) = multi.task_progress().expect("multi-step task emits progress");
+        assert_eq!((done0, total), (0, 3));
+
+        let lsof = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp", "argv": ["lsof", "-i", ":8000"]}),
+        )
+        .unwrap();
+        multi.record_tool_proposal(&lsof);
+        multi.record_tool_result(&lsof, "exit code: 1\nstdout:\n\nstderr:\n");
+        assert!(multi.failed_operations.is_empty(), "exit 1 NoMatches is not a failure");
+        let (done1, _, steps) = multi.task_progress().unwrap();
+        assert_eq!(done1, 1);
+        assert_eq!(steps[0].status, TaskStepStatus::Completed);
+        assert_eq!(steps[1].status, TaskStepStatus::InProgress);
     }
 }

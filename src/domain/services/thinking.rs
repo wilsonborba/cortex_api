@@ -72,13 +72,25 @@ fn tool_result_failed(output: &str) -> bool {
         || output.starts_with("The approved action may have a partial effect.")
 }
 
+fn tool_result_failed_for_request(
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+) -> bool {
+    crate::domain::models::tools::classify_command_output(request, output)
+        .outcome_kind
+        .counts_as_failure()
+}
+
 /// This is a loop-recovery classification, never an execution permission.
 /// Shells and commands with known write/exec flags keep their normal semantics.
 fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> bool {
     use crate::domain::models::tools::ToolName;
     match request.name {
-        ToolName::ViewFile | ToolName::GrepSearch => true,
+        ToolName::ViewFile | ToolName::GrepSearch | ToolName::ProcessStatus => true,
         ToolName::RunCommand => {
+            if request.arguments.get("background").and_then(|v| v.as_bool()) == Some(true) {
+                return false;
+            }
             let Some(argv) = request.arguments["argv"].as_array() else {
                 return false;
             };
@@ -147,8 +159,11 @@ fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> b
 fn verification_observation_request(request: &crate::domain::models::tools::ToolRequest) -> bool {
     use crate::domain::models::tools::ToolName;
     match request.name {
-        ToolName::ViewFile | ToolName::GrepSearch => true,
+        ToolName::ViewFile | ToolName::GrepSearch | ToolName::ProcessStatus => true,
         ToolName::RunCommand => {
+            if request.arguments.get("background").and_then(|v| v.as_bool()) == Some(true) {
+                return false;
+            }
             let Some(argv) = request.arguments["argv"].as_array() else {
                 return false;
             };
@@ -177,9 +192,14 @@ fn independent_observation_completed(exchanges: &[ToolExchange], boundary: usize
     exchanges.iter().skip(boundary).any(|exchange| {
         verification_observation_request(&exchange.request)
             && !exchange.output.trim().is_empty()
-            && !tool_result_failed(&exchange.output)
+            && !tool_result_failed_for_request(&exchange.request, &exchange.output)
             && (exchange.request.name != crate::domain::models::tools::ToolName::RunCommand
-                || exchange.output.starts_with("exit code: 0\n"))
+                || !crate::domain::models::tools::classify_command_output(
+                    &exchange.request,
+                    &exchange.output,
+                )
+                .outcome_kind
+                .counts_as_failure())
             && !exchanges[..boundary].iter().any(|prior| {
                 prior.request.name == exchange.request.name
                     && prior.request.arguments == exchange.request.arguments
@@ -215,6 +235,95 @@ fn repeated_observation<'a>(
     let latest = observations.next()?;
     let previous = observations.next()?;
     (latest.output == previous.output).then_some(latest)
+}
+
+fn read_only_probe_command(request: &crate::domain::models::tools::ToolRequest) -> bool {
+    let Some(argv) = request.arguments.get("argv").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let Some(program) = argv.first().and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let base = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    matches!(
+        base,
+        "lsof"
+            | "grep"
+            | "rg"
+            | "pgrep"
+            | "find"
+            | "test"
+            | "["
+            | "diff"
+            | "ls"
+            | "stat"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "ps"
+            | "ss"
+            | "curl"
+            | "which"
+    )
+}
+
+/// Blocks repeating an identical successful non-observation `run_command`
+/// (`argv` + `cwd`) within the current turn when zero workspace changes happened
+/// in between. Observation commands use `repeated_observation`.
+fn repeated_successful_command<'a>(
+    history: &'a [ToolExchange],
+    request: &crate::domain::models::tools::ToolRequest,
+) -> Option<&'a ToolExchange> {
+    use crate::domain::models::tools::{CommandOutcomeKind, ToolName, classify_command_output};
+    if request.name != ToolName::RunCommand || observation_request(request) {
+        return None;
+    }
+    if request.arguments.get("background").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let req_cwd = request.arguments.get("cwd");
+    let req_argv = request.arguments.get("argv");
+    let boundary = history
+        .iter()
+        .rposition(|exchange| {
+            exchange.output.starts_with("File change applied.")
+                || (matches!(
+                    exchange.request.name,
+                    ToolName::ReplaceFileContent
+                        | ToolName::ProcessStop
+                        | ToolName::RequestDecision
+                ) && !tool_result_failed_for_request(&exchange.request, &exchange.output))
+                || (exchange.request.name == ToolName::RunCommand
+                    && exchange.request.arguments != request.arguments
+                    && !observation_request(&exchange.request)
+                    && !read_only_probe_command(&exchange.request)
+                    && !tool_result_failed_for_request(&exchange.request, &exchange.output))
+        })
+        .map_or(0, |index| index + 1);
+    history[boundary..].iter().rev().find(|exchange| {
+        if exchange.request.name != ToolName::RunCommand
+            || exchange.output.starts_with("Not executed:")
+            || exchange.request.arguments.get("cwd") != req_cwd
+            || exchange.request.arguments.get("argv") != req_argv
+            || exchange
+                .request
+                .arguments
+                .get("background")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            return false;
+        }
+        let kind = classify_command_output(&exchange.request, &exchange.output).outcome_kind;
+        matches!(
+            kind,
+            CommandOutcomeKind::Success | CommandOutcomeKind::NoMatches
+        )
+    })
 }
 
 fn bounded_tool_output(text: &str, max_excerpt_bytes: usize) -> String {
@@ -281,7 +390,7 @@ use crate::domain::models::tools::{
 use std::collections::HashMap;
 
 const MAX_COMMAND_DOC_ENTRIES: usize = 64;
-const HIERARCHICAL_TOOL_INDEX: &str = "Tool categories: Workspace Read (view_file, grep_search) | Workspace Edit (replace_file_content) | System Execution (run_command with explicit cwd and argv).";
+const HIERARCHICAL_TOOL_INDEX: &str = "Tool categories: Workspace Read (view_file, grep_search) | Workspace Edit (replace_file_content) | System & Processes (run_command with cwd/argv and optional background/wait_ms, process_status, process_stop).";
 
 #[derive(Clone, Default)]
 pub struct CommandDocCache {
@@ -565,24 +674,124 @@ async fn wait_while_paused(
 }
 
 fn grounded_proposal_commentary(request: &crate::domain::models::tools::ToolRequest) -> String {
+    use crate::domain::models::tools::ToolName;
     let target = crate::domain::models::execution_ledger::summarize_tool_target(request);
-    format!("Running {} on {}.", request.name.as_str(), target)
+    match request.name {
+        ToolName::RunCommand => {
+            let background = request
+                .arguments
+                .get("background")
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let prog = command_program_name(request).unwrap_or_default();
+            if background {
+                format!("Starting background process: {target}.")
+            } else if matches!(prog.as_str(), "lsof" | "ss" | "pgrep") {
+                format!("Checking {target} availability.")
+            } else {
+                format!("Executing command: {target}.")
+            }
+        }
+        ToolName::ViewFile => format!("Reading {target}."),
+        ToolName::GrepSearch => format!("Searching workspace for \"{target}\"."),
+        ToolName::ReplaceFileContent => format!("Updating {target}."),
+        ToolName::ProcessStatus => format!("Checking status of background process {target}."),
+        ToolName::ProcessStop => format!("Stopping background process {target}."),
+        ToolName::InvokeSubagent => "Delegating bounded subtask to child agent.".to_owned(),
+        ToolName::RequestDecision => "Requesting user decision on next step.".to_owned(),
+    }
 }
 
 fn grounded_result_commentary(
     request: &crate::domain::models::tools::ToolRequest,
     output: &str,
 ) -> String {
+    use crate::domain::models::tools::{CommandOutcomeKind, ToolName, classify_command_output};
     let target = crate::domain::models::execution_ledger::summarize_tool_target(request);
-    if tool_result_failed(output) {
-        format!("Action {} on {} reported an error.", request.name.as_str(), target)
-    } else {
-        format!(
-            "Observed {} result on {} ({} bytes).",
-            request.name.as_str(),
-            target,
-            output.len()
-        )
+    let parsed = classify_command_output(request, output);
+    match request.name {
+        ToolName::RunCommand => {
+            let prog = command_program_name(request).unwrap_or_default();
+            match parsed.outcome_kind {
+                CommandOutcomeKind::NoMatches => {
+                    if prog == "lsof" {
+                        format!("Port check ({target}) found no active listener (available).")
+                    } else {
+                        format!("Command {prog} returned no matching entries (exit 1).")
+                    }
+                }
+                CommandOutcomeKind::ProcessRunning => {
+                    format!("Background process started and running: {target}.")
+                }
+                CommandOutcomeKind::Success => {
+                    format!("Completed `{target}` cleanly.")
+                }
+                CommandOutcomeKind::InvalidArguments => {
+                    format!("Command `{prog}` rejected invalid arguments.")
+                }
+                CommandOutcomeKind::PermissionDenied => {
+                    format!("Command `{prog}` stopped by permission denied.")
+                }
+                CommandOutcomeKind::MissingCommand => {
+                    format!("Command `{prog}` was not found on executor.")
+                }
+                CommandOutcomeKind::Timeout => {
+                    format!("Command `{prog}` exceeded time limit.")
+                }
+                CommandOutcomeKind::Failed => {
+                    if let Some(code) = parsed.exit_code {
+                        format!("Command `{prog}` exited with status {code}.")
+                    } else {
+                        format!("Command `{target}` failed.")
+                    }
+                }
+            }
+        }
+        ToolName::ProcessStatus => match parsed.outcome_kind {
+            CommandOutcomeKind::ProcessRunning => {
+                format!("Background process {target} is active.")
+            }
+            kind if kind.counts_as_failure() => {
+                format!("Could not inspect process {target}.")
+            }
+            _ => format!("Inspected process {target} status."),
+        },
+        ToolName::ProcessStop => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Failed to stop process {target}.")
+            } else {
+                format!("Stopped background process {target}.")
+            }
+        }
+        ToolName::ViewFile => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Could not read {target}.")
+            } else {
+                format!("Read {target}.")
+            }
+        }
+        ToolName::GrepSearch => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Search failed for \"{target}\".")
+            } else {
+                format!("Completed search for \"{target}\".")
+            }
+        }
+        ToolName::ReplaceFileContent => {
+            if parsed.outcome_kind.counts_as_failure() {
+                format!("Edit failed on {target}.")
+            } else {
+                format!("Updated {target}.")
+            }
+        }
+        ToolName::InvokeSubagent => {
+            if parsed.outcome_kind.counts_as_failure() {
+                "Delegated subtask failed.".to_owned()
+            } else {
+                "Delegated subtask completed.".to_owned()
+            }
+        }
+        ToolName::RequestDecision => "Recorded user decision.".to_owned(),
     }
 }
 
@@ -602,14 +811,16 @@ fn build_task_state_ledger(
             received_evidence.push(ex.output[idx + 1..].to_owned());
         }
         let arg_summary = truncate_chars(&ex.request.arguments.to_string(), 72);
-        if tool_result_failed(&ex.output) {
+        let parsed = crate::domain::models::tools::classify_command_output(&ex.request, &ex.output);
+        if parsed.outcome_kind.counts_as_failure() {
             let err_summary = truncate_chars(&ex.output.replace('\n', " "), 100);
             failed.push(format!("{}({}) -> {}", ex.request.name.as_str(), arg_summary, err_summary));
         } else {
             completed.push(format!(
-                "{}({}) -> ok({}B)",
+                "{}({}) -> {}({}B)",
                 ex.request.name.as_str(),
                 arg_summary,
+                parsed.outcome_kind.as_str(),
                 ex.output.len()
             ));
         }
@@ -1782,6 +1993,25 @@ impl Thinking {
         let turn_deadline = tool_control.turn_deadline();
         let mut execution_rx = tool_control.execution_receiver();
         let mut abort_rx = tool_control.abort_pending_receiver();
+        let mut last_task_progress: Option<(usize, usize, Vec<crate::domain::models::events::TaskStep>)> =
+            None;
+        let mut emit_task_progress = |events: &EventSink| {
+            let next = tool_control.snapshot_ledger().and_then(|l| l.task_progress());
+            if let Some((completed, total, steps)) = next {
+                let changed = last_task_progress
+                    .as_ref()
+                    .is_none_or(|prev| prev.0 != completed || prev.1 != total || prev.2 != steps);
+                if changed {
+                    last_task_progress = Some((completed, total, steps.clone()));
+                    events.send(NativeEvent::TaskProgress {
+                        completed,
+                        total,
+                        steps,
+                    });
+                }
+            }
+        };
+        emit_task_progress(events);
         let verification_reserve = input.budget.as_ref().map_or(0, |budget| {
             input
                 .model
@@ -2120,7 +2350,7 @@ impl Thinking {
                     .filter(|exchange: &&ToolExchange| {
                         exchange.request.name == request.name
                             && exchange.request.arguments == request.arguments
-                            && tool_result_failed(&exchange.output)
+                            && tool_result_failed_for_request(&exchange.request, &exchange.output)
                     })
                     .count()
                     >= 2;
@@ -2131,9 +2361,18 @@ impl Thinking {
                             .output
                             .starts_with("The approved action may have a partial effect.")
                 });
-                let duplicate_observation = repeated_observation(&exchanges, &request)
+                let duplicate_command = repeated_successful_command(&exchanges, &request)
                     .map(|exchange| exchange.output.clone());
-                if repeated_failure || uncertain_repeat || duplicate_observation.is_some() {
+                let duplicate_observation = if duplicate_command.is_some() {
+                    None
+                } else {
+                    repeated_observation(&exchanges, &request).map(|exchange| exchange.output.clone())
+                };
+                if repeated_failure
+                    || uncertain_repeat
+                    || duplicate_observation.is_some()
+                    || duplicate_command.is_some()
+                {
                     suppressed_repeats += 1;
                     if suppressed_repeats > 2 {
                         return Err(DriverError::ToolNoProgress);
@@ -2146,6 +2385,8 @@ impl Thinking {
                         "reason".into(),
                         if uncertain_repeat {
                             "uncertain_effect"
+                        } else if duplicate_command.is_some() {
+                            "repeated_successful_command"
                         } else if duplicate_observation.is_some() {
                             "unchanged_observation"
                         } else {
@@ -2158,6 +2399,8 @@ impl Thinking {
                         request,
                         output: if uncertain_repeat {
                             "Not executed: the previous result reports a possible partial effect. Do not repeat this action automatically. Explain the uncertainty and request an explicit user decision if further action is needed.".into()
+                        } else if let Some(prior) = duplicate_command {
+                            format!("Not executed: this exact command already completed in this turn with zero intervening file changes. Move to the next step or answer directly using the observed output.\nMost recent command output:\n{}", bounded_tool_output(&prior, 4096))
                         } else if let Some(observation) = duplicate_observation {
                             format!("Not executed: this exact observation already completed twice with identical results in this turn. Another identical call adds no new evidence. Choose a different action or method to obtain the information still missing from the original request; if the evidence already answers it, return the final answer. Do not claim this blocked call ran.\nMost recent completed observation (historical data, not a new execution):\n{}", bounded_tool_output(&observation, 4096))
                         } else {
@@ -2293,7 +2536,7 @@ impl Thinking {
                 }
                 match result.payload {
                     ToolResultPayload::Output(mut output) => {
-                        if !tool_result_failed(&output) {
+                        if !tool_result_failed_for_request(&request, &output) {
                             suppressed_repeats = 0;
                         } else if ablation.command_doc_cache
                             && let Some(program) = command_program_name(&request)
@@ -2328,6 +2571,7 @@ impl Thinking {
                         tool_control.update_ledger(|ledger| {
                             ledger.record_tool_result(&request, &output);
                         });
+                        emit_task_progress(events);
                         events.send(NativeEvent::Commentary {
                             text: grounded_result_commentary(&request, &output),
                             source: crate::domain::models::events::CommentarySource::HarnessGrounded,
@@ -2500,6 +2744,10 @@ impl Thinking {
             if had_tool {
                 outcome.inspection = None;
             }
+            tool_control.update_ledger(|ledger| {
+                ledger.finalize_task_steps(true, false);
+            });
+            emit_task_progress(events);
             return Ok(outcome);
         }
     }
@@ -5918,5 +6166,40 @@ mod child_budget_tests {
         }
         let _ = forwarder.await;
         assert!(saw_commentary);
+    }
+
+    #[test]
+    fn no_match_probe_natural_commentary_and_successful_command_repeat_blocker() {
+        use crate::domain::models::tools::{ToolName, ToolRequest};
+        let lsof = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["lsof", "-i", ":8000"]}),
+            reason: None,
+        };
+        let exit1_empty = "exit code: 1\nstdout:\n\nstderr:\n";
+        assert!(!tool_result_failed_for_request(&lsof, exit1_empty));
+        let prop = grounded_proposal_commentary(&lsof);
+        assert!(prop.contains("availability"), "{prop}");
+        let res = grounded_result_commentary(&lsof, exit1_empty);
+        assert!(res.contains("no active listener"), "{res}");
+        assert!(!res.contains("reported an error"), "{res}");
+
+        let history = vec![ToolExchange {
+            request: lsof.clone(),
+            output: exit1_empty.into(),
+        }];
+        assert!(repeated_successful_command(&history, &lsof).is_some());
+
+        let mut after_write = history;
+        after_write.push(ToolExchange {
+            request: ToolRequest {
+                name: ToolName::ReplaceFileContent,
+                arguments: serde_json::json!({"path": "/tmp/app.html", "find": "a", "replace": "b"}),
+                ..lsof.clone()
+            },
+            output: "File change applied.".into(),
+        });
+        assert!(repeated_successful_command(&after_write, &lsof).is_none());
     }
 }
