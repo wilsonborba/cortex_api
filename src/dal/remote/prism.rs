@@ -353,6 +353,10 @@ fn messages(input: &CallInput) -> Result<Vec<Value>, DriverError> {
     if !input.system.is_empty() {
         messages.push(json!({"role":"system","content":input.system}));
     }
+    for exchange in &input.conversation_history {
+        messages.push(json!({"role":"user","content":exchange.input}));
+        messages.push(json!({"role":"assistant","content":exchange.output}));
+    }
     messages.push(json!({"role":"user","content":input.prompt}));
     if let Some(prefix) = &input.prefix {
         messages.push(json!({"role":"assistant","content":prefix}));
@@ -419,14 +423,16 @@ impl Prism {
                 "add_generation_prompt": input.prefix.is_none(),
             });
             if input.allow_tools {
+                let mut schema_opts = input.tool_schema_options;
+                schema_opts.decisions = input.allow_decisions;
                 body["tools"] = if output.capability_profile().compact_tool_schemas
                     && self.config.bench_ablation.compact_tool_schemas
                 {
-                    crate::domain::models::tools::compact_provider_definitions(
-                        input.allow_decisions,
+                    crate::domain::models::tools::compact_provider_definitions_with_options(
+                        schema_opts,
                     )
                 } else {
-                    crate::domain::models::tools::provider_definitions(input.allow_decisions)
+                    crate::domain::models::tools::provider_definitions_with_options(schema_opts)
                 };
                 // The output journal and CLI authorize one exact pending call at a time.
                 body["parallel_tool_calls"] = json!(false);
@@ -1216,6 +1222,7 @@ mod tests {
         CallInput {
             role: "answer".into(),
             system: "system".into(),
+            conversation_history: vec![],
             prompt: "prompt".into(),
             images: vec![],
             temperature: 0.0,
@@ -1224,6 +1231,7 @@ mod tests {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         }
     }

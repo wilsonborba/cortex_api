@@ -214,6 +214,7 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
     let input = CallInput {
         role: "answer".into(),
         system: String::new(),
+        conversation_history: vec![],
         prompt: "What is in the image?".into(),
         images: vec!["aW1hZ2U=".into()],
         temperature: 0.0,
@@ -222,6 +223,7 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
         prefix: None,
         allow_tools: false,
         allow_decisions: false,
+        tool_schema_options: Default::default(),
         tool_history: vec![],
     };
     let outcome = driver.call(&model, input, tx, cancel).await.unwrap();

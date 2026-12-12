@@ -231,6 +231,7 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
             CallInput {
                 role: "answer".into(),
                 system: assembled.system,
+                conversation_history: vec![],
                 prompt: assembled.prompt,
                 images: vec![],
                 temperature: 0.0,
@@ -239,6 +240,7 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
                 prefix: None,
                 allow_tools: false,
                 allow_decisions: false,
+                tool_schema_options: Default::default(),
                 tool_history: vec![],
             },
             tx,

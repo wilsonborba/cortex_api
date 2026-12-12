@@ -56,6 +56,9 @@ pub struct Config {
     pub search_adapters: Vec<SearchEngine>,
     pub duckduckgo_html_url: String,
     pub wikipedia_api_url: String,
+    pub google_news_rss_url: String,
+    pub bing_news_rss_url: String,
+    pub duckduckgo_instant_url: String,
     pub web_user_agent: String,
     pub web_search_timeout: std::time::Duration,
     pub search_results_per_adapter: usize,
@@ -218,6 +221,12 @@ impl Config {
             prism_server_path: "/opt/prism/current/llama-server".into(),
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             prism_profile_path: "/run/prism/profile".into(),
+            search_adapters: vec![
+                SearchEngine::GoogleNewsRss,
+                SearchEngine::BingNewsRss,
+                SearchEngine::WikipediaSearch,
+                SearchEngine::DuckDuckGoInstant,
+            ],
             ..Self::default()
         };
         config.bonsai_enabled = std::env::var("CORTEX_BONSAI_ENABLED")
@@ -270,7 +279,7 @@ impl Default for Config {
             thinking_work_instruction:"Your only task is to work through the plan with the given texts. Write free text notes. Use the earlier check to correct unsupported claims. Do not invent support.".into(),
             thinking_check_instruction:"Your only task is to compare the work notes with the given texts. List each claim the texts do not support, one per line. If every claim is supported, write NONE. Use plain text.".into(),
             thinking_final_instruction:"Write the final answer from the given texts, work notes, check and general knowledge. Remove claims about the user or their data that the texts do not support. Answer in the user's language. Use plain text.".into(),
-            tool_instruction:"Select tools from declared schemas when fresh evidence or action is needed. Create files directly inside the requested directory. For persistent servers, set background=true on run_command, then verify PID and HTTP availability with process_status or a follow-up check. run_command executes exact argv in cwd with no implicit shell expansion; request an explicit shell executable if needed. Treat no-match probes (such as lsof or grep exit 1 with empty stderr) as observations, not errors. Never repeat an unchanged command or claim unchecked outputs.".into(),
+            tool_instruction:"Select tools from declared schemas and consult the Runtime Capability Manifest before claiming missing access to history, memory, conversations, files, or web search. Create files directly inside the requested directory. For persistent servers, set background=true on run_command, then verify PID and HTTP availability with process_status or a follow-up check. run_command executes exact argv in cwd with no implicit shell expansion; request an explicit shell executable if needed. Treat no-match probes (such as lsof or grep exit 1 with empty stderr) as observations, not errors. Never repeat an unchanged command or claim unchecked outputs.".into(),
             temporary_ttl:std::time::Duration::from_secs(3600),
             file_bytes:25 * 1024 * 1024,
             file_form_overhead: 64 * 1024,
@@ -299,6 +308,9 @@ impl Default for Config {
             search_adapters:vec![SearchEngine::DuckDuckGo,SearchEngine::Wikipedia],
             duckduckgo_html_url:"https://html.duckduckgo.com/html/".into(),
             wikipedia_api_url:"https://en.wikipedia.org/w/api.php".into(),
+            google_news_rss_url:"https://news.google.com/rss/search".into(),
+            bing_news_rss_url:"https://www.bing.com/news/search".into(),
+            duckduckgo_instant_url:"https://api.duckduckgo.com/".into(),
             web_user_agent:"AsodyaCortex/2".into(),
             web_search_timeout:std::time::Duration::from_secs(8),
             search_results_per_adapter:10,
@@ -484,6 +496,10 @@ pub enum ContextFormat {
 pub enum SearchEngine {
     DuckDuckGo,
     Wikipedia,
+    GoogleNewsRss,
+    BingNewsRss,
+    WikipediaSearch,
+    DuckDuckGoInstant,
 }
 
 // Owner night-run rule: no connection to Pong, including from web URLs.

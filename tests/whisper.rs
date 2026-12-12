@@ -404,6 +404,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
         let t1_input = CallInput {
             role: "answer".into(),
             system: "Answer accurately in one concise sentence.".into(),
+            conversation_history: vec![],
             prompt: "Define Rust ownership in one sentence.".into(),
             images: vec![],
             temperature: 0.0,
@@ -412,6 +413,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let t1_call = whisper_test_router_call(&router, &t1_output, t1_input, "T1 setup").await;
@@ -544,6 +546,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
             CallInput {
                 role: "answer".into(),
                 system: "Answer concisely.".into(),
+                conversation_history: vec![],
                 prompt: "Reply with the word RECOVERED.".into(),
                 images: vec![],
                 temperature: 0.0,
@@ -552,6 +555,7 @@ async fn transitions_bonsai_to_whisper_and_recovers_t0_on_the_shared_queue() {
                 prefix: None,
                 allow_tools: false,
                 allow_decisions: false,
+                tool_schema_options: Default::default(),
                 tool_history: vec![],
             },
             "T0 recovery",

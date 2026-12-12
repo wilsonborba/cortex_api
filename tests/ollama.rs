@@ -218,6 +218,7 @@ fn input(images: bool, role: &str) -> CallInput {
     CallInput {
         role: role.into(),
         system: "Answer briefly".into(),
+        conversation_history: vec![],
         prompt: "Fixture".into(),
         images: if images {
             vec!["aW1hZ2U=".into()]
@@ -230,6 +231,7 @@ fn input(images: bool, role: &str) -> CallInput {
         prefix: None,
         allow_tools: false,
         allow_decisions: false,
+        tool_schema_options: Default::default(),
         tool_history: vec![],
     }
 }
