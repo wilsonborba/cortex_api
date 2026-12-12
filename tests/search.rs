@@ -275,3 +275,51 @@ async fn official_rss_wikipedia_search_and_ddg_instant_parsers_work_without_anti
     assert!(result.notice.is_none());
     task.abort();
 }
+
+#[tokio::test]
+async fn duckduckgo_202_falls_through_while_bing_unwrap_and_wikipedia_fallback_return_hits() {
+    use axum::{Router, extract::Query, http::StatusCode, routing::get};
+    use cortex_api::{core::config::SearchEngine, dal::remote::search::rss_xml};
+    use std::collections::HashMap;
+
+    let bing_rss = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+<item><title>GTA 6 Preview</title><link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fexample.com%2Fgta6-preview</link></item>
+</channel></rss>"#;
+    let bing_hits = rss_xml(bing_rss, 5).unwrap();
+    assert_eq!(bing_hits.len(), 1);
+    assert_eq!(bing_hits[0].url, "https://example.com/gta6-preview");
+
+    let app = Router::new()
+        .route("/ddg", get(|| async { (StatusCode::ACCEPTED, BLOCKED) }))
+        .route("/bnews", get(move || async move { bing_rss }))
+        .route(
+            "/wiki",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("action").map(String::as_str) == Some("query") {
+                    br#"{"query":{"search":[]}}"#.as_slice()
+                } else {
+                    WIKI
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = Config {
+        search_adapters: vec![
+            SearchEngine::DuckDuckGo,
+            SearchEngine::BingNewsRss,
+            SearchEngine::WikipediaSearch,
+        ],
+        duckduckgo_html_url: format!("http://{addr}/ddg"),
+        bing_news_rss_url: format!("http://{addr}/bnews"),
+        wikipedia_api_url: format!("http://{addr}/wiki"),
+        ..Config::default()
+    };
+    let result = WebSearch::new(&config).unwrap().search("Rust").await;
+    assert!(result.notice.is_none());
+    assert!(result.hits.iter().any(|h| h.hit.url == "https://example.com/gta6-preview"));
+    assert!(result.hits.iter().any(|h| h.hit.url == "https://en.wikipedia.org/wiki/Rust_(programming_language)"));
+    task.abort();
+}

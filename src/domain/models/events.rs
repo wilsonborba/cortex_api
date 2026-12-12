@@ -242,6 +242,19 @@ pub enum NativeEvent {
         text: String,
     },
     ToolCall(crate::domain::models::tools::ToolRequest),
+    ServerToolProposed {
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+        summary: String,
+        request: crate::domain::models::tools::ToolRequest,
+    },
+    ServerToolObserved {
+        call_id: Uuid,
+        name: crate::domain::models::tools::ToolName,
+        summary: String,
+        request: crate::domain::models::tools::ToolRequest,
+        output: String,
+    },
     ToolResultAccepted {
         session_id: Uuid,
         output_id: Uuid,
@@ -277,6 +290,8 @@ impl NativeEvent {
             Self::Memories(_) => "memories",
             Self::Thinking { .. } => "thinking",
             Self::ToolCall(_) => "tool_call",
+            Self::ServerToolProposed { .. } => "server_tool_proposed",
+            Self::ServerToolObserved { .. } => "server_tool_observed",
             Self::ToolResultAccepted { .. } => "tool_result_accepted",
             Self::ToolContextAccepted { .. } => "tool_context_accepted",
             Self::Token(_) => "token",
@@ -301,6 +316,8 @@ impl NativeEvent {
             Self::Memories(_) => "Memories used",
             Self::Thinking { .. } => "Thinking",
             Self::ToolCall(_) => "Tool requested",
+            Self::ServerToolProposed { .. } => "Server tool proposed",
+            Self::ServerToolObserved { .. } => "Server tool observed",
             Self::ToolResultAccepted { .. } => "Tool result accepted",
             Self::ToolContextAccepted { .. } => "Workspace context accepted; tool deferred",
             Self::Token(_) => "Answer text",
@@ -335,6 +352,26 @@ impl NativeEvent {
             Self::Memories(m) => json!({"memories":m}),
             Self::Thinking { role, round, text } => json!({"role":role,"round":round,"text":text}),
             Self::ToolCall(request) => to_value(request).expect("tool request serializes"),
+            Self::ServerToolProposed {
+                call_id,
+                name,
+                summary,
+                ..
+            } => json!({
+                "call_id": call_id,
+                "name": name.as_str(),
+                "summary": summary,
+            }),
+            Self::ServerToolObserved {
+                call_id,
+                name,
+                summary,
+                ..
+            } => json!({
+                "call_id": call_id,
+                "name": name.as_str(),
+                "summary": summary,
+            }),
             Self::ToolResultAccepted {
                 session_id,
                 output_id,

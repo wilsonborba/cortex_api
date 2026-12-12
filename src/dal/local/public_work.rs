@@ -105,7 +105,10 @@ impl PublicWorkStore {
         payload: &PublicWorkPayload,
     ) -> Result<Uuid, StorageError> {
         if scope.user_id.is_empty()
-            || !matches!(kind, "proposal" | "observed" | "deferred" | "delivery")
+            || !matches!(
+                kind,
+                "proposal" | "observed" | "deferred" | "delivery" | "commentary"
+            )
             || tool_name.is_empty()
             || tool_name.len() > 64
             || !payload.valid()
