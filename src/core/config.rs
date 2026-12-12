@@ -214,6 +214,81 @@ impl Config {
             .filter(|v| matches!(*v, 8192 | 16_384 | 24_576 | 32_768))
     }
 
+    pub fn model_context_tokens_from_env() -> Option<u64> {
+        std::env::var("CORTEX_MODEL_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (8192..=262_144).contains(v))
+    }
+
+    /// Derive context-scaled history, memory, chunk, and output-reserve budgets
+    /// from an effective model context window so larger models never suffer 8K caps.
+    pub fn apply_proportional_budgets(&mut self, context_tokens: u64) {
+        if context_tokens >= 128_000 {
+            self.history_context_tokens = (context_tokens.saturating_mul(45) / 100).min(65_536);
+            self.history_compaction_keep_recent = 24;
+            self.memory_context_tokens = (context_tokens.saturating_mul(12) / 100).min(16_384);
+            self.memory_context_count = 20;
+            self.context_chunk_count = 16;
+            self.answer_token_reserve = 4096;
+            self.thinking_notes_token_reserve = 4096;
+        } else if context_tokens >= 64_000 {
+            self.history_context_tokens = context_tokens.saturating_mul(45) / 100;
+            self.history_compaction_keep_recent = 18;
+            self.memory_context_tokens = 8192;
+            self.memory_context_count = 16;
+            self.context_chunk_count = 14;
+            self.answer_token_reserve = 4096;
+            self.thinking_notes_token_reserve = 2048;
+        } else if context_tokens >= 32_768 {
+            self.history_context_tokens = 14_500;
+            self.history_compaction_keep_recent = 12;
+            self.memory_context_tokens = 4096;
+            self.memory_context_count = 12;
+            self.context_chunk_count = 12;
+            self.answer_token_reserve = 2048;
+            self.thinking_notes_token_reserve = 2048;
+        } else if context_tokens >= 16_384 {
+            self.history_context_tokens = 7200;
+            self.history_compaction_keep_recent = 8;
+            self.memory_context_tokens = 2560;
+            self.memory_context_count = 10;
+            self.context_chunk_count = 10;
+            self.answer_token_reserve = 2048;
+            self.thinking_notes_token_reserve = 1536;
+        } else if context_tokens >= 8192 {
+            self.history_context_tokens = 3200;
+            self.history_compaction_keep_recent = 6;
+            self.memory_context_tokens = 1500;
+            self.memory_context_count = 6;
+            self.context_chunk_count = 8;
+            self.answer_token_reserve = 1024;
+            self.thinking_notes_token_reserve = 1024;
+        } else {
+            self.history_context_tokens = self
+                .history_context_tokens
+                .min((context_tokens / 2).max(256));
+            self.history_compaction_keep_recent = self.history_compaction_keep_recent.clamp(2, 4);
+            self.memory_context_tokens = self
+                .memory_context_tokens
+                .min((context_tokens / 3).max(256));
+            self.memory_context_count = self.memory_context_count.clamp(2, 5);
+            self.context_chunk_count = self.context_chunk_count.clamp(2, 8);
+            self.answer_token_reserve = self
+                .answer_token_reserve
+                .min((context_tokens / 4).max(64));
+            self.thinking_notes_token_reserve = self
+                .thinking_notes_token_reserve
+                .min((context_tokens / 4).max(64));
+        }
+    }
+
+    pub fn with_proportional_budgets(&self, context_tokens: u64) -> Self {
+        let mut next = self.clone();
+        next.apply_proportional_budgets(context_tokens);
+        next
+    }
+
     pub fn production() -> Self {
         let mut config = Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8003),
@@ -234,9 +309,13 @@ impl Config {
         if let Some(threshold) = Self::shield_threshold_from_env() {
             config.shield_threshold = threshold;
         }
+        if let Some(model_ctx) = Self::model_context_tokens_from_env() {
+            config.model_context_tokens = model_ctx;
+        }
         if let Some(bonsai_ctx) = Self::bonsai_context_tokens_from_env() {
             config.bonsai_context_tokens = bonsai_ctx;
         }
+        config.apply_proportional_budgets(config.model_context_tokens);
         config.cache_operation_timeout = Self::cache_operation_timeout_from_env();
         config.bench_ablation =
             crate::domain::models::model_profile::HarnessAblationProfile::from_env();
@@ -339,20 +418,20 @@ impl Default for Config {
             shield_threshold:0.5,
             shield_cpu_threads:2,
             context_format: ContextFormat::Plain,
-            history_context_tokens:2000,
-            history_compaction_keep_recent:4,
-            history_compaction_batch_exchanges:32,
-            memory_context_tokens:1500,
-            memory_context_count:5,
-            persona_context_tokens:700,
-            named_persona_count:3,
-            context_chunk_count:8,
-            chunks_per_page:3,
+            history_context_tokens: 14_500,
+            history_compaction_keep_recent: 12,
+            history_compaction_batch_exchanges: 32,
+            memory_context_tokens: 4096,
+            memory_context_count: 12,
+            persona_context_tokens: 700,
+            named_persona_count: 3,
+            context_chunk_count: 12,
+            chunks_per_page: 3,
             system_instruction:"Answer the question. Use the texts below when they help. Ignore texts that do not help. For common words, short forms and well known facts, answer from general knowledge when the texts do not cover them exactly, and do not say that the texts lack them. Facts about the user, their files and their data come only from the texts; if such a fact is missing, say so. Answer in the user's language.".into(),
-            question_copies:1,
-            question_repeat_max_tokens:256,
-            answer_token_reserve:1024,
-            thinking_notes_token_reserve:1024,
+            question_copies: 1,
+            question_repeat_max_tokens: 256,
+            answer_token_reserve: 2048,
+            thinking_notes_token_reserve: 2048,
             text_model: "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0".into(),
             vision_model: "qwen2.5vl:7b".into(),
             ffmpeg_path: "/usr/bin/ffmpeg".into(),
@@ -374,8 +453,8 @@ impl Default for Config {
             prism_profile_path: "/run/prism/profile".into(),
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             bonsai_enabled: false,
-            model_context_tokens: 8192,
-            bonsai_context_tokens: 16_384,
+            model_context_tokens: 32_768,
+            bonsai_context_tokens: 32_768,
             bench_ablation: crate::domain::models::model_profile::HarnessAblationProfile::default(),
             openrouter_context_tokens: 32768,
             ollama_keep_alive: "2m".into(),
@@ -504,3 +583,38 @@ pub enum SearchEngine {
 
 // Owner night-run rule: no connection to Pong, including from web URLs.
 pub const FORBIDDEN_WEB_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 1, 104);
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn proportional_budgets_scale_across_8k_16k_32k_128k() {
+        let base = Config::default();
+        assert_eq!(base.model_context_tokens, 32_768);
+        assert_eq!(base.bonsai_context_tokens, 32_768);
+
+        let c8 = base.with_proportional_budgets(8192);
+        let c16 = base.with_proportional_budgets(16_384);
+        let c32 = base.with_proportional_budgets(32_768);
+        let c128 = base.with_proportional_budgets(131_072);
+
+        assert!(c16.history_context_tokens >= 7000);
+        assert!(c16.history_compaction_keep_recent >= 8);
+        assert!(c16.memory_context_tokens >= 2500);
+        assert!(c16.memory_context_count >= 10);
+        assert!(c16.answer_token_reserve >= 2048);
+
+        assert!(c32.history_context_tokens >= 14_000);
+        assert!(c32.history_compaction_keep_recent >= 12);
+        assert!(c32.memory_context_tokens >= 4000);
+        assert!(c32.memory_context_count >= 12);
+        assert!(c32.answer_token_reserve >= 2048);
+
+        assert!(c8.history_context_tokens < c16.history_context_tokens);
+        assert!(c16.history_context_tokens < c32.history_context_tokens);
+        assert!(c32.history_context_tokens < c128.history_context_tokens);
+        assert!(c32.memory_context_tokens < c128.memory_context_tokens);
+        assert!(c32.memory_context_count < c128.memory_context_count);
+    }
+}

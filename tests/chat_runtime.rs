@@ -382,7 +382,7 @@ async fn handle_fixture_prism(
             &mut stream,
             json!({
                 "model_path": format!("/fixture/{}", profile.artifact_filename().unwrap()),
-                "default_generation_settings": {"n_ctx": 8192}
+                "default_generation_settings": {"n_ctx": 32768}
             }),
         )
         .await;
@@ -1173,7 +1173,7 @@ async fn refused_inputs_save_nothing_and_call_no_model() {
         ),
         (
             Some("alice"),
-            json!({"app_id":"cortex","text":"x".repeat(40_000)}),
+            json!({"app_id":"cortex","text":"x".repeat(120_000)}),
             400,
             1201,
         ),
