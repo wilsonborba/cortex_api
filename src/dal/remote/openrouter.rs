@@ -296,10 +296,12 @@ fn messages(output: &OutputModel, input: &CallInput) -> Result<Vec<Value>, Drive
             json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{image}")}}),
         );
     }
-    let mut messages = vec![
-        json!({"role":"system","content":input.system}),
-        json!({"role":"user","content":if input.images.is_empty() { json!(input.prompt) } else { json!(content) }}),
-    ];
+    let mut messages = vec![json!({"role":"system","content":input.system})];
+    for exchange in &input.conversation_history {
+        messages.push(json!({"role":"user","content":exchange.input}));
+        messages.push(json!({"role":"assistant","content":exchange.output}));
+    }
+    messages.push(json!({"role":"user","content":if input.images.is_empty() { json!(input.prompt) } else { json!(content) }}));
     let selection = output.provider().ok_or_else(protocol)?;
     for exchange in &input.tool_history {
         if let Some(state) = selection.tool_continuation(exchange.request.call_id) {
@@ -337,7 +339,10 @@ fn request_body(output: &OutputModel, input: &CallInput) -> Result<Value, Driver
         "stream":true,"provider":{"require_parameters":true}});
     // Temperature is intentionally omitted: several reasoning models disallow it.
     if input.allow_tools {
-        body["tools"] = crate::domain::models::tools::provider_definitions(input.allow_decisions);
+        let mut schema_opts = input.tool_schema_options;
+        schema_opts.decisions = input.allow_decisions;
+        body["tools"] =
+            crate::domain::models::tools::provider_definitions_with_options(schema_opts);
         if selection.model.supports_parallel_tool_control {
             body["parallel_tool_calls"] = json!(false);
         }
@@ -790,6 +795,7 @@ mod tests {
         CallInput {
             role: "answer".into(),
             system: "System".into(),
+            conversation_history: vec![],
             prompt: "Reply safely".into(),
             images: vec![],
             temperature: 0.0,
@@ -798,6 +804,7 @@ mod tests {
             prefix: None,
             allow_tools: false,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         }
     }

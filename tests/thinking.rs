@@ -215,6 +215,10 @@ async fn none_path_and_second_round_cap_stream_every_role_with_one_model() {
             tools_enabled: false,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (sink, mut rx, events) = channel(&config, None);
         let (_stop, stop) = watch::channel(false);
@@ -293,6 +297,10 @@ async fn full_180_second_limit_is_a_notice_and_keeps_attempt_usage() {
         tools_enabled: false,
         decision_tool: false,
         budget: None,
+        effort: Default::default(),
+        server_tools: None,
+        account_tools_enabled: false,
+        web_search_tool_enabled: false,
     };
     let (sink, _rx, events) = channel(&config, None);
     let (_stop, stop) = watch::channel(false);
@@ -327,6 +335,10 @@ async fn stop_thinking_keeps_notes_and_continues_but_cancel_stops_output() {
             tools_enabled: false,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (sink, mut rx, events) = channel(&config, None);
         let (stop_tx, stop) = watch::channel(false);
@@ -376,6 +388,10 @@ async fn answer_emits_a_typed_call_waits_for_one_result_and_resumes_the_same_out
         tools_enabled: true,
         decision_tool: false,
         budget: None,
+        effort: Default::default(),
+        server_tools: None,
+        account_tools_enabled: false,
+        web_search_tool_enabled: false,
     };
     let thinking = cortex_api::domain::models::thinking::ThinkingResult::default();
     let (sink, mut events_rx, events_task) = channel(&config, None);
@@ -430,6 +446,10 @@ async fn pending_tool_expires_and_rejects_a_late_result() {
         tools_enabled: true,
         decision_tool: false,
         budget: None,
+        effort: Default::default(),
+        server_tools: None,
+        account_tools_enabled: false,
+        web_search_tool_enabled: false,
     };
     let thinking = cortex_api::domain::models::thinking::ThinkingResult::default();
     let (sink, mut events_rx, events_task) = channel(&config, None);
@@ -487,6 +507,10 @@ async fn cancelling_a_pending_tool_rejects_its_result() {
         tools_enabled: true,
         decision_tool: false,
         budget: None,
+        effort: Default::default(),
+        server_tools: None,
+        account_tools_enabled: false,
+        web_search_tool_enabled: false,
     };
     let thinking = cortex_api::domain::models::thinking::ThinkingResult::default();
     let (sink, mut events_rx, events_task) = channel(&config, None);
