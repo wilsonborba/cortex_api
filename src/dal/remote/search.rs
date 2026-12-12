@@ -296,11 +296,16 @@ pub fn rss_xml(body: &str, limit: usize) -> Result<Vec<SearchHit>, SearchFailure
             continue;
         };
         let pub_date = extract_tag_inner(block, "pubDate").unwrap_or_default();
-        let full_title = if pub_date.is_empty() {
-            title
+        let description = extract_tag_inner(block, "description").unwrap_or_default();
+        let mut full_title = if pub_date.is_empty() {
+            title.clone()
         } else {
             format!("{title} ({pub_date})")
         };
+        if !description.is_empty() && !description.eq_ignore_ascii_case(&title) {
+            let desc_short: String = description.chars().take(180).collect();
+            full_title = format!("{full_title} - {desc_short}");
+        }
         hits.push(SearchHit {
             title: full_title,
             url,

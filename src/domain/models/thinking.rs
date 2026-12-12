@@ -91,6 +91,35 @@ impl TokenBudget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCapabilities {
+    pub tools_enabled: bool,
+    pub decision_tool: bool,
+    pub account_tools_enabled: bool,
+    pub web_search_tool_enabled: bool,
+    pub needs_web: bool,
+}
+
+impl TurnCapabilities {
+    pub const fn for_turn(tools_enabled: bool, decision_tool: bool, needs_web: bool) -> Self {
+        Self {
+            tools_enabled,
+            decision_tool,
+            account_tools_enabled: tools_enabled,
+            web_search_tool_enabled: tools_enabled && needs_web,
+            needs_web,
+        }
+    }
+
+    pub const fn tool_schema_options(self) -> crate::domain::models::tools::ToolSchemaOptions {
+        crate::domain::models::tools::ToolSchemaOptions {
+            decisions: self.decision_tool,
+            account_tools: self.account_tools_enabled,
+            web_search: self.web_search_tool_enabled,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ThinkingInput<'a> {
     pub model: &'a OutputModel,
@@ -106,6 +135,16 @@ pub struct ThinkingInput<'a> {
     pub server_tools: Option<std::sync::Arc<dyn crate::domain::models::tools::ServerToolExecutor>>,
     pub account_tools_enabled: bool,
     pub web_search_tool_enabled: bool,
+}
+
+impl<'a> ThinkingInput<'a> {
+    pub fn with_capabilities(mut self, caps: TurnCapabilities) -> Self {
+        self.tools_enabled = caps.tools_enabled;
+        self.decision_tool = caps.decision_tool;
+        self.account_tools_enabled = caps.account_tools_enabled;
+        self.web_search_tool_enabled = caps.web_search_tool_enabled;
+        self
+    }
 }
 #[derive(Default)]
 pub struct ThinkingResult {
