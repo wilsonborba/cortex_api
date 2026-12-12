@@ -218,7 +218,90 @@ impl Chats {
     }
 }
 
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct AccountConversationRow {
+    pub session_id: Uuid,
+    pub title: String,
+    pub origin: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub remote_shared: bool,
+    pub message_count: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct AccountFileRow {
+    pub file_id: String,
+    pub memory_id: String,
+    pub session_id: Uuid,
+    pub chat_title: String,
+    pub origin: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl Chats {
+    /// List caller-owned top-level conversations across origins cleanly.
+    pub async fn list_account_conversations(
+        &self,
+        user: &str,
+        origin_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AccountConversationRow>, StorageError> {
+        let clamped = limit.clamp(1, 50);
+        Ok(sqlx::query_as(
+            "SELECT c.session_id,
+                    c.title,
+                    c.chat_origin::text AS origin,
+                    c.updated_at,
+                    (c.remote_shared_at IS NOT NULL) AS remote_shared,
+                    (SELECT COUNT(*) FROM chat_inputs i WHERE i.session_id = c.session_id) AS message_count
+             FROM chats c
+             WHERE c.user_id = $1
+               AND c.is_agent_child = false
+               AND (
+                   $2::text IS NULL
+                   OR $2 = 'all'
+                   OR c.chat_origin::text = $2
+                   OR ($2 = 'android' AND c.remote_shared_at IS NOT NULL)
+               )
+             ORDER BY c.is_pinned DESC, c.updated_at DESC, c.session_id DESC
+             LIMIT $3",
+        )
+        .bind(user)
+        .bind(origin_filter)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// List caller-owned attached and stored files across chats cleanly.
+    pub async fn list_account_files(
+        &self,
+        user: &str,
+        limit: i64,
+    ) -> Result<Vec<AccountFileRow>, StorageError> {
+        let clamped = limit.clamp(1, 50);
+        Ok(sqlx::query_as(
+            "SELECT f.file_id,
+                    f.memory_id,
+                    c.session_id,
+                    c.title AS chat_title,
+                    c.chat_origin::text AS origin,
+                    MAX(i.created_at) AS created_at
+             FROM chat_input_files f
+             JOIN chat_inputs i USING (input_id)
+             JOIN chats c USING (session_id)
+             WHERE c.user_id = $1
+               AND c.is_agent_child = false
+             GROUP BY f.file_id, f.memory_id, c.session_id, c.title, c.chat_origin
+             ORDER BY MAX(i.created_at) DESC, f.file_id DESC
+             LIMIT $2",
+        )
+        .bind(user)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// The app comes from the owned chat, not from a caller override.
     pub async fn owned_chat(
         &self,
