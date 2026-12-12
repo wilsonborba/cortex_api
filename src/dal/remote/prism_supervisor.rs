@@ -594,6 +594,7 @@ mod tests {
         CallInput {
             role: "answer".into(),
             system: "Be accurate, concise, and follow the requested language and format.".into(),
+            conversation_history: vec![],
             prompt: prompt.into(),
             images,
             temperature: 0.0,
@@ -602,6 +603,7 @@ mod tests {
             prefix,
             allow_tools,
             allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         }
     }
@@ -649,6 +651,10 @@ mod tests {
             tools_enabled: false,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (events, receiver, event_task) = crate::domain::services::events::channel(config, None);
         let (cancel_tx, cancel) = watch::channel(false);
@@ -696,6 +702,10 @@ mod tests {
             tools_enabled: true,
             decision_tool: false,
             budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
         };
         let (events, receiver, event_task) = crate::domain::services::events::channel(config, None);
         let (tool_tx, mut tool_results) = mpsc::unbounded_channel();

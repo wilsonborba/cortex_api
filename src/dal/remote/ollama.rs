@@ -72,6 +72,7 @@ struct Collected {
     probabilities: bool,
     option_rejected: bool,
     tool_request: Option<crate::domain::models::tools::ToolRequest>,
+    recoverable_tool_error: bool,
 }
 impl Ollama {
     pub fn new(config: Config, queue: Scheduler) -> Self {
@@ -304,9 +305,10 @@ impl Ollama {
                     );
                 }
                 let mut selected = None;
+                let mut first_validation_error = None;
                 for call in message.tool_calls {
                     let name = call.function.name;
-                    match crate::domain::models::tools::ToolRequest::from_provider(
+                    match crate::domain::models::tools::ToolRequest::from_provider_value_detailed(
                         &name,
                         call.function.arguments,
                     ) {
@@ -314,12 +316,26 @@ impl Ollama {
                             selected = Some(req);
                             break;
                         }
-                        Err(_) => {
-                            tracing::warn!(tool_name = %name, "ignoring invalid tool call from ollama");
+                        Err(val_err) => {
+                            tracing::warn!(
+                                tool_name = %name,
+                                issue = %val_err.issue,
+                                "ignoring invalid tool call from ollama"
+                            );
+                            if first_validation_error.is_none() {
+                                first_validation_error = Some(val_err);
+                            }
                         }
                     }
                 }
-                collected.tool_request = Some(selected.ok_or(DriverError::InvalidInput)?);
+                if let Some(req) = selected {
+                    collected.tool_request = Some(req);
+                } else {
+                    if let Some(val_err) = first_validation_error {
+                        let _ = events.send(DriverEvent::ToolValidationError(val_err));
+                    }
+                    collected.recoverable_tool_error = true;
+                }
             }
             Some(message.content)
         } else {
@@ -380,12 +396,16 @@ impl Ollama {
         let (path, mut body) = match &input.prefix {
             Some(prefix) => (
                 "/api/generate",
-                json!({"model":model,"prompt":chatml(&input.system,&input.prompt,prefix),"raw":true,"stream":true,"keep_alive":self.config.ollama_keep_alive,"options":options}),
+                json!({"model":model,"prompt":chatml(&input.system,&input.conversation_history,&input.prompt,prefix),"raw":true,"stream":true,"keep_alive":self.config.ollama_keep_alive,"options":options}),
             ),
             None => {
                 let mut messages = vec![];
                 if !input.system.is_empty() {
                     messages.push(json!({"role":"system","content":input.system}));
+                }
+                for exchange in &input.conversation_history {
+                    messages.push(json!({"role":"user","content":exchange.input}));
+                    messages.push(json!({"role":"assistant","content":exchange.output}));
                 }
                 messages.push(json!({"role":"user","content":input.prompt,"images":input.images}));
                 for exchange in &input.tool_history {
@@ -404,8 +424,9 @@ impl Ollama {
         {
             // Tool-call argument objects are provider-complete, never streamed fragments.
             body["stream"] = json!(false);
-            body["tools"] =
-                crate::domain::models::tools::provider_definitions(input.allow_decisions);
+            let mut schema_opts = input.tool_schema_options;
+            schema_opts.decisions = input.allow_decisions;
+            body["tools"] = crate::domain::models::tools::provider_definitions_with_options(schema_opts);
             body["parallel_tool_calls"] = json!(false);
             collected.probabilities = false;
         }
@@ -497,10 +518,21 @@ impl Ollama {
 }
 /// ChatML prompt that ends inside the assistant turn, so the model continues
 /// `prefix`. The configured Qwen text and vision models use ChatML.
-fn chatml(system: &str, prompt: &str, prefix: &str) -> String {
+fn chatml(
+    system: &str,
+    conversation_history: &[crate::domain::models::context::Exchange],
+    prompt: &str,
+    prefix: &str,
+) -> String {
     let mut text = String::new();
     if !system.is_empty() {
         text.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+    }
+    for exchange in conversation_history {
+        text.push_str(&format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}<|im_end|>\n",
+            exchange.input, exchange.output
+        ));
     }
     text.push_str(&format!(
         "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{prefix}"
@@ -578,12 +610,46 @@ impl ModelDriver for Ollama {
                 probabilities: true,
                 option_rejected: false,
                 tool_request: None,
+                recoverable_tool_error: false,
             };
-            let result = tokio::select! {biased;_=cancelled(&mut cancel)=>Err(DriverError::Cancelled),result=async{if let Some(permit)=&permit{load_ms=self.prepare(permit,model,input.context_tokens,&events).await?;}self.generate(&base,model,&input,&events,&mut collected,start).await}=>result};
+            let mut result = tokio::select! {biased;_=cancelled(&mut cancel)=>Err(DriverError::Cancelled),result=async{if let Some(permit)=&permit{load_ms=self.prepare(permit,model,input.context_tokens,&events).await?;}self.generate(&base,model,&input,&events,&mut collected,start).await}=>result};
+            if result.is_ok()
+                && collected.tool_request.is_none()
+                && !collected.recoverable_tool_error
+                && let Some((xml_name, xml_args, cleaned)) =
+                    crate::domain::models::tools::extract_xml_tool_call(&collected.text)
+            {
+                collected.text = cleaned;
+                if !input.allow_tools {
+                    result = Err(DriverError::InvalidInput);
+                } else {
+                    match crate::domain::models::tools::ToolRequest::from_provider_detailed(
+                        &xml_name, &xml_args,
+                    ) {
+                        Ok(req) => collected.tool_request = Some(req),
+                        Err(val_err) => {
+                            let _ = events.send(DriverEvent::ToolValidationError(val_err));
+                            collected.recoverable_tool_error = true;
+                        }
+                    }
+                }
+            }
+            if result.is_ok() && collected.recoverable_tool_error && collected.tool_request.is_none() {
+                result = Err(DriverError::InvalidInput);
+            }
             let finished_at = Utc::now();
             let input_tokens = collected.prompt.unwrap_or_else(|| {
                 if collected.sent {
+                    let history_tokens: u64 = input
+                        .conversation_history
+                        .iter()
+                        .map(|ex| {
+                            self.config.estimate_tokens(&ex.input)
+                                + self.config.estimate_tokens(&ex.output)
+                        })
+                        .sum();
                     self.config.estimate_tokens(&input.system)
+                        + history_tokens
                         + self.config.estimate_tokens(&input.prompt)
                         + self.config.chat_template_token_reserve
                 } else {
@@ -799,6 +865,7 @@ mod tests {
                 CallInput {
                     role: "tool_verify".into(),
                     system: "sys".into(),
+                    conversation_history: vec![],
                     prompt: "check /tmp and ~/.cache".into(),
                     prefix: None,
                     images: vec![],
@@ -807,6 +874,7 @@ mod tests {
                     max_tokens: 512,
                     allow_tools: true,
                     allow_decisions: false,
+                    tool_schema_options: Default::default(),
                     tool_history: vec![],
                 },
                 tx,
@@ -821,6 +889,119 @@ mod tests {
         let req = outcome.tool_request.expect("first valid tool call");
         assert_eq!(req.name, ToolName::RunCommand);
         assert_eq!(req.arguments["argv"][1], "/tmp");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_surfaces_validation_event_and_role_separated_history() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                let (status, body) = if index == 0 {
+                    (
+                        "200 OK",
+                        json!({"models": [{"name": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0", "context_length": 8192}]}),
+                    )
+                } else {
+                    let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                    let parsed: Value = serde_json::from_str(&req[body_start..]).unwrap();
+                    let msgs = parsed["messages"].as_array().unwrap();
+                    assert_eq!(msgs[0]["role"], "system");
+                    assert_eq!(msgs[1]["role"], "user");
+                    assert_eq!(msgs[1]["content"], "Earlier user prompt");
+                    assert_eq!(msgs[2]["role"], "assistant");
+                    assert_eq!(msgs[2]["content"], "Earlier assistant reply");
+                    assert_eq!(msgs[3]["role"], "user");
+                    (
+                        "200 OK",
+                        json!({
+                            "model": "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0",
+                            "done": true,
+                            "prompt_eval_count": 30,
+                            "eval_count": 10,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": {"cwd": "/tmp"}
+                                        }
+                                    }
+                                ]
+                            }
+                        }),
+                    )
+                };
+                let body_bytes = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_bytes.len(),
+                    body_bytes
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = Config {
+            ollama_url: format!("http://{addr}"),
+            ..Config::default()
+        };
+        let queue = Scheduler::new(Arc::new(EmptyLedger));
+        let driver = Ollama::new(config.clone(), queue);
+        let output = OutputModel::for_profile(
+            &Caller {
+                app_id: "test".into(),
+                user_id: Some("user".into()),
+                is_admin: false,
+            },
+            uuid::Uuid::now_v7(),
+            ModelProfile::CortexT0,
+            false,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let outcome = driver
+            .call(
+                &output,
+                CallInput {
+                    role: "answer".into(),
+                    system: "sys".into(),
+                    conversation_history: vec![crate::domain::models::context::Exchange {
+                        input: "Earlier user prompt".into(),
+                        output: "Earlier assistant reply".into(),
+                    }],
+                    prompt: "Run command".into(),
+                    prefix: None,
+                    images: vec![],
+                    temperature: 0.2,
+                    context_tokens: 8192,
+                    max_tokens: 512,
+                    allow_tools: true,
+                    allow_decisions: false,
+                    tool_schema_options: Default::default(),
+                    tool_history: vec![],
+                },
+                tx,
+                cancel_rx,
+            )
+            .await
+            .expect("returns recoverable CallOutcome instead of Err(InvalidInput)");
+        assert_eq!(outcome.error, Some(DriverError::InvalidInput));
+        assert!(outcome.tool_request.is_none());
+        let mut saw_validation = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let DriverEvent::ToolValidationError(err) = ev {
+                assert_eq!(err.tool_name, "run_command");
+                assert!(err.issue.contains("argv"));
+                saw_validation = true;
+            }
+        }
+        assert!(saw_validation);
         server.await.unwrap();
     }
 }

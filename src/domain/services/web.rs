@@ -720,6 +720,21 @@ impl FastWeb {
         )
         .await;
         output.evidence = ledger.all_items().to_vec();
+        if output.texts.is_empty() && !output.evidence.is_empty() {
+            let summary_lines: Vec<String> = output
+                .evidence
+                .iter()
+                .take(8)
+                .map(|item| format!("- {} ({})", item.title, item.canonical_url))
+                .collect();
+            if !summary_lines.is_empty() {
+                output.texts.push(ContextText {
+                    label: "Web search headlines".into(),
+                    source: Some("web-search-hits".into()),
+                    text: summary_lines.join("\n"),
+                });
+            }
+        }
         output
     }
 }

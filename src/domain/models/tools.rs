@@ -9,6 +9,22 @@ const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_VIEW_FILE_LINES: u32 = 500;
 pub const MAX_RESULT_BYTES: usize = 32 * 1024;
 
+/// Server-executed read/discovery tools that run directly on behalf of the
+/// authenticated caller without leaving the server or waiting on CLI input.
+pub trait ServerToolExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        request: &'a ToolRequest,
+    ) -> crate::domain::models::usage::Pending<'a, Result<String, String>>;
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSchemaOptions {
+    pub decisions: bool,
+    pub account_tools: bool,
+    pub web_search: bool,
+}
+
 /// Provider-neutral tool schemas shared by every model adapter. The decision
 /// tool is offered only to clients that negotiated tool protocol mapped-v3.
 /// Tokens of the tool schemas sent with an answer call. They are a fixed
@@ -17,11 +33,25 @@ pub fn provider_definition_tokens(config: &crate::core::config::Config, decision
     config.estimate_fixed_tokens(&provider_definitions(decisions).to_string())
 }
 
+pub fn provider_definition_tokens_with_options(
+    config: &crate::core::config::Config,
+    opts: ToolSchemaOptions,
+) -> u64 {
+    config.estimate_fixed_tokens(&provider_definitions_with_options(opts).to_string())
+}
+
 pub fn compact_provider_definition_tokens(
     config: &crate::core::config::Config,
     decisions: bool,
 ) -> u64 {
     config.estimate_fixed_tokens(&compact_provider_definitions(decisions).to_string())
+}
+
+pub fn compact_provider_definition_tokens_with_options(
+    config: &crate::core::config::Config,
+    opts: ToolSchemaOptions,
+) -> u64 {
+    config.estimate_fixed_tokens(&compact_provider_definitions_with_options(opts).to_string())
 }
 
 /// Tokens an answer call adds to an assembled context: the final instruction
@@ -32,12 +62,28 @@ pub fn answer_call_tokens(
     tools: bool,
     decisions: bool,
 ) -> u64 {
+    answer_call_tokens_with_options(
+        config,
+        tools,
+        ToolSchemaOptions {
+            decisions,
+            account_tools: false,
+            web_search: false,
+        },
+    )
+}
+
+pub fn answer_call_tokens_with_options(
+    config: &crate::core::config::Config,
+    tools: bool,
+    opts: ToolSchemaOptions,
+) -> u64 {
     let instruction =
         config.estimate_fixed_tokens(&format!("\n{}", config.thinking_final_instruction));
     let tools = if tools {
         config
             .estimate_fixed_tokens(&format!("\n{}", config.tool_instruction))
-            .saturating_add(provider_definition_tokens(config, decisions))
+            .saturating_add(provider_definition_tokens_with_options(config, opts))
     } else {
         0
     };
@@ -45,6 +91,14 @@ pub fn answer_call_tokens(
 }
 
 pub fn provider_definitions(decisions: bool) -> Value {
+    provider_definitions_with_options(ToolSchemaOptions {
+        decisions,
+        account_tools: false,
+        web_search: false,
+    })
+}
+
+pub fn provider_definitions_with_options(opts: ToolSchemaOptions) -> Value {
     let mut definitions = serde_json::json!([
         {"type":"function","function":{"name":"invoke_subagent","description":"Delegate a bounded task to a mapped child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"view_file","description":"Read a bounded section of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
@@ -54,8 +108,18 @@ pub fn provider_definitions(decisions: bool) -> Value {
         {"type":"function","function":{"name":"process_status","description":"Check PID and recent output of a background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"process_stop","description":"Stop a running background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}}
     ]);
-    if decisions && let Some(list) = definitions.as_array_mut() {
-        list.push(decision_definition());
+    if let Some(list) = definitions.as_array_mut() {
+        if opts.account_tools {
+            list.push(serde_json::json!({"type":"function","function":{"name":"list_account_conversations","description":"List conversations owned by the current user across CLI, Web, and Android.","parameters":{"type":"object","properties":{"origin":{"type":"string","enum":["all","cli","web","android"]},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}}));
+            list.push(serde_json::json!({"type":"function","function":{"name":"list_account_files","description":"List stored and attached files owned by the current user across chats.","parameters":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}}));
+            list.push(serde_json::json!({"type":"function","function":{"name":"search_memory","description":"Search the current user's Hippocampus memory records honoring scope (local or global).","parameters":{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string","enum":["auto","local","global"]},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}}}));
+        }
+        if opts.web_search {
+            list.push(serde_json::json!({"type":"function","function":{"name":"web_search","description":"Search public web sources and return verified titles, URLs, and snippets.","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["query"],"additionalProperties":false}}}));
+        }
+        if opts.decisions {
+            list.push(decision_definition());
+        }
     }
     definitions
 }
@@ -63,6 +127,14 @@ pub fn provider_definitions(decisions: bool) -> Value {
 /// Track R compact tool schemas for limited-context models (e.g. 8K Bonsai).
 /// Preserves every parameter type, constraint, and required field while trimming prose.
 pub fn compact_provider_definitions(decisions: bool) -> Value {
+    compact_provider_definitions_with_options(ToolSchemaOptions {
+        decisions,
+        account_tools: false,
+        web_search: false,
+    })
+}
+
+pub fn compact_provider_definitions_with_options(opts: ToolSchemaOptions) -> Value {
     let mut definitions = serde_json::json!([
         {"type":"function","function":{"name":"invoke_subagent","description":"Delegate bounded task to child agent.","parameters":{"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string"},"context":{"type":"string"}},"required":["role","task"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"view_file","description":"Read lines of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
@@ -72,8 +144,18 @@ pub fn compact_provider_definitions(decisions: bool) -> Value {
         {"type":"function","function":{"name":"process_status","description":"Check PID and output of a background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"process_stop","description":"Stop a background process by process_id.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}}
     ]);
-    if decisions && let Some(list) = definitions.as_array_mut() {
-        list.push(serde_json::json!({"type":"function","function":{"name":"request_decision","description":"Ask user to choose when ambiguous.","parameters":{"type":"object","properties":{"question":{"type":"string","maxLength":300},"recommended":{"type":"string","maxLength":200},"recommended_reason":{"type":"string","maxLength":300},"alternative":{"type":"string","maxLength":200}},"required":["question","recommended","recommended_reason","alternative"],"additionalProperties":false}}}));
+    if let Some(list) = definitions.as_array_mut() {
+        if opts.account_tools {
+            list.push(serde_json::json!({"type":"function","function":{"name":"list_account_conversations","description":"List user's conversations.","parameters":{"type":"object","properties":{"origin":{"type":"string","enum":["all","cli","web","android"]},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}}));
+            list.push(serde_json::json!({"type":"function","function":{"name":"list_account_files","description":"List user's stored/attached files.","parameters":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}}));
+            list.push(serde_json::json!({"type":"function","function":{"name":"search_memory","description":"Search user's Hippocampus memories.","parameters":{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string","enum":["auto","local","global"]},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}}}));
+        }
+        if opts.web_search {
+            list.push(serde_json::json!({"type":"function","function":{"name":"web_search","description":"Search public web sources.","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["query"],"additionalProperties":false}}}));
+        }
+        if opts.decisions {
+            list.push(serde_json::json!({"type":"function","function":{"name":"request_decision","description":"Ask user to choose when ambiguous.","parameters":{"type":"object","properties":{"question":{"type":"string","maxLength":300},"recommended":{"type":"string","maxLength":200},"recommended_reason":{"type":"string","maxLength":300},"alternative":{"type":"string","maxLength":200}},"required":["question","recommended","recommended_reason","alternative"],"additionalProperties":false}}}));
+        }
     }
     definitions
 }
@@ -101,6 +183,10 @@ pub enum ToolName {
     RunCommand,
     ProcessStatus,
     ProcessStop,
+    ListAccountConversations,
+    ListAccountFiles,
+    SearchMemory,
+    WebSearch,
     RequestDecision,
 }
 
@@ -114,8 +200,22 @@ impl ToolName {
             Self::RunCommand => "run_command",
             Self::ProcessStatus => "process_status",
             Self::ProcessStop => "process_stop",
+            Self::ListAccountConversations => "list_account_conversations",
+            Self::ListAccountFiles => "list_account_files",
+            Self::SearchMemory => "search_memory",
+            Self::WebSearch => "web_search",
             Self::RequestDecision => "request_decision",
         }
+    }
+
+    pub const fn is_server_executed(self) -> bool {
+        matches!(
+            self,
+            Self::ListAccountConversations
+                | Self::ListAccountFiles
+                | Self::SearchMemory
+                | Self::WebSearch
+        )
     }
 }
 
@@ -225,6 +325,36 @@ struct ProcessControlArgs {
     #[serde(default)]
     pid: Option<u64>,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ListAccountConversationsArgs {
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    limit: Option<u8>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ListAccountFilesArgs {
+    #[serde(default)]
+    limit: Option<u8>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SearchMemoryArgs {
+    query: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    limit: Option<u8>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WebSearchArgs {
+    query: String,
+    #[serde(default)]
+    limit: Option<u8>,
+}
 
 fn bounded_string(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.contains('\0')
@@ -246,8 +376,12 @@ fn tool_repair_hint(name: &str) -> &'static str {
         "run_command" => "Provide {\"cwd\": \"...\", \"argv\": [\"cmd\", \"arg1\"], optional \"background\": true, optional \"wait_ms\": 1000, optional \"reason\": \"...\"}.",
         "process_status" => "Provide {\"process_id\": \"...\"}.",
         "process_stop" => "Provide {\"process_id\": \"...\"}.",
+        "list_account_conversations" => "Provide optional {\"origin\": \"all\"|\"cli\"|\"web\"|\"android\", \"limit\": 20}.",
+        "list_account_files" => "Provide optional {\"limit\": 20}.",
+        "search_memory" => "Provide {\"query\": \"...\", optional \"scope\": \"auto\"|\"local\"|\"global\", \"limit\": 10}.",
+        "web_search" => "Provide {\"query\": \"...\", optional \"limit\": 5}.",
         "request_decision" => "Provide {\"question\": \"...\", \"recommended\": \"...\", \"recommended_reason\": \"...\", \"alternative\": \"...\"}.",
-        _ => "Use one of: view_file, grep_search, replace_file_content, run_command, process_status, process_stop, invoke_subagent.",
+        _ => "Use a declared tool name from the tool schemas.",
     }
 }
 
@@ -438,6 +572,73 @@ impl ToolRequest {
                 };
                 (tool, serde_json::json!({"process_id": id}))
             }
+            "list_account_conversations" => {
+                let args: ListAccountConversationsArgs =
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
+                let origin = args
+                    .origin
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "all".to_owned());
+                if !matches!(origin.as_str(), "all" | "cli" | "web" | "android") {
+                    return Err(err("origin must be one of all, cli, web, android".into()));
+                }
+                let limit = args.limit.unwrap_or(20);
+                if limit == 0 || limit > 50 {
+                    return Err(err("limit must be between 1 and 50".into()));
+                }
+                (
+                    ToolName::ListAccountConversations,
+                    serde_json::json!({"origin": origin, "limit": limit}),
+                )
+            }
+            "list_account_files" => {
+                let args: ListAccountFilesArgs =
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
+                let limit = args.limit.unwrap_or(20);
+                if limit == 0 || limit > 50 {
+                    return Err(err("limit must be between 1 and 50".into()));
+                }
+                (ToolName::ListAccountFiles, serde_json::json!({"limit": limit}))
+            }
+            "search_memory" => {
+                let args: SearchMemoryArgs =
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
+                if !bounded_string(&args.query, 512) {
+                    return Err(err("'query' must be non-empty <= 512 bytes".into()));
+                }
+                let scope = args
+                    .scope
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "auto".to_owned());
+                if !matches!(scope.as_str(), "auto" | "local" | "global") {
+                    return Err(err("scope must be auto, local, or global".into()));
+                }
+                let limit = args.limit.unwrap_or(8);
+                if limit == 0 || limit > 20 {
+                    return Err(err("limit must be between 1 and 20".into()));
+                }
+                (
+                    ToolName::SearchMemory,
+                    serde_json::json!({"query": args.query.trim(), "scope": scope, "limit": limit}),
+                )
+            }
+            "web_search" => {
+                let args: WebSearchArgs =
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
+                if !bounded_string(&args.query, 512) {
+                    return Err(err("'query' must be non-empty <= 512 bytes".into()));
+                }
+                let limit = args.limit.unwrap_or(5);
+                if limit == 0 || limit > 10 {
+                    return Err(err("limit must be between 1 and 10".into()));
+                }
+                (
+                    ToolName::WebSearch,
+                    serde_json::json!({"query": args.query.trim(), "limit": limit}),
+                )
+            }
             "request_decision" => {
                 let args: DecisionArgs =
                     serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
@@ -531,7 +732,148 @@ pub struct ParsedCommandOutput {
     pub outcome_kind: CommandOutcomeKind,
 }
 
-fn parse_exit_and_streams(output: &str) -> (Option<i32>, String, String) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommandStreams {
+    pub exit_code: Option<i32>,
+    pub status: Option<String>,
+    pub outcome_kind: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub pid: Option<i64>,
+    pub process_id: Option<String>,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub port: Option<u16>,
+}
+
+pub fn parse_command_streams(output: &str) -> ParsedCommandStreams {
+    let trimmed = output.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+        && (obj.contains_key("exit_code")
+            || obj.contains_key("status")
+            || obj.contains_key("outcome_kind")
+            || obj.contains_key("stdout")
+            || obj.contains_key("stderr")
+            || obj.contains_key("pid"))
+    {
+        let exit_code = obj
+            .get("exit_code")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .and_then(|v| i32::try_from(v).ok());
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let outcome_kind = obj
+            .get("outcome_kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let stdout = obj
+            .get("stdout")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let stderr = obj
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let pid = obj
+            .get("pid")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let process_id = obj
+            .get("process_id")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| pid.filter(|&p| p > 0).map(|p| p.to_string()));
+        let command = obj
+            .get("command")
+            .and_then(|v| {
+                v.as_str().map(str::to_owned).or_else(|| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+            })
+            .filter(|s| !s.trim().is_empty());
+        let cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let port = obj
+            .get("port")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .and_then(|v| u16::try_from(v).ok());
+        return ParsedCommandStreams {
+            exit_code,
+            status,
+            outcome_kind,
+            stdout,
+            stderr,
+            pid,
+            process_id,
+            command,
+            cwd,
+            port,
+        };
+    }
+    let (exit_code, stdout, stderr) = parse_exit_and_streams_legacy(output);
+    let pid = stdout
+        .lines()
+        .chain(stderr.lines())
+        .chain(output.lines())
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("pid:")
+                .or_else(|| trimmed.strip_prefix("pid="))
+                .and_then(|rest| rest.trim().split_whitespace().next())
+                .and_then(|tok| tok.parse::<i64>().ok())
+        });
+    ParsedCommandStreams {
+        exit_code,
+        status: None,
+        outcome_kind: None,
+        stdout,
+        stderr,
+        pid,
+        process_id: pid.filter(|&p| p > 0).map(|p| p.to_string()),
+        command: None,
+        cwd: None,
+        port: None,
+    }
+}
+
+pub fn summarize_failure_detail(output: &str) -> Option<String> {
+    let streams = parse_command_streams(output);
+    let source = if !streams.stderr.trim().is_empty() {
+        streams.stderr
+    } else if !streams.stdout.trim().is_empty() {
+        streams.stdout
+    } else {
+        output.to_owned()
+    };
+    let line = source
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .map(str::to_owned)?;
+    let mut end = line.len().min(120);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(line[..end].to_owned())
+}
+
+fn parse_exit_and_streams_legacy(output: &str) -> (Option<i32>, String, String) {
     let mut exit_code = None;
     let mut body = output;
     for prefix in ["exit code: ", "exit_code: "] {
@@ -593,7 +935,10 @@ fn is_no_match_probe_program(request: &ToolRequest) -> bool {
 /// Structured classification of tool and command outputs, separating exit-1 probe
 /// `NoMatches` and active background `ProcessRunning` receipts from real errors.
 pub fn classify_command_output(request: &ToolRequest, output: &str) -> ParsedCommandOutput {
-    let (exit_code, stdout, stderr) = parse_exit_and_streams(output);
+    let streams = parse_command_streams(output);
+    let exit_code = streams.exit_code;
+    let stdout = streams.stdout;
+    let stderr = streams.stderr;
     let trimmed = output.trim();
     if trimmed.starts_with("Not executed:")
         || trimmed.starts_with("Error:")
@@ -630,17 +975,23 @@ pub fn classify_command_output(request: &ToolRequest, output: &str) -> ParsedCom
         };
     }
 
+    let explicit_failed = streams.outcome_kind.as_deref() == Some("failed")
+        || (streams.status.as_deref() == Some("exited") && exit_code.is_none_or(|c| c != 0))
+        || exit_code.is_some_and(|c| c != 0);
+
     let combined_lower = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
     let background_req = request
         .arguments
         .get("background")
         .and_then(Value::as_bool)
         == Some(true);
-    if exit_code.is_none_or(|c| c == 0)
-        && (combined_lower.contains("status: running")
+    if !explicit_failed
+        && (streams.status.as_deref() == Some("running")
+            || streams.outcome_kind.as_deref() == Some("process_running")
+            || combined_lower.contains("status: running")
             || combined_lower.contains("status=running")
             || combined_lower.starts_with("background process started")
-            || (background_req && combined_lower.contains("pid")))
+            || (background_req && (streams.pid.is_some() || combined_lower.contains("pid"))))
     {
         return ParsedCommandOutput {
             exit_code,
@@ -659,9 +1010,11 @@ pub fn classify_command_output(request: &ToolRequest, output: &str) -> ParsedCom
                 outcome_kind: CommandOutcomeKind::Success,
             };
         }
-        if code == 1 && stderr.trim().is_empty() && is_no_match_probe_program(request) {
+        if (code == 1 && stderr.trim().is_empty() && is_no_match_probe_program(request))
+            || streams.outcome_kind.as_deref() == Some("no_matches")
+        {
             return ParsedCommandOutput {
-                exit_code: Some(1),
+                exit_code: Some(code),
                 stdout,
                 stderr,
                 outcome_kind: CommandOutcomeKind::NoMatches,
@@ -697,6 +1050,15 @@ pub fn classify_command_output(request: &ToolRequest, output: &str) -> ParsedCom
             stdout,
             stderr,
             outcome_kind: kind,
+        };
+    }
+
+    if explicit_failed {
+        return ParsedCommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            outcome_kind: CommandOutcomeKind::Failed,
         };
     }
 
@@ -1046,5 +1408,39 @@ mod harness_tool_tests {
         assert_eq!(st.arguments["process_id"], "43210");
         let stop = ToolRequest::from_provider("process_stop", serde_json::json!({"process_id": "43210"})).unwrap();
         assert_eq!(stop.name, ToolName::ProcessStop);
+
+        let failed_json = serde_json::json!({
+            "exit_code": 1,
+            "status": "exited",
+            "outcome_kind": "failed",
+            "pid": 54321,
+            "stdout": "",
+            "stderr": "OSError: [Errno 48] Address already in use",
+            "command": "python3 -m http.server 8000",
+            "cwd": "/tmp",
+            "port": 8000
+        })
+        .to_string();
+        let failed_parsed = classify_command_output(&bg, &failed_json);
+        assert_eq!(failed_parsed.outcome_kind, CommandOutcomeKind::Failed);
+        assert_eq!(failed_parsed.exit_code, Some(1));
+        assert!(failed_parsed.outcome_kind.counts_as_failure());
+        assert!(failed_parsed.stderr.contains("Address already in use"));
+
+        let running_json = serde_json::json!({
+            "exit_code": null,
+            "status": "running",
+            "outcome_kind": "process_running",
+            "pid": 54322,
+            "stdout": "Serving HTTP on 0.0.0.0 port 8000",
+            "stderr": "",
+            "command": "python3 -m http.server 8000",
+            "cwd": "/tmp",
+            "port": 8000
+        })
+        .to_string();
+        let running_parsed = classify_command_output(&bg, &running_json);
+        assert_eq!(running_parsed.outcome_kind, CommandOutcomeKind::ProcessRunning);
+        assert!(!running_parsed.outcome_kind.counts_as_failure());
     }
 }

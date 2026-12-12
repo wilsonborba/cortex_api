@@ -194,12 +194,12 @@ pub fn resolve_turn_settings(
     let (memory_scope, explicit_global_memory) = match req_memory_scope {
         Some(scope) => (scope, scope == MemoryScope::Global),
         None if legacy_use_memory => (MemoryScope::Global, true),
-        None => (
-            chat_memory_scope_override
+        None => {
+            let resolved = chat_memory_scope_override
                 .and_then(MemoryScope::parse)
-                .unwrap_or_else(|| defaults.scope()),
-            false,
-        ),
+                .unwrap_or_else(|| defaults.scope());
+            (resolved, resolved == MemoryScope::Global)
+        }
     };
     let thinking = req_thinking
         .or(chat_thinking_override)
