@@ -2782,8 +2782,11 @@ impl Thinking {
                     accumulate_usage(&mut accumulated_usage, outcome.usage);
                     continue;
                 }
+                let boundary = verification_boundary.unwrap();
+                let only_server_reads = !exchanges.is_empty()
+                    && exchanges.iter().all(|e| e.request.name.is_server_executed());
                 let independently_observed =
-                    independent_observation_completed(&exchanges, verification_boundary.unwrap());
+                    only_server_reads || independent_observation_completed(&exchanges, boundary);
                 tool_control.mark_evidence_verification_handled();
                 events.send(NativeEvent::Step(StepProgress::new(
                     StageName::Answer,
@@ -6552,5 +6555,101 @@ mod child_budget_tests {
             client_calls, 3,
             "initial verification read, edit, and post-edit verification readback ran on client while search_memory ran on server"
         );
+    }
+
+    #[tokio::test]
+    async fn server_executed_read_tools_verify_without_local_bin_phase() {
+        use crate::domain::models::settings::EffortTier;
+        use crate::domain::models::tools::{ServerToolExecutor, ToolName, ToolRequest};
+
+        struct LocalMockServerExecutor;
+        impl ServerToolExecutor for LocalMockServerExecutor {
+            fn execute<'a>(
+                &'a self,
+                request: &'a ToolRequest,
+            ) -> crate::domain::models::usage::Pending<'a, Result<String, String>> {
+                Box::pin(async move {
+                    match request.name {
+                        ToolName::ListAccountConversations => Ok("project-zephyr".into()),
+                        _ => Err("unsupported".into()),
+                    }
+                })
+            }
+        }
+
+        let mut list_req = outcome(true, 12, 8);
+        list_req.tool_request = Some(
+            ToolRequest::from_provider("list_account_conversations", serde_json::json!({"limit": 10}))
+                .unwrap(),
+        );
+        let mut draft1 = outcome(true, 16, 8);
+        draft1.text = "You have one other conversation: project-zephyr.".into();
+        let mut draft2 = outcome(true, 16, 8);
+        draft2.text = "You have one other conversation: project-zephyr.".into();
+        let mut pass_verdict = outcome(true, 10, 4);
+        pass_verdict.text = "PASS".into();
+
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([list_req, draft1, draft2, pass_verdict])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver);
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::Bonsai25Uncensored,
+            false,
+        );
+        let context = AssembledContext {
+            question: "which other conversation i have?".into(),
+            system: "Sys".into(),
+            prompt: "Question: which other conversation i have?".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: Some(Arc::new(TokenBudget::new(32768))),
+            effort: EffortTier::High,
+            server_tools: Some(Arc::new(LocalMockServerExecutor)),
+            account_tools_enabled: true,
+            web_search_tool_enabled: false,
+        };
+        let (events, _rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx);
+        control.set_evidence_verification_required(true);
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let answer = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        drop(events);
+        let _ = forwarder.await;
+        assert!(answer.text.contains("project-zephyr"));
+        assert!(!answer.text.contains("could not independently verify"));
     }
 }
