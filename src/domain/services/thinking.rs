@@ -216,6 +216,404 @@ fn detect_zero_tool_defection(
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FailureClass {
+    PortInUse(Option<u16>),
+    OutsideWorkspace,
+    PermissionDenied,
+    MissingPath(Option<String>),
+    MissingCommand(Option<String>),
+}
+
+fn extract_port_from_text(text: &str) -> Option<u16> {
+    static PORT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PORT_RE.get_or_init(|| {
+        regex::Regex::new(r"(?:--port[=\s]+|:\s*|port\s+)(\d{2,5})\b")
+            .expect("valid port regex")
+    });
+    for caps in re.captures_iter(text) {
+        if let Some(m) = caps.get(1)
+            && let Ok(port) = m.as_str().parse::<u16>()
+            && port >= 1
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
+fn extract_port_from_request(request: &crate::domain::models::tools::ToolRequest) -> Option<u16> {
+    if request.name != crate::domain::models::tools::ToolName::RunCommand {
+        return None;
+    }
+    let argv = request.arguments.get("argv")?.as_array()?;
+    let parts: Vec<&str> = argv.iter().filter_map(|v| v.as_str()).collect();
+    for (idx, part) in parts.iter().enumerate() {
+        if (*part == "--port" || *part == "-p" || *part == "-b")
+            && let Some(next) = parts.get(idx + 1)
+            && let Ok(port) = next.trim().parse::<u16>()
+        {
+            return Some(port);
+        }
+        if let Some(val) = part.strip_prefix("--port=")
+            && let Ok(port) = val.trim().parse::<u16>()
+        {
+            return Some(port);
+        }
+        if *part == "http.server"
+            && let Some(next) = parts.get(idx + 1)
+            && let Ok(port) = next.trim().parse::<u16>()
+        {
+            return Some(port);
+        }
+        if let Some(port) = extract_port_from_text(part) {
+            return Some(port);
+        }
+    }
+    None
+}
+
+fn extract_failure_class(
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+) -> Option<FailureClass> {
+    use crate::domain::models::tools::{CommandOutcomeKind, ToolName, classify_command_output};
+    if !tool_result_failed_for_request(request, output) {
+        return None;
+    }
+    let parsed = classify_command_output(request, output);
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("address already in use")
+        || lower.contains("errno 48")
+        || lower.contains("errno 98")
+        || lower.contains("eaddrinuse")
+    {
+        let port = extract_port_from_request(request).or_else(|| extract_port_from_text(output));
+        return Some(FailureClass::PortInUse(port));
+    }
+    if lower.contains("outside the workspace")
+        || lower.contains("outside workspace")
+        || lower.contains("not within the workspace")
+        || lower.contains("only files inside the workspace")
+    {
+        return Some(FailureClass::OutsideWorkspace);
+    }
+    if parsed.outcome_kind == CommandOutcomeKind::PermissionDenied
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+    {
+        return Some(FailureClass::PermissionDenied);
+    }
+    if parsed.outcome_kind == CommandOutcomeKind::MissingCommand
+        || lower.contains("command not found")
+    {
+        let prog = command_program_name(request);
+        return Some(FailureClass::MissingCommand(prog));
+    }
+    if lower.contains("no such file or directory")
+        || lower.contains("enoent")
+        || lower.contains("cannot find the path")
+        || lower.contains("does not exist")
+    {
+        let path = request
+            .arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                if request.name == ToolName::RunCommand {
+                    command_program_name(request)
+                } else {
+                    None
+                }
+            });
+        return Some(FailureClass::MissingPath(path));
+    }
+    None
+}
+
+fn semantic_oscillation_block(
+    recent_exchanges: &[ToolExchange],
+    request: &crate::domain::models::tools::ToolRequest,
+) -> Option<String> {
+    use crate::domain::models::tools::ToolName;
+    let mut port_failures: Vec<Option<u16>> = Vec::new();
+    let mut outside_failures = 0usize;
+    let mut permission_failures = 0usize;
+    let mut missing_paths: Vec<Option<String>> = Vec::new();
+    let mut missing_cmds: Vec<Option<String>> = Vec::new();
+
+    for ex in recent_exchanges {
+        match extract_failure_class(&ex.request, &ex.output) {
+            Some(FailureClass::PortInUse(p)) => port_failures.push(p),
+            Some(FailureClass::OutsideWorkspace) => outside_failures += 1,
+            Some(FailureClass::PermissionDenied) => permission_failures += 1,
+            Some(FailureClass::MissingPath(p)) => missing_paths.push(p),
+            Some(FailureClass::MissingCommand(c)) => missing_cmds.push(c),
+            None => {}
+        }
+    }
+
+    if port_failures.len() >= 2 && request.name == ToolName::RunCommand {
+        let prog = command_program_name(request).unwrap_or_default();
+        let is_probe = matches!(prog.as_str(), "lsof" | "ss" | "pgrep" | "netstat" | "fuser" | "ps");
+        if !is_probe {
+            let failed_ports: Vec<u16> = port_failures.iter().flatten().copied().collect();
+            let req_port = extract_port_from_request(request);
+            let same_or_unspecified_port = match (req_port, failed_ports.first()) {
+                (Some(rp), _) if failed_ports.contains(&rp) => true,
+                (Some(_), Some(_)) => false,
+                (None, _) => true,
+                (Some(_), None) => true,
+            };
+            if same_or_unspecified_port {
+                let port_label = failed_ports
+                    .first()
+                    .map_or_else(|| "that port".to_owned(), |p| format!("port {p}"));
+                let alt_port = failed_ports.first().map_or(8001, |p| p.saturating_add(1));
+                return Some(format!(
+                    "Not executed: {port_label} is already in use (Address already in use). Multiple commands already failed on {port_label} in this turn. Inspect listeners with lsof/ss or start the server on an unused port (for example {alt_port} or ephemeral port 0); do not retry {port_label}."
+                ));
+            }
+        }
+    }
+
+    if outside_failures >= 2
+        && matches!(
+            request.name,
+            ToolName::ReplaceFileContent | ToolName::ViewFile
+        )
+    {
+        return Some(
+            "Not executed: paths outside the workspace already failed multiple times in this turn. Use workspace-relative paths or `run_command` inside the requested directory instead of repeating outside-workspace file edits.".to_owned(),
+        );
+    }
+
+    if permission_failures >= 2
+        && matches!(
+            request.name,
+            ToolName::RunCommand | ToolName::ReplaceFileContent
+        )
+    {
+        return Some(
+            "Not executed: repeated permission denied errors occurred in this turn. Write inside a user-writable directory such as /tmp or request explicit user approval before retrying.".to_owned(),
+        );
+    }
+
+    if let Some(target_path) = request.arguments.get("path").and_then(|v| v.as_str()) {
+        let same_missing = missing_paths
+            .iter()
+            .filter(|p| p.as_deref() == Some(target_path))
+            .count();
+        if same_missing >= 2 {
+            return Some(format!(
+                "Not executed: path `{target_path}` did not exist across multiple attempts. Verify the exact path with ls/grep_search before retrying."
+            ));
+        }
+    }
+
+    if request.name == ToolName::RunCommand
+        && let Some(prog) = command_program_name(request)
+    {
+        let same_cmd_missing = missing_cmds
+            .iter()
+            .filter(|c| c.as_deref() == Some(prog.as_str()))
+            .count();
+        if same_cmd_missing >= 2 {
+            return Some(format!(
+                "Not executed: command `{prog}` is not installed on this executor. Use another available tool or installed binary."
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_mutating_run_command(request: &crate::domain::models::tools::ToolRequest) -> bool {
+    let Some(argv) = request.arguments.get("argv").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let parts: Vec<&str> = argv.iter().filter_map(|v| v.as_str()).collect();
+    let prog = parts
+        .first()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    if matches!(
+        prog,
+        "ls" | "pwd" | "cat" | "head" | "tail" | "stat" | "wc" | "du" | "which" | "lsof" | "ss"
+            | "pgrep"
+            | "ps"
+            | "grep"
+            | "rg"
+            | "find"
+    ) {
+        return false;
+    }
+    if matches!(prog, "python" | "python3")
+        && parts.get(1) == Some(&"-c")
+        && let Some(code) = parts.get(2)
+    {
+        let lower = code.to_ascii_lowercase();
+        let writes = lower.contains("open(")
+            || lower.contains("write")
+            || lower.contains("mkdir")
+            || lower.contains("path(")
+            || lower.contains("server")
+            || lower.contains("http");
+        return writes;
+    }
+    true
+}
+
+fn detect_ungrounded_execution_claims(text: &str, exchanges: &[ToolExchange]) -> Option<String> {
+    use crate::domain::models::tools::{
+        CommandOutcomeKind, ToolName, classify_command_output, parse_command_streams,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    let mut observed_pids: Vec<u64> = Vec::new();
+    let mut has_running_process = false;
+    let mut has_file_mutation = false;
+
+    static NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let num_re = NUM_RE.get_or_init(|| regex::Regex::new(r"\b(\d{2,7})\b").expect("num regex"));
+
+    for ex in exchanges {
+        let parsed = classify_command_output(&ex.request, &ex.output);
+        let streams = parse_command_streams(&ex.output);
+        if parsed.outcome_kind == CommandOutcomeKind::ProcessRunning {
+            has_running_process = true;
+            if let Some(pid) = streams.pid
+                && pid > 0
+            {
+                observed_pids.push(pid as u64);
+            }
+        }
+        if ex.request.name == ToolName::ProcessStop && !parsed.outcome_kind.counts_as_failure() {
+            has_running_process = false;
+        }
+        if ex.request.name == ToolName::ProcessStatus
+            && parsed.outcome_kind == CommandOutcomeKind::ProcessRunning
+            && let Some(pid) = streams.pid
+            && pid > 0
+        {
+            observed_pids.push(pid as u64);
+        }
+        if ex.request.name == ToolName::RunCommand && !parsed.outcome_kind.counts_as_failure() {
+            let prog = command_program_name(&ex.request).unwrap_or_default();
+            if matches!(prog.as_str(), "pgrep" | "ps" | "lsof" | "pidof")
+                || ex.request.arguments.get("background").and_then(|v| v.as_bool()) == Some(true)
+            {
+                for cap in num_re.captures_iter(&streams.stdout) {
+                    if let Ok(pid) = cap[1].parse::<u64>() {
+                        observed_pids.push(pid);
+                    }
+                }
+            }
+            if is_mutating_run_command(&ex.request) {
+                has_file_mutation = true;
+            }
+        }
+        if ex.request.name == ToolName::ReplaceFileContent && !parsed.outcome_kind.counts_as_failure()
+        {
+            has_file_mutation = true;
+        }
+    }
+
+    static PID_CITE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pid_cite_re = PID_CITE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:\bpid\b(?:\s*(?:is|was|=|:|\*\*|`))*[\s=*:`]+|\bkill\s+(?:-\d+\s+)?)(\d{2,7})\b",
+        )
+        .expect("pid cite regex")
+    });
+    for caps in pid_cite_re.captures_iter(trimmed) {
+        if let Ok(cited_pid) = caps[1].parse::<u64>()
+            && !observed_pids.contains(&cited_pid)
+        {
+            return Some(format!(
+                "Your draft cites PID {cited_pid}, which was never observed in any completed tool output. Start or inspect the real background process using run_command (background=true) or process_status, or state clearly that no running PID exists."
+            ));
+        }
+    }
+
+    let negated_running = [
+        "not running",
+        "is not running",
+        "failed to start",
+        "could not start",
+        "did not start",
+        "no server is running",
+        "no process is running",
+        "cannot start",
+        "unable to start",
+    ]
+    .iter()
+    .any(|neg| lower.contains(neg));
+    let claims_running = !negated_running
+        && [
+            "server is running",
+            "server is now running",
+            "process is running",
+            "background process started",
+            "is listening on port",
+            "now listening on port",
+            "its pid is",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue));
+    if claims_running && !has_running_process {
+        return Some(
+            "Your draft claims a server or background process is running, but no running process observation exists in completed tool outputs. Start the process via run_command (background=true) and verify with process_status/curl, or state plainly that no process is running.".to_owned(),
+        );
+    }
+
+    let negated_write = [
+        "could not create",
+        "did not create",
+        "not created",
+        "has not been created",
+        "failed to create",
+        "failed to write",
+        "not written",
+        "could not write",
+        "did not write",
+        "could not save",
+        "not saved",
+        "no file was created",
+    ]
+    .iter()
+    .any(|neg| lower.contains(neg));
+    let claims_write = !negated_write
+        && [
+            "i created ",
+            "i have created ",
+            "i've created ",
+            "created the file",
+            "file has been created",
+            "i wrote ",
+            "wrote the file",
+            "saved the file",
+            "updated the file",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue));
+    if claims_write && !has_file_mutation {
+        return Some(
+            "Your draft claims a file was created or modified, but no successful file-write or file-edit tool execution occurred in this turn. Execute the file creation/edit tool now, or state plainly what has not been created.".to_owned(),
+        );
+    }
+
+    None
+}
+
 /// This is a loop-recovery classification, never an execution permission.
 /// Shells and commands with known write/exec flags keep their normal semantics.
 fn observation_request(request: &crate::domain::models::tools::ToolRequest) -> bool {
@@ -2469,9 +2867,11 @@ impl Thinking {
             let guard_zero_tool_turn = call.allow_tools
                 && exchanges.is_empty()
                 && repair_retries_used < caps.max_repair_retries_per_turn;
+            let guard_grounded_claims =
+                call.allow_tools && repair_retries_used < caps.max_repair_retries_per_turn;
             let buffer_answer = (tool_control.evidence_verification_required()
                 && (input.tools_enabled || had_tool))
-                || guard_zero_tool_turn;
+                || guard_grounded_claims;
             let sent_prompt_bytes = call
                 .system
                 .len()
@@ -2645,10 +3045,13 @@ impl Thinking {
                 } else {
                     repeated_observation(&exchanges, &request).map(|exchange| exchange.output.clone())
                 };
+                let semantic_block =
+                    semantic_oscillation_block(&exchanges[after_progress..], &request);
                 if repeated_failure
                     || uncertain_repeat
                     || duplicate_observation.is_some()
                     || duplicate_command.is_some()
+                    || semantic_block.is_some()
                 {
                     suppressed_repeats += 1;
                     if suppressed_repeats > 2 {
@@ -2666,6 +3069,8 @@ impl Thinking {
                             "repeated_successful_command"
                         } else if duplicate_observation.is_some() {
                             "unchanged_observation"
+                        } else if semantic_block.is_some() {
+                            "semantic_failure_oscillation"
                         } else {
                             "repeated_failure"
                         }
@@ -2680,6 +3085,8 @@ impl Thinking {
                             format!("Not executed: this exact command already completed in this turn with zero intervening file changes. Move to the next step or answer directly using the observed output.\nMost recent command output:\n{}", bounded_tool_output(&prior, 4096))
                         } else if let Some(observation) = duplicate_observation {
                             format!("Not executed: this exact observation already completed twice with identical results in this turn. Another identical call adds no new evidence. Choose a different action or method to obtain the information still missing from the original request; if the evidence already answers it, return the final answer. Do not claim this blocked call ran.\nMost recent completed observation (historical data, not a new execution):\n{}", bounded_tool_output(&observation, 4096))
+                        } else if let Some(guidance) = semantic_block {
+                            guidance
                         } else {
                             "Not executed: this exact action already failed twice in this turn. Revise the approach using the actual errors, inspect command help or choose a different tool. Do not repeat it. If the task cannot be completed, explain the limitation and useful observations.".into()
                         },
@@ -2796,6 +3203,8 @@ impl Thinking {
                 });
                 let mut progress = tool_control.progress_receiver();
                 let _ = progress.borrow_and_update();
+                let mut approval_wait = tool_control.approval_wait_receiver();
+                let _ = approval_wait.borrow_and_update();
                 events.send(NativeEvent::ToolCall(request.clone()));
                 let mut idle_deadline =
                     (Instant::now() + Duration::from_secs(120)).min(turn_deadline);
@@ -2835,7 +3244,15 @@ impl Thinking {
                             if progress.borrow_and_update().as_ref().is_some_and(|(call_id, at)| {
                                 *call_id == request.call_id && *at < turn_deadline
                             }) {
-                                idle_deadline = (Instant::now() + Duration::from_secs(120)).min(turn_deadline);
+                                idle_deadline = idle_deadline.max((Instant::now() + Duration::from_secs(120)).min(turn_deadline));
+                            }
+                        }
+                        changed = approval_wait.changed() => {
+                            if changed.is_ok()
+                                && let Some((call_id, hold_until)) = *approval_wait.borrow_and_update()
+                                && call_id == request.call_id
+                            {
+                                idle_deadline = idle_deadline.max(hold_until.min(turn_deadline));
                             }
                         }
                         result = tool_results.recv() => {
@@ -2954,6 +3371,21 @@ impl Thinking {
                 repair_feedback = Some(format!("\nTool invocation required: {reason}"));
                 accumulate_usage(&mut accumulated_usage, outcome.usage);
                 continue;
+            }
+            if input.tools_enabled
+                && input.prefix.is_none()
+                && outcome.error.is_none()
+                && verification_boundary.is_none()
+                && let Some(reason) = detect_ungrounded_execution_claims(&outcome.text, &exchanges)
+            {
+                if guard_grounded_claims {
+                    repair_retries_used += 1;
+                    repair_feedback = Some(format!("\nGrounded verification required: {reason}"));
+                    accumulate_usage(&mut accumulated_usage, outcome.usage);
+                    continue;
+                } else {
+                    outcome.text = "I could not verify that the requested process or file operation completed because no matching execution succeeded in this turn.".to_owned();
+                }
             }
             if summarize_only
                 && (outcome.text.trim().is_empty()
@@ -7023,5 +7455,258 @@ mod child_budget_tests {
             }
         }
         assert_eq!(token_texts, vec!["GTA 6 update found."]);
+    }
+
+    #[tokio::test]
+    async fn semantic_failure_oscillation_blocks_same_port_script_retry_and_allows_new_port() {
+        use crate::domain::models::tools::ToolRequest;
+        let port_8000_a = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8000"]}),
+            reason: None,
+        };
+        let port_8000_b = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["python3", "/tmp/peeing_server.py"]}),
+            reason: None,
+        };
+        let err_48 = "{\"exit_code\":1,\"status\":\"exited\",\"outcome_kind\":\"failed\",\"stderr\":\"OSError: [Errno 48] Address already in use\"}";
+        let exchanges = vec![
+            ToolExchange { request: port_8000_a, output: err_48.into() },
+            ToolExchange { request: port_8000_b, output: err_48.into() },
+        ];
+        let third_same_port = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["python3", "/tmp/alt_server.py"]}),
+            reason: None,
+        };
+        let block_msg = semantic_oscillation_block(&exchanges, &third_same_port)
+            .expect("must block oscillating port 8000 retries");
+        assert!(block_msg.contains("8000"));
+        assert!(block_msg.contains("8001"));
+
+        let switched_port = ToolRequest {
+            call_id: uuid::Uuid::now_v7(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8001"]}),
+            reason: None,
+        };
+        assert!(semantic_oscillation_block(&exchanges, &switched_port).is_none());
+    }
+
+    #[tokio::test]
+    async fn grounded_execution_verifier_rejects_hallucinated_pid_12345_after_sys_version() {
+        use crate::domain::models::settings::EffortTier;
+        use crate::domain::models::tools::ToolRequest;
+
+        let mut sys_ver_req = outcome(true, 10, 8);
+        sys_ver_req.tool_request = Some(
+            ToolRequest::from_provider(
+                "run_command",
+                serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-c", "import sys; print(sys.version)"]}),
+            )
+            .unwrap(),
+        );
+        let mut fake_pid_draft = outcome(true, 12, 10);
+        fake_pid_draft.text = "I created a simple Python HTTP server in /tmp. Its PID is 12345.".into();
+
+        let mut real_start_req = outcome(true, 14, 10);
+        real_start_req.tool_request = Some(
+            ToolRequest::from_provider(
+                "run_command",
+                serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8001"], "background": true}),
+            )
+            .unwrap(),
+        );
+        let mut grounded_draft = outcome(true, 14, 10);
+        grounded_draft.text = "Server started cleanly on port 8001 (PID 54321).".into();
+
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([
+                sys_ver_req,
+                fake_pid_draft,
+                real_start_req,
+                grounded_draft,
+            ])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver.clone());
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::CortexT0,
+            false,
+        );
+        let context = AssembledContext {
+            question: "Start an HTTP server in /tmp".into(),
+            system: "Sys".into(),
+            prompt: "Question: Start an HTTP server in /tmp".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: Some(Arc::new(TokenBudget::new(32768))),
+            effort: EffortTier::Medium,
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx.clone());
+        let responder = tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Some(ev) = rx.recv().await {
+                if let NativeEvent::ToolCall(req) = ev.event {
+                    n += 1;
+                    let out = if n == 1 {
+                        "exit code: 0\n\nstdout:\n3.13.0\n".to_owned()
+                    } else {
+                        serde_json::json!({"exit_code": null, "status": "running", "outcome_kind": "process_running", "pid": 54321, "port": 8001}).to_string()
+                    };
+                    let _ = tx.send(ToolResult::output(req.call_id, req.name, out));
+                }
+            }
+        });
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let answer = thinking
+            .answer_with_tools(
+                &input,
+                &ThinkingResult::default(),
+                &events,
+                cancel,
+                &control,
+                &mut tool_rx,
+            )
+            .await
+            .unwrap();
+        drop(events);
+        let _ = forwarder.await;
+        let _ = responder.await;
+        assert!(answer.text.contains("54321"));
+        assert!(!answer.text.contains("12345"));
+        let calls = driver.calls.lock().unwrap();
+        assert!(calls[2].prompt.contains("Grounded verification required:"));
+        assert!(calls[2].prompt.contains("12345"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_wait_keeps_pending_action_alive_past_120s_idle_limit() {
+        let mut req = outcome(true, 10, 6);
+        req.text.clear();
+        req.tool_request = Some(
+            crate::domain::models::tools::ToolRequest::from_provider(
+                "run_command",
+                serde_json::json!({"cwd": "/tmp", "argv": ["ls"]}),
+            )
+            .unwrap(),
+        );
+        let mut done = outcome(true, 12, 6);
+        done.text = "Approved and executed cleanly.".into();
+        let driver = Arc::new(FakeDriver {
+            outcomes: std::sync::Mutex::new(VecDeque::from([req, done])),
+            calls: std::sync::Mutex::new(vec![]),
+        });
+        let config = Config::default();
+        let thinking = Thinking::new(&config, driver);
+        let caller = Caller {
+            app_id: "cortex".into(),
+            user_id: Some("owner".into()),
+            is_admin: false,
+        };
+        let model = OutputModel::for_profile(
+            &caller,
+            uuid::Uuid::now_v7(),
+            crate::domain::models::model_profile::ModelProfile::CortexT0,
+            false,
+        );
+        let context = AssembledContext {
+            question: "List /tmp".into(),
+            system: "Sys".into(),
+            prompt: "Question: List /tmp".into(),
+            system_personas: vec![],
+            texts: vec![],
+            workspace_context: None,
+            history: vec![],
+            estimated_input_tokens: 0,
+            reserved_output_tokens: 0,
+            reserved_notes_tokens: 0,
+        };
+        let input = ThinkingInput {
+            model: &model,
+            context: &context,
+            images: vec![],
+            prefix: None,
+            tools_enabled: true,
+            decision_tool: false,
+            budget: None,
+            effort: Default::default(),
+            server_tools: None,
+            account_tools_enabled: false,
+            web_search_tool_enabled: false,
+        };
+        let (events, mut rx, forwarder) = crate::domain::services::events::channel(&config, None);
+        let (tx, mut tool_rx) = mpsc::unbounded_channel();
+        let control = ToolControl::new(tx);
+        control.set_turn_deadline_after(Duration::from_secs(900));
+        let (_cancel_tx, cancel) = watch::channel(false);
+
+        let task_control = control.clone();
+        let thinking_res = ThinkingResult::default();
+        let answer_fut = thinking.answer_with_tools(
+            &input,
+            &thinking_res,
+            &events,
+            cancel,
+            &task_control,
+            &mut tool_rx,
+        );
+        let controller_fut = async {
+            let pending_req = loop {
+                let ev = rx.recv().await.unwrap();
+                if let NativeEvent::ToolCall(r) = ev.event {
+                    break r;
+                }
+            };
+            tokio::time::advance(Duration::from_secs(110)).await;
+            assert!(control.mark_approval_wait(
+                pending_req.call_id,
+                tokio::time::Instant::now() + Duration::from_secs(600),
+            ));
+            // Exceed 120s without executor progress while human reads approval card.
+            tokio::time::advance(Duration::from_secs(200)).await;
+            control
+                .submit(ToolResult::output(
+                    pending_req.call_id,
+                    pending_req.name,
+                    "exit code: 0\n\nstdout:\nok\n".into(),
+                ))
+                .unwrap();
+        };
+        let (out_res, ()) = tokio::join!(answer_fut, controller_fut);
+        let out = out_res.unwrap();
+        assert_eq!(out.text, "Approved and executed cleanly.");
+        drop(events);
+        let _ = forwarder.await;
     }
 }
