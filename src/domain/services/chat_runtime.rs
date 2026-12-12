@@ -3254,23 +3254,114 @@ async fn deliver_accepted_event(
     }
     let stored = crate::domain::models::replay::StoredEvent::from(&event);
     let work_persisted = if !temporary && !work_scope.user_id.is_empty() {
-        if let (Some(store), NativeEvent::ToolCall(request)) = (public_work, &event.event) {
-            let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
-                request,
-                work_provider.map(|provider| provider.key()),
-            );
-            store
-                .append(
-                    work_scope,
-                    ids.session_id,
-                    ids.output_id,
-                    request.call_id,
-                    "proposal",
-                    request.name.as_str(),
-                    &payload,
-                )
-                .await
-                .is_ok()
+        if let Some(store) = public_work {
+            let provider_key = work_provider.map(|provider| provider.key());
+            match &event.event {
+                NativeEvent::ToolCall(request) => {
+                    let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
+                        request,
+                        provider_key,
+                    );
+                    store
+                        .append(
+                            work_scope,
+                            ids.session_id,
+                            ids.output_id,
+                            request.call_id,
+                            "proposal",
+                            request.name.as_str(),
+                            &payload,
+                        )
+                        .await
+                        .is_ok()
+                }
+                NativeEvent::ServerToolProposed { request, .. } => {
+                    let payload = crate::domain::models::public_work::PublicWorkPayload::proposal(
+                        request,
+                        provider_key,
+                    );
+                    if let Err(err) = store
+                        .append(
+                            work_scope,
+                            ids.session_id,
+                            ids.output_id,
+                            request.call_id,
+                            "proposal",
+                            request.name.as_str(),
+                            &payload,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            output_id = %ids.output_id,
+                            error = ?err,
+                            "Failed to append server tool proposal to public work"
+                        );
+                    }
+                    true
+                }
+                NativeEvent::ServerToolObserved {
+                    request, output, ..
+                } => {
+                    let payload = crate::domain::models::public_work::PublicWorkPayload::observed(
+                        request,
+                        output,
+                        provider_key,
+                    );
+                    if let Err(err) = store
+                        .append(
+                            work_scope,
+                            ids.session_id,
+                            ids.output_id,
+                            request.call_id,
+                            "observed",
+                            request.name.as_str(),
+                            &payload,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            output_id = %ids.output_id,
+                            error = ?err,
+                            "Failed to append server tool observation to public work"
+                        );
+                    }
+                    true
+                }
+                NativeEvent::Commentary {
+                    text,
+                    source,
+                    related_call_id,
+                } => {
+                    let payload =
+                        crate::domain::models::public_work::PublicWorkPayload::commentary(
+                            text,
+                            *source,
+                            *related_call_id,
+                            provider_key,
+                        );
+                    if let Err(err) = store
+                        .append(
+                            work_scope,
+                            ids.session_id,
+                            ids.output_id,
+                            Uuid::now_v7(),
+                            "commentary",
+                            "commentary",
+                            &payload,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            output_id = %ids.output_id,
+                            error = ?err,
+                            "Failed to append commentary to public work"
+                        );
+                    }
+                    true
+                }
+                _ => true,
+            }
         } else {
             true
         }

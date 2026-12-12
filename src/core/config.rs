@@ -302,6 +302,10 @@ impl Config {
                 SearchEngine::WikipediaSearch,
                 SearchEngine::DuckDuckGoInstant,
             ],
+            // Prompt Guard 2 ONNX scores benign troubleshooting questions up to
+            // ~0.95 while true prompt injections score >= 0.977; deterministic
+            // RULES still block known patterns immediately at any threshold.
+            shield_threshold: 0.97,
             ..Self::default()
         };
         config.bonsai_enabled = std::env::var("CORTEX_BONSAI_ENABLED")
