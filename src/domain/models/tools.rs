@@ -50,7 +50,9 @@ pub fn provider_definitions(decisions: bool) -> Value {
         {"type":"function","function":{"name":"view_file","description":"Read a bounded section of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"grep_search","description":"Search selected workspace paths.","parameters":{"type":"object","properties":{"query":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query","paths"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"replace_file_content","description":"Request an exact workspace file edit; the CLI must obtain approval first. Set reason to one short sentence that tells the user why the edit is needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["path","find","replace"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"run_command","description":"Request a command executed directly as argv in cwd, without shell parsing or wildcard expansion. Explicitly select a shell with its command-string flag if required. The CLI obtains approval for the exact argv first. Return bounded measurements needed to answer the request. Set reason to one short public sentence explaining the action.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}}
+        {"type":"function","function":{"name":"run_command","description":"Execute exact argv in cwd without shell expansion. Use background=true and wait_ms for servers. Set reason to one public sentence.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"background":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"process_status","description":"Check PID and recent output of a background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"process_stop","description":"Stop a running background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}}
     ]);
     if decisions && let Some(list) = definitions.as_array_mut() {
         list.push(decision_definition());
@@ -66,7 +68,9 @@ pub fn compact_provider_definitions(decisions: bool) -> Value {
         {"type":"function","function":{"name":"view_file","description":"Read lines of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"grep_search","description":"Search query across workspace paths.","parameters":{"type":"object","properties":{"query":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query","paths"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"replace_file_content","description":"Exact string replace in workspace file (approved by CLI).","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["path","find","replace"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"run_command","description":"Run exact argv array in absolute cwd. Do not put pipes, globs, or > inside argv; wrap shell pipelines in ['sh','-c','...'], or run ['python3','-c','...'] directly.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}}
+        {"type":"function","function":{"name":"run_command","description":"Run exact argv array in absolute cwd. Wrap shell pipelines in ['sh','-c','...']. Set background=true for servers and optional wait_ms to confirm startup.","parameters":{"type":"object","properties":{"cwd":{"type":"string"},"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"background":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"reason":{"type":"string","maxLength":300}},"required":["cwd","argv"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"process_status","description":"Check PID and output of a background process.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"process_stop","description":"Stop a background process by process_id.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"],"additionalProperties":false}}}
     ]);
     if decisions && let Some(list) = definitions.as_array_mut() {
         list.push(serde_json::json!({"type":"function","function":{"name":"request_decision","description":"Ask user to choose when ambiguous.","parameters":{"type":"object","properties":{"question":{"type":"string","maxLength":300},"recommended":{"type":"string","maxLength":200},"recommended_reason":{"type":"string","maxLength":300},"alternative":{"type":"string","maxLength":200}},"required":["question","recommended","recommended_reason","alternative"],"additionalProperties":false}}}));
@@ -95,6 +99,8 @@ pub enum ToolName {
     GrepSearch,
     ReplaceFileContent,
     RunCommand,
+    ProcessStatus,
+    ProcessStop,
     RequestDecision,
 }
 
@@ -106,6 +112,8 @@ impl ToolName {
             Self::GrepSearch => "grep_search",
             Self::ReplaceFileContent => "replace_file_content",
             Self::RunCommand => "run_command",
+            Self::ProcessStatus => "process_status",
+            Self::ProcessStop => "process_stop",
             Self::RequestDecision => "request_decision",
         }
     }
@@ -204,6 +212,18 @@ struct DecisionArgs {
 struct CommandArgs {
     cwd: String,
     argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_ms: Option<u64>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessControlArgs {
+    #[serde(default)]
+    process_id: Option<String>,
+    #[serde(default)]
+    pid: Option<u64>,
 }
 
 fn bounded_string(value: &str, max: usize) -> bool {
@@ -223,9 +243,11 @@ fn tool_repair_hint(name: &str) -> &'static str {
         "view_file" => "Provide {\"path\": \"...\", optional \"start_line\": 1, \"end_line\": 500} (max 500 lines).",
         "grep_search" => "Provide {\"query\": \"...\", \"paths\": [\"...\"], optional \"max_results\": 50}.",
         "replace_file_content" => "Provide {\"path\": \"...\", \"find\": \"...\", \"replace\": \"...\", optional \"reason\": \"...\"}.",
-        "run_command" => "Provide {\"cwd\": \"...\", \"argv\": [\"cmd\", \"arg1\"], optional \"reason\": \"...\"}.",
+        "run_command" => "Provide {\"cwd\": \"...\", \"argv\": [\"cmd\", \"arg1\"], optional \"background\": true, optional \"wait_ms\": 1000, optional \"reason\": \"...\"}.",
+        "process_status" => "Provide {\"process_id\": \"...\"}.",
+        "process_stop" => "Provide {\"process_id\": \"...\"}.",
         "request_decision" => "Provide {\"question\": \"...\", \"recommended\": \"...\", \"recommended_reason\": \"...\", \"alternative\": \"...\"}.",
-        _ => "Use one of: view_file, grep_search, replace_file_content, run_command, invoke_subagent.",
+        _ => "Use one of: view_file, grep_search, replace_file_content, run_command, process_status, process_stop, invoke_subagent.",
     }
 }
 
@@ -384,13 +406,37 @@ impl ToolRequest {
                     || args.argv[0].trim().is_empty()
                     || args.argv.len() > 64
                     || args.argv.iter().any(|s| s.len() > 4096 || s.contains('\0'))
+                    || args.wait_ms.is_some_and(|ms| ms > 60_000)
                 {
-                    return Err(err("cwd invalid or argv empty / invalid".into()));
+                    return Err(err("cwd invalid, argv empty/invalid, or wait_ms > 60000".into()));
                 }
                 (
                     ToolName::RunCommand,
                     serde_json::to_value(args).map_err(|e| err(e.to_string()))?,
                 )
+            }
+            "process_status" | "process_stop" => {
+                let args: ProcessControlArgs =
+                    serde_json::from_value(arguments).map_err(|e| err(e.to_string()))?;
+                let id = args
+                    .process_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| args.pid.filter(|&p| p > 0).map(|p| p.to_string()))
+                    .ok_or_else(|| err("process_id (or pid) must be non-empty".into()))?;
+                if !bounded_string(&id, 64)
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Err(err("process_id invalid".into()));
+                }
+                let tool = if name == "process_status" {
+                    ToolName::ProcessStatus
+                } else {
+                    ToolName::ProcessStop
+                };
+                (tool, serde_json::json!({"process_id": id}))
             }
             "request_decision" => {
                 let args: DecisionArgs =
@@ -440,6 +486,226 @@ pub struct ToolResult {
     pub call_id: Uuid,
     pub name: ToolName,
     pub payload: ToolResultPayload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcomeKind {
+    Success,
+    NoMatches,
+    InvalidArguments,
+    PermissionDenied,
+    MissingCommand,
+    Timeout,
+    ProcessRunning,
+    Failed,
+}
+
+impl CommandOutcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::NoMatches => "no_matches",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::PermissionDenied => "permission_denied",
+            Self::MissingCommand => "missing_command",
+            Self::Timeout => "timeout",
+            Self::ProcessRunning => "process_running",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn counts_as_failure(self) -> bool {
+        !matches!(
+            self,
+            Self::Success | Self::NoMatches | Self::ProcessRunning
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommandOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub outcome_kind: CommandOutcomeKind,
+}
+
+fn parse_exit_and_streams(output: &str) -> (Option<i32>, String, String) {
+    let mut exit_code = None;
+    let mut body = output;
+    for prefix in ["exit code: ", "exit_code: "] {
+        if let Some(rest) = output.strip_prefix(prefix) {
+            if let Some((first, tail)) = rest.split_once('\n') {
+                exit_code = first.trim().parse::<i32>().ok();
+                body = tail;
+            } else {
+                exit_code = rest.trim().parse::<i32>().ok();
+                body = "";
+            }
+            break;
+        }
+    }
+    if let Some(after_stdout) = body.strip_prefix("stdout:\n") {
+        if let Some((out, err)) = after_stdout.split_once("\nstderr:\n") {
+            return (exit_code, out.to_owned(), err.to_owned());
+        }
+        return (exit_code, after_stdout.to_owned(), String::new());
+    }
+    if let Some((before_err, err)) = body.split_once("\nstderr:\n") {
+        let out = before_err.strip_prefix("stdout:").unwrap_or(before_err);
+        return (exit_code, out.trim().to_owned(), err.to_owned());
+    }
+    (exit_code, body.to_owned(), String::new())
+}
+
+fn is_no_match_probe_program(request: &ToolRequest) -> bool {
+    if request.name != ToolName::RunCommand {
+        return false;
+    }
+    let Some(argv) = request.arguments.get("argv").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(first) = argv.first().and_then(Value::as_str) else {
+        return false;
+    };
+    let base = std::path::Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    let candidate = if matches!(base, "sh" | "bash" | "zsh" | "dash")
+        && argv.get(1).and_then(Value::as_str).is_some_and(|f| f == "-c" || f == "-lc")
+    {
+        argv.get(2)
+            .and_then(Value::as_str)
+            .and_then(|script| script.split_whitespace().next())
+            .and_then(|tok| std::path::Path::new(tok).file_name().and_then(|s| s.to_str()).or(Some(tok)))
+            .unwrap_or("")
+    } else {
+        base
+    };
+    matches!(
+        candidate,
+        "lsof" | "grep" | "rg" | "pgrep" | "find" | "test" | "diff" | "["
+    )
+}
+
+/// Structured classification of tool and command outputs, separating exit-1 probe
+/// `NoMatches` and active background `ProcessRunning` receipts from real errors.
+pub fn classify_command_output(request: &ToolRequest, output: &str) -> ParsedCommandOutput {
+    let (exit_code, stdout, stderr) = parse_exit_and_streams(output);
+    let trimmed = output.trim();
+    if trimmed.starts_with("Not executed:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Read failed:")
+        || trimmed.starts_with("Edit failed:")
+        || trimmed.starts_with("Search failed:")
+        || trimmed.starts_with("Action cancelled")
+        || trimmed.starts_with("Execution outcome uncertain")
+        || trimmed.starts_with("The approved action may have a partial effect.")
+        || trimmed.starts_with("terminated by signal: ")
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        let kind = if lower.contains("timed out") || lower.contains("deadline exceeded") {
+            CommandOutcomeKind::Timeout
+        } else if lower.contains("permission denied") || lower.contains("operation not permitted") {
+            CommandOutcomeKind::PermissionDenied
+        } else {
+            CommandOutcomeKind::Failed
+        };
+        return ParsedCommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            outcome_kind: kind,
+        };
+    }
+
+    if request.name != ToolName::RunCommand && request.name != ToolName::ProcessStatus {
+        return ParsedCommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            outcome_kind: CommandOutcomeKind::Success,
+        };
+    }
+
+    let combined_lower = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
+    let background_req = request
+        .arguments
+        .get("background")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if exit_code.is_none_or(|c| c == 0)
+        && (combined_lower.contains("status: running")
+            || combined_lower.contains("status=running")
+            || combined_lower.starts_with("background process started")
+            || (background_req && combined_lower.contains("pid")))
+    {
+        return ParsedCommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            outcome_kind: CommandOutcomeKind::ProcessRunning,
+        };
+    }
+
+    if let Some(code) = exit_code {
+        if code == 0 {
+            return ParsedCommandOutput {
+                exit_code: Some(0),
+                stdout,
+                stderr,
+                outcome_kind: CommandOutcomeKind::Success,
+            };
+        }
+        if code == 1 && stderr.trim().is_empty() && is_no_match_probe_program(request) {
+            return ParsedCommandOutput {
+                exit_code: Some(1),
+                stdout,
+                stderr,
+                outcome_kind: CommandOutcomeKind::NoMatches,
+            };
+        }
+        let err_lower = if stderr.trim().is_empty() {
+            stdout.to_ascii_lowercase()
+        } else {
+            stderr.to_ascii_lowercase()
+        };
+        let kind = if code == 127 || err_lower.contains("command not found") {
+            CommandOutcomeKind::MissingCommand
+        } else if err_lower.contains("timed out") || err_lower.contains("deadline exceeded") {
+            CommandOutcomeKind::Timeout
+        } else if err_lower.contains("permission denied")
+            || err_lower.contains("operation not permitted")
+            || err_lower.contains("eacces")
+            || err_lower.contains("eperm")
+        {
+            CommandOutcomeKind::PermissionDenied
+        } else if err_lower.contains("illegal option")
+            || err_lower.contains("invalid option")
+            || err_lower.contains("unrecognized option")
+            || err_lower.contains("unknown option")
+            || err_lower.contains("usage:")
+        {
+            CommandOutcomeKind::InvalidArguments
+        } else {
+            CommandOutcomeKind::Failed
+        };
+        return ParsedCommandOutput {
+            exit_code: Some(code),
+            stdout,
+            stderr,
+            outcome_kind: kind,
+        };
+    }
+
+    ParsedCommandOutput {
+        exit_code: None,
+        stdout,
+        stderr,
+        outcome_kind: CommandOutcomeKind::Success,
+    }
 }
 
 impl ToolResult {
@@ -741,5 +1007,44 @@ mod harness_tool_tests {
         let req = ToolRequest::from_provider_detailed(&name, &args).unwrap();
         assert_eq!(req.arguments["path"], "src/alpha.rs");
         assert_eq!(visible, "Sure, checking now.");
+    }
+
+    #[test]
+    fn command_background_process_tools_and_outcome_classification() {
+        let bg = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "8000"], "background": true, "wait_ms": 1500}),
+        )
+        .unwrap();
+        assert_eq!(bg.name, ToolName::RunCommand);
+        assert_eq!(bg.arguments["background"], true);
+        assert_eq!(bg.arguments["wait_ms"], 1500);
+
+        let bg_out = classify_command_output(&bg, "exit code: 0\nstatus: running\npid: 43210\n");
+        assert_eq!(bg_out.outcome_kind, CommandOutcomeKind::ProcessRunning);
+        assert!(!bg_out.outcome_kind.counts_as_failure());
+
+        let lsof_req = ToolRequest::from_provider(
+            "run_command",
+            serde_json::json!({"cwd": "/tmp", "argv": ["lsof", "-i", ":8000"]}),
+        )
+        .unwrap();
+        let probe = classify_command_output(&lsof_req, "exit code: 1\nstdout:\n\nstderr:\n");
+        assert_eq!(probe.outcome_kind, CommandOutcomeKind::NoMatches);
+        assert_eq!(probe.exit_code, Some(1));
+        assert!(!probe.outcome_kind.counts_as_failure());
+
+        let bad_flag = classify_command_output(
+            &lsof_req,
+            "exit code: 2\nstdout:\n\nstderr:\nlsof: illegal option -- Z\n",
+        );
+        assert_eq!(bad_flag.outcome_kind, CommandOutcomeKind::InvalidArguments);
+        assert!(bad_flag.outcome_kind.counts_as_failure());
+
+        let st = ToolRequest::from_provider("process_status", serde_json::json!({"pid": 43210})).unwrap();
+        assert_eq!(st.name, ToolName::ProcessStatus);
+        assert_eq!(st.arguments["process_id"], "43210");
+        let stop = ToolRequest::from_provider("process_stop", serde_json::json!({"process_id": "43210"})).unwrap();
+        assert_eq!(stop.name, ToolName::ProcessStop);
     }
 }
