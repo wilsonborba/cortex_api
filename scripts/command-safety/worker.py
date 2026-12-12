@@ -118,7 +118,7 @@ def probe(cache, min_available=3072):
     supported, target_reason = runtime_compatibility()
     available = available_memory_mib()
     dtype = cpu_dtype()
-    min_available = max(min_available, 5120 if dtype == "float32" else 3072)
+    min_available = max(min_available, 3072)
     files = {n: verify(cache, n) for n in MANIFEST["models"]}
     return {
         "schema_version": 1,

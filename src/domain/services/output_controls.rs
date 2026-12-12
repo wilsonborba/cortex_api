@@ -318,6 +318,24 @@ impl Control {
         self.tools.mark_progress(call_id)
     }
 
+    /// Extends pending wait while an interactive approval prompt is open.
+    pub fn mark_approval_wait(&self, call_id: Uuid, duration: std::time::Duration) -> bool {
+        let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled
+            || *self.cancel.borrow()
+            || !self.event_delivery_open.load(Ordering::Acquire)
+            || self
+                .accepted_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&call_id)
+        {
+            return false;
+        }
+        self.tools
+            .mark_approval_wait(call_id, tokio::time::Instant::now() + duration)
+    }
+
     /// Cancellation and a child tool result share one gate so no result can be
     /// accepted after cancellation has won the race.
     pub fn request_cancel(&self) {
