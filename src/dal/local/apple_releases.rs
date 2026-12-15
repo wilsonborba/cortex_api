@@ -1,5 +1,6 @@
 //! Explicit operator release-source. No discovery, activation or runtime writes.
 use serde::Deserialize;
+use std::io::Read;
 use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -175,9 +176,16 @@ impl AppleReleaseSource {
         if !metadata.is_file() || metadata.len() > 64 * 1024 {
             return Self::Invalid;
         }
-        let manifest = std::fs::read(path)
+        let manifest = std::fs::File::open(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<AppleReleaseManifest>(&bytes).ok())
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 64 * 1024 {
+                    return None;
+                }
+                serde_json::from_slice::<AppleReleaseManifest>(&bytes).ok()
+            })
             .and_then(AppleReleaseManifest::validate);
         manifest.map(Self::Configured).unwrap_or(Self::Invalid)
     }

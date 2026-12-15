@@ -222,3 +222,19 @@ async fn fsm_metadata_stream_and_corrupt_terminal_chunk_are_verified_without_raw
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn backend_version_is_runtime_package_metadata_without_release_configuration() {
+    let app = cortex_api::presentation::version::router();
+    let response = call(&app, "GET", "/version").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["message"]["code"], "version_retrieved");
+    assert_eq!(body["data"]["app_id"], "cortex");
+    assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"));
+}

@@ -1,3 +1,4 @@
+pub mod version;
 pub mod apple_downloads;
 pub mod response;
 use crate::core::process_numbers;
@@ -114,6 +115,7 @@ pub fn app_router(services: AppServices) -> Router {
     );
     let routes = models::router(services.config.clone())
         .merge(android_router)
+        .merge(version::router())
         .merge(apple_downloads::router(
             crate::domain::services::apple_releases::AppleReleaseReader::from_env(),
         ))

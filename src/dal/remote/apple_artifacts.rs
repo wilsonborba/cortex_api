@@ -43,7 +43,12 @@ impl AppleArtifacts {
     }
     fn metadata(response: &reqwest::Response, release: &MacRelease) -> bool {
         response.status().is_success()
-            && response.content_length() == Some(release.size_bytes)
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(release.size_bytes)
             && response
                 .headers()
                 .get(reqwest::header::ETAG)
