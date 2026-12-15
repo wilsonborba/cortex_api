@@ -1,3 +1,4 @@
+pub mod apple_artifacts;
 pub mod cache;
 pub mod model_router;
 pub mod ollama;

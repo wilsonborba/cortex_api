@@ -1,3 +1,4 @@
+pub mod apple_downloads;
 pub mod response;
 use crate::core::process_numbers;
 use axum::{
@@ -113,6 +114,9 @@ pub fn app_router(services: AppServices) -> Router {
     );
     let routes = models::router(services.config.clone())
         .merge(android_router)
+        .merge(apple_downloads::router(
+            crate::domain::services::apple_releases::AppleReleaseReader::from_env(),
+        ))
         .merge(temporary_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
