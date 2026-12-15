@@ -1,3 +1,4 @@
+pub mod apple_releases;
 pub mod chats;
 pub mod database;
 pub mod memory_records;
