@@ -1,4 +1,156 @@
+## 2.16.0
+
+- Add an optional scalar model preference to existing account defaults (migration25), with explicit clearing and current-catalog validation. New requests with no explicit model honor it; a missing provider key or retired profile never silently selects another provider. Existing explicit selections, saved conversations and other defaults retain their behavior.
+- Add authenticated, bounded, non-generating OpenRouter credential validation through the existing Cortex provider adapter. Fixed upstream GET /key; no key/account metadata is returned, persisted or logged. Guided clients can verify replacements before changing a working device key.
+
+## 2.15.2
+
+- Probe Android release availability through the existing authenticated album metadata index, bounded to3seconds and2MiB, instead of opening the APK backing byte stream. Match the exact active key, SHA256, size and APK MIME; preserve GitHub fallback and verify actual download headers independently.
+
+## 2.15.1
+
+- Include existing owner-checked operational phase/status/duration metadata in saved output history so clients can restore progress without executing tools. No note, reasoning or tool-result content is added to the durable run format.
+
+- Remove task-specific directory-inspector recommendations and filesystem path/word heuristics. Tool-enabled turns use the same schema/result/approval/recovery harness for every task; web use follows the explicit web setting instead of path matching.
+- Runtime profiles admit declared computer facts only. Legacy custom executable recommendation prose is excluded, including older clients' directory-inspector promotion. The explicitly invoked CLI utility remains compatible and is not proof of general harness acceptance.
+
+## 2.15.0
+
+- Recover accepted temporary outputs by original owner and app without starting a model. Add separate no-store temporary chat/file cleanup routes; atomic scoped deletion preserves expiry fallback, signals live cancellation and prevents late completion from recreating context. Normal permanent routes are unchanged.
+
+- Compact old permanent conversation history under cache/history pressure with at most one measured no-tool model call per turn. Reuse source-bound checkpoints, retain the newest raw exchanges, preserve all original history, and reserve the main answer budget before auxiliary generation.
+- Migration 24 registers history_summary v1 and owner-scoped source-boundary/count/document references. Generated summary content uses the existing private schema-validated Couch store and cleanup queue. Temporary chats are excluded.
+- Keep continuation summaries and direct exchanges strictly before their source answer, including sources outside the recent cache. Failed, oversized or incomplete summaries retain prior checkpoints and report incomplete coverage; their measured usage/cost remain counted.
+- Report direct, summarized, partial and omitted history separately. Summaries are explicitly lossy conversation data, with no private thinking or execution authority.
+
+## 2.14.0
+
+- Route explicitly selected OpenRouter models through the existing authenticated Cortex conversation, tools, supervised approvals, history and accounting. Model limits and text, image, tool and reasoning capabilities come from the current provider catalog; external models do not acquire a local model profile or GPU lifecycle.
+- Keep BYOK credentials request-scoped and private reasoning continuation in bounded memory only. Preserve provider-native call IDs and defer extra parallel requests without executing them. Context packing accounts for private continuation bytes.
+- Migration 23 declares external model identities and scalar per-call usage/cost before run documents are saved. Report provider-measured cost separately from unknown or partial cost; credentials and provider reasoning never enter run documents or SQL.
+- Preserve measured usage and cost on output-limit completion. Return explicit incomplete outcome 1076, retain partial public text and never dispatch incomplete tool arguments.
+
+## 2.13.6
+
+- Compare the two most recent actual successful observations when detecting unchanged reads. A,B,A remains eligible because the latest evidence changed; synthetic blocked results never count as observations.
+- Exclude GNU `find -fls`, which writes a listing file, from the observation classifier. Classification never grants permission to execute a command.
+
+## 2.13.5
+
+- Detect unchanged successful filesystem observations across the whole turn, including explicit `find -exec stat` reader commands. Further identical observations are blocked after two equal results; file changes, explicit decisions and other successful command effects permit a fresh observation window.
+- After two blocked recovery attempts, request one final answer from bounded recorded observations with no tools or previous assistant tool-call messages. Preserve failures, incomplete coverage and uncertain effects; reject an empty or raw tool-call answer as nonprogress. Every provider generation remains counted.
+- Validate with the independent two-file fixture through the real supervised CLI controller and Bonsai backend: distinct approved measurement commands, 2 files and 11 logical bytes. Approvals, exact argv and at-most-once execution claims are unchanged.
+
+## 2.13.4
+
+- Once actual tool results exist, stop reinjecting stale pre-execution work notes. Retain the question and verified action observations.
+- Block repeated identical failed actions after two failures without progress, and immediately block replays of a possible partial outcome. Account for all provider calls; emit diagnostic tool.repeat.blocked and typed1069 if recovery makes no progress. A successful command or file edit permits a later legitimate retry.
+- Prefer the client's observed native directory-inspection command for filesystem statistics when advertised. Paths and tool choices remain provider-generated, with unchanged owner/approval/digest/claim/result protections.
+- An ignored loopback-only QA fixture uses isolated test SQL/Valkey, no production cache/memory writers, and borrows an already-ready model endpoint without lifecycle ownership. The production launch entry is unchanged.
+
+## 2.13.3
+
+- Clarify that commands execute exact argv without implicit shell or glob expansion; shells must be explicitly requested and approved. Ask the agent to gather bounded measurements, distinguish inaccessible data from zero, resolve symbolic-link root semantics, avoid loops and check the request before summarizing its observations.
+
+## 2.13.2
+
+- Local CLI approvals no longer require phone Remote control. Execution-only sessions reserve, approve and claim actions using the existing owner-bound ledger; only phone-enabled sessions publish approval requests. Fixes the fresh-client ambiguous executor failure followed by tool idle timeout 1062.
+- Context diagnostics report the actual assembled budget, included and omitted history/source counts and bytes, and known earlier history beyond the cache. Continuations count history only before their source output. Fresh filesystem requests require fresh tool evidence.
+
+## 2.13.1
+
+- Preserve verified Remote Phone/Web input provenance in owner-scoped history. Accept receipts must match the command, exact prompt and bound owned chat. PostgreSQL operational metadata survives Remote session cleanup and is deleted with the owning chat. Legacy and local origins remain unspecified (#28).
+- Explicit migration 0022 creates and backfills the operational provenance table; registered document schemas are unchanged.
+
 # Changelog
+
+
+## 2.13.0
+
+- Remote CLI commands and saved history include the original name, media type and byte count of accessible files when available. Metadata uses the authenticated Cortex account and the existing attachment IDs.
+
+## v2.12.1 - 2026-12-10
+
+- Both Bonsai profiles listen on loopback port 29100. On the production host, the kernel can assign the former port 49100 to outgoing connections and prevent Prism from starting (Cortex error 1012, #160).
+
+## v2.12.0 - 2026-12-10
+
+- Long pasted text fits a Bonsai turn. Cortex's own instructions and tool schemas are counted at their measured size (about 4.6 bytes per token with the Bonsai tokenizer) instead of 1 byte per token, which took about 3000 of the 8192 tokens in every CLI turn with tools. User and retrieved text keeps the safe count of 1 byte per token, because numbers and hashes can take one token per byte (#159).
+- A long question (over 256 tokens) is sent to the model once instead of twice. A short question still opens and closes the prompt. `GET /models` now reports `copies: 1` (#159).
+- The input check uses the same budget as context assembly. Before, a 1900-byte paste in a CLI tool turn passed the check and then failed with 1201 after the model stages started; a 46-line paste (3460 bytes) failed with 1201 at once. Both now get an answer (#159).
+
+## v2.11.3 - 2026-12-10
+
+- For common words, short forms and well known facts, the model answers from general knowledge when the texts do not cover them exactly. Before, with v2.11.2, a question about the meaning of "stats" still got "the provided texts do not contain a definition" because the dictionary pages had only "stat" and "statistics". Facts about the user and their data still come only from the texts (#160).
+
+## v2.11.2 - 2026-12-10
+
+- A CLI turn with attached documents on Bonsai (8K context) no longer fails with 1003 ("The request data is not valid"). Context assembly now keeps room for what the answer call adds: the final instruction and the tool schemas. Before, the document chunks filled the context, the output reserve went to zero and the call was refused before the model ran. Lower-ranked optional texts are cut instead (#160).
+- The model can use general knowledge for common words and well known facts. Before, the instructions said "use only the texts below", so a question such as the meaning of "stats" got "the texts do not contain a definition". Facts about the user and their data still come only from the texts (#160).
+- On a turn with tools, the answer call tells the model to request a tool when the question needs new data (command output, file contents, statistics) and not to repeat an earlier answer (#160).
+
+## v2.11.1 - 2026-12-09
+
+- The Whisper model default is `var/whisper-models/ggml-large-v3-turbo-q5_0.bin`, relative to the working directory that the service unit sets to the repository root. Transcription keeps working when the repository folder moves (#162).
+
+## v2.11.0 - 2026-12-09
+
+- The user UUID (gateway `x-uuid`) is `user_uuid_id` in API replies: admin telemetry events and `/me/settings`. Calls to Hippocampus send `user_uuid_id` and read it from replies; this needs Hippocampus v2.4.0. Stored records and columns keep `user_id` (#158).
+
+## v2.10.0 - 2026-12-09
+
+- `client_runtime` accepts an optional `system` profile from the CLI: facts about the computer (host, OS, kernel, CPU, memory, GPU, disks, shell, user, temp directory, known commands) and the first entries of the working directory, the home directory and `/`. The API checks each limit and rejects a profile that breaks one (`INVALID_DATA`). The profile is never stored (#157).
+- The "Client runtime" note adds the profile after the paths and the rule. A note that does not fit the notes reserve is cut from its end, so a small model (Bonsai, 8K) keeps the paths and every fact, and the listings are cut first (#157).
+
+## v2.9.3 - 2026-12-09
+
+- A Bonsai turn no longer fails with 1012 ("The local model call failed") when Prism closes a status connection while it stops or starts. The readiness check now retries that request within its limit instead of stopping Prism (#156).
+- The Prism driver logs the reason for each readiness and model-request failure (#156).
+
+## v2.9.2 - 2026-12-08
+
+- In a chat with attached files, web texts now reach the model. Before, the files of earlier turns took all eight context slots, so a web question got "The texts do not have the answer". When a turn has web texts, they keep up to half of the slots (#155).
+- An answer lists only the web pages whose text was in its final context. Before, a page that was read but left out of the context was still listed as a source (#155).
+
+## v2.9.1 - 2026-12-08
+
+- Transcribe MP4 videos that have the index after the media data, as phones and cameras write them. FFmpeg now reads the upload from a temporary file instead of a pipe; before, these videos failed with 1049 (#154).
+
+## v2.9.0 - 2026-12-08
+
+- New tool `request_decision` on tool protocol `mapped-v3` (`mapped-v2` plus this tool). The model can ask the user to choose between a recommended option (with its reason) and one alternative, or to give a different instruction. The answer comes back as the tool result; nothing runs.
+- Only clients that send `x-cortex-tools: mapped-v3` get the tool, so `mapped-v2` and `mapped-v1` clients do not change. A decision call on a turn that did not ask for it is invalid input.
+- Tool progress keeps a waiting decision alive with state `awaiting_decision`.
+
+## v2.8.5 - 2026-12-08
+
+- `run_command` and `replace_file_content` take an optional `reason` (one short sentence, at most 300 characters). The API keeps it out of the forwarded arguments and the action digest, so the CLI contract does not change, and adds a `reason:` line to the approval display for the CLI and the phone.
+
+## v2.8.4 - 2026-12-08
+
+- Read video uploads through speech transcription, read unknown UTF-8 text files as text, and refuse files that no reader can read with an explicit error code.
+- Return a "not saved" error (503) when the file store fails, instead of an upload that looks successful.
+- Accept `client_runtime` (OS, working directory, home directory) on CLI tool turns. The API checks the values and gives them to the model first, so the model does not guess another working directory.
+
+## v2.8.3 - 2026-12-08
+
+- Skip automatic `EffortTier::High` web scraping when `needs_web` is off and a tool-enabled CLI query targets local filesystem paths (`/tmp`, `~/`, `.cache`).
+- Provide the active CLI client's verified OS platform and workspace path as a concise `Client runtime` note in `answer_with_tools` so models do not guess wrong home directories (such as `/home/ubuntu` on macOS).
+
+## v2.8.2 - 2026-12-08
+
+- Request `parallel_tool_calls: false` on Ollama tool calls, select the first valid tool call sequentially when a model emits multiple calls, preserve provider error classification without overwriting it with `1003` (`INVALID_DATA`), and add a single corrective schema retry on invalid model tool-call output.
+
+## v2.8.1 - 2026-12-08
+
+- Proxy `GET /downloads/android` and `GET/HEAD /downloads/android/apk` through cached GitHub Releases metadata and APK streaming with `SHA256SUMS`/digest verification when FSM storage is unavailable or empty.
+
+## v2.8.0 - 2026-12-08
+
+- Add batch file upload (`POST /files/batch`, up to 10 attachments), fair round-robin multi-file chunk selection, Redis session file manifest, schema-validated CouchDB file artifacts, Turn 2+ FSM image reload, and accurate `RunCounts` file metrics (#147).
+- Hydrate `input_attachments` in `GET /chats/{session_id}` for both Web and CLI chats (#147).
+- Add memory scope (`off`, `local`, `global`), self-contained transform skip heuristic, normalized `user_chat_defaults` (`GET/PATCH /me/settings`), per-chat settings overrides (`PATCH /chats/{session_id}/settings`), and `/me/events` real-time deletion/settings SSE sync (#147, #148).
+- Add deterministic effort tiers (`low`, `medium`, `high`) with bounded multi-file map-reduce, automatic quarantined web escalation, clean-window independent critic verification, normalized `harness_plans` and `harness_subtasks` tables, and `workspace_path` tracking on Remote CLI sessions (#148).
 
 
 ## v2.7.6

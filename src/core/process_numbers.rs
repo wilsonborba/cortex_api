@@ -284,7 +284,51 @@ pub const ANDROID_RELEASE_CONFLICT: ProcessNumber = ProcessNumber {
     number: 1068,
     message: "The Android release version or active state conflicts with an existing release",
 };
+pub const TOOL_NO_PROGRESS: ProcessNumber = ProcessNumber {
+    number: 1069,
+    message: "The model repeated tool actions without new progress",
+};
+pub const PROVIDER_UNAUTHORIZED: ProcessNumber = ProcessNumber {
+    number: 1070,
+    message: "OpenRouter refused provider credentials or model access",
+};
+pub const PROVIDER_CREDITS: ProcessNumber = ProcessNumber {
+    number: 1071,
+    message: "The OpenRouter account has insufficient credits",
+};
+pub const PROVIDER_RATE_LIMIT: ProcessNumber = ProcessNumber {
+    number: 1072,
+    message: "OpenRouter rate limited this request; retry later",
+};
+pub const PROVIDER_UNAVAILABLE: ProcessNumber = ProcessNumber {
+    number: 1073,
+    message: "OpenRouter is temporarily unavailable",
+};
+pub const PROVIDER_PROTOCOL: ProcessNumber = ProcessNumber {
+    number: 1074,
+    message: "The provider returned an incomplete or invalid response",
+};
+pub const PROVIDER_MODEL: ProcessNumber = ProcessNumber {
+    number: 1075,
+    message: "The selected OpenRouter model is unavailable or does not support this request",
+};
+pub const PROVIDER_OUTPUT_LIMIT: ProcessNumber = ProcessNumber {
+    number: 1076,
+    message: "The provider reached its output limit; the partial answer is incomplete and no tool request from that response was executed",
+};
+pub const HISTORY_COMPACTION_INCOMPLETE: ProcessNumber = ProcessNumber {
+    number: 1077,
+    message: "Earlier history could not be fully summarized; original messages are retained and context coverage may be incomplete",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
+    HISTORY_COMPACTION_INCOMPLETE,
+    PROVIDER_OUTPUT_LIMIT,
+    PROVIDER_UNAUTHORIZED,
+    PROVIDER_CREDITS,
+    PROVIDER_RATE_LIMIT,
+    PROVIDER_UNAVAILABLE,
+    PROVIDER_PROTOCOL,
+    PROVIDER_MODEL,
     NOT_FOUND,
     WRONG_METHOD,
     INVALID_DATA,
@@ -348,6 +392,7 @@ pub const REGISTRY: &[ProcessNumber] = &[
     EVENT_JOURNAL_UNAVAILABLE,
     TOOL_TURN_TIMEOUT,
     TOOL_IDLE_TIMEOUT,
+    TOOL_NO_PROGRESS,
     AUDIO_NO_SPEECH,
     REMOTE_CHAT_BINDING_CONFLICT,
     REMOTE_COMMAND_EXPIRED,

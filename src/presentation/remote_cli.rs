@@ -104,6 +104,8 @@ fn map_err(err: RemoteCliError) -> Response {
 pub struct RegisterReq {
     pub device_name: String,
     pub platform: String,
+    #[serde(default)]
+    pub workspace_path: String,
     #[serde(default = "phone_control_default")]
     pub phone_control: bool,
 }
@@ -190,10 +192,11 @@ async fn register_session(
     Json(req): Json<RegisterReq>,
 ) -> Response {
     match svc
-        .register_with_phone_control(
+        .register_with_workspace(
             &user,
             &req.device_name,
             &req.platform,
+            &req.workspace_path,
             req.phone_control,
             now_ms(),
         )

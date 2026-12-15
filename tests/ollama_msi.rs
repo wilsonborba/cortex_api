@@ -19,7 +19,8 @@ use uuid::Uuid;
 #[ignore = "requires an owner-approved MSI GPU window and Cortex test stores"]
 async fn measure_8192_context_through_the_real_queue() {
     dotenvy::dotenv().ok();
-    let config = Config::default();
+    let mut config = Config::default();
+    config.model_context_tokens = 8192;
     assert_eq!(config.ollama_url, "http://127.0.0.1:11434");
     assert_eq!(config.model_context_tokens, 8192);
     let actor = Uuid::new_v4().to_string();
@@ -62,6 +63,7 @@ async fn measure_8192_context_through_the_real_queue() {
         let input = CallInput {
             role: "answer".into(),
             system: "Answer the request briefly.".into(),
+            conversation_history: vec![],
             prompt: if vision {
                 "Describe the image in one short sentence.".into()
             } else {
@@ -77,6 +79,8 @@ async fn measure_8192_context_through_the_real_queue() {
             context_tokens: config.model_context_tokens as u32,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         };
         let result = tokio::time::timeout(

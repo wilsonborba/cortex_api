@@ -131,6 +131,7 @@ impl QueryRewriter {
                 CallInput {
                     role: "queries".into(),
                     system,
+                    conversation_history: vec![],
                     prompt: assembled.prompt,
                     images: input.images,
                     temperature: self.config.query_temperature,
@@ -144,6 +145,8 @@ impl QueryRewriter {
                         .min(u32::MAX as u64) as u32,
                     prefix: None,
                     allow_tools: false,
+                    allow_decisions: false,
+                    tool_schema_options: Default::default(),
                     tool_history: vec![],
                 },
                 tx,

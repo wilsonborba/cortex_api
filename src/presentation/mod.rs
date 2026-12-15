@@ -1,3 +1,5 @@
+pub mod version;
+pub mod apple_downloads;
 pub mod response;
 use crate::core::process_numbers;
 use axum::{
@@ -69,8 +71,11 @@ pub mod files;
 pub mod logs;
 pub mod memory_graph;
 pub mod personas;
+pub mod public_work;
 pub mod remote_cli;
 pub mod telemetry_reads;
+pub mod temporary_outputs;
+pub mod user_sync;
 
 pub struct AppServices {
     pub config: crate::core::config::Config,
@@ -90,6 +95,12 @@ pub struct AppServices {
 /// Application router used by the live server binary and end-to-end router tests.
 pub fn app_router(services: AppServices) -> Router {
     let files = services.runtime.files.clone();
+    let cache = services.runtime.history.cache().clone();
+    let sync = crate::domain::services::user_sync::UserSyncHub::new(
+        services.chats.clone(),
+        Some(cache.clone()),
+    )
+    .with_model_config(services.config.clone());
     let output_action_runtime = services.runtime.clone();
     let output_action_service = services.agent_runs.clone();
     let output_action_remote_cli = services.remote_cli.clone();
@@ -98,20 +109,35 @@ pub fn app_router(services: AppServices) -> Router {
         Some(service) => android_downloads::router_with_service(service),
         None => android_downloads::router(services.config.clone()),
     };
+    let temporary_router = temporary_outputs::router(
+        services.runtime.temporary.clone(),
+        services.runtime.controls.clone(),
+    );
     let routes = models::router(services.config.clone())
         .merge(android_router)
+        .merge(version::router())
+        .merge(apple_downloads::router(
+            crate::domain::services::apple_releases::AppleReleaseReader::from_env(),
+        ))
+        .merge(temporary_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
-        .merge(chat_delete::router(services.chat_delete))
+        .merge(chat_delete::router_with_sync(
+            services.chat_delete,
+            Some(cache),
+            Some(sync.clone()),
+        ))
+        .merge(user_sync::router(sync.clone()))
         .merge(telemetry_reads::router(services.telemetry_reads))
         .merge(memory_graph::router(services.memory_graph))
         .merge(files::router(files))
         .merge(logs::router(services.logs))
         .merge(telemetry::router(services.ledger, &services.config))
-        .merge(chats::router_with_runs(
+        .merge(chats::router_with_runs_and_sync(
             services.chats,
             services.config,
             Some(runs),
+            Some(sync),
         ))
         .merge(remote_cli::routes(services.remote_cli.clone()));
     let routes = routes.merge(agent_runs::router_with_remote_cli(

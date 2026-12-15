@@ -1,6 +1,7 @@
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
+    response::IntoResponse,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -91,6 +92,7 @@ impl ModelDriver for StubDriver {
                 inspection: None,
                 text: String::new(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
@@ -124,13 +126,16 @@ impl ModelDriver for ProfileRecordingDriver {
         _: watch::Receiver<bool>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
-            let profile = output.profile();
+            let profile = output
+                .local_profile()
+                .expect("fixture expects a local model");
             let _ = self.profiles.send(profile);
             let now = chrono::Utc::now();
             Ok(CallOutcome {
                 inspection: None,
                 text: "synthetic child result".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,
@@ -402,7 +407,14 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
     let store = Arc::new(
         RunStore::new(
             &config,
-            reqwest::Url::parse("http://127.0.0.1:1/runs").unwrap(),
+            reqwest::Url::parse(
+                if std::env::var("CORTEX_STAGING_QA").as_deref() == Ok("true") {
+                    "http://127.0.0.1:18004/runs"
+                } else {
+                    "http://127.0.0.1:1/runs"
+                },
+            )
+            .unwrap(),
             "u".into(),
             "p".into(),
         )
@@ -424,7 +436,19 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
         shield: shield.clone(),
     };
     let runtime = Arc::new(ChatRuntime {
-        history: History::new(chats.clone(), cache.clone(), &config).unwrap(),
+        history: {
+            let history = History::new(chats.clone(), cache.clone(), &config).unwrap();
+            if std::env::var("CORTEX_STAGING_QA").as_deref() == Ok("true") {
+                history.with_compaction_documents(
+                    cortex_api::dal::local::remote_documents::RemoteDocuments::new(
+                        cortex_api::dal::remote::runs::RunDatabase::Test,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                history
+            }
+        },
         files: FileProxy {
             hippocampus: hippocampus.clone(),
             extractor: DocumentExtractor::new(&config),
@@ -446,7 +470,7 @@ fn build_real_app_router_with_agent_runs_and_driver_config(
             repo: chats.clone(),
             hippocampus: hippocampus.clone(),
         },
-        runs: RunEvidence::new(store.clone()),
+        runs: RunEvidence::new(store.clone()).with_provider_usage(chats.pool.clone()),
         telemetry: TelemetryReads {
             store: store.clone(),
             timing: TimingStore::new(&config, cache.clone()),
@@ -536,6 +560,7 @@ async fn parent_fixture_with_profile(
             call_id: call,
             name: cortex_api::domain::models::tools::ToolName::InvokeSubagent,
             arguments: json!({"role":"researcher","task":"wait for cancellation"}),
+            reason: None,
         })
     );
     let (cancel, cancel_receiver) = watch::channel(false);
@@ -824,6 +849,140 @@ async fn remote_cli_real_app_router_isolation_cursor_sse_approval_and_cancel() {
 
 #[tokio::test]
 #[ignore = "requires the explicitly approved cortex_api_test database"]
+async fn tool_progress_keeps_a_waiting_decision_alive() {
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_decision_progress_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+
+    async {
+        let cache = RedisCache::new(None, Duration::from_millis(25));
+        let config = Config::default();
+        let remote_cli = RemoteCliService::new(
+            Arc::new(PostgresRemoteCliStore::new(pool.clone(), test_documents().await)),
+            cache.clone(),
+            &config,
+        );
+        let agent_runs = cortex_api::domain::services::agent_runs::AgentRunService::new(
+            Arc::new(PostgresAgentRunStore::new(pool.clone())),
+            120_000,
+            4,
+            2,
+            8192,
+        );
+        let (app, runtime) = build_real_app_router_with_agent_runs(
+            pool.clone(),
+            cache,
+            remote_cli.clone(),
+            agent_runs,
+        );
+        let chat = Uuid::now_v7();
+        let input = Uuid::now_v7();
+        let output = Uuid::now_v7();
+        let call = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        sqlx::query("INSERT INTO chats(session_id,app_id,user_id,title,created_at,updated_at) VALUES($1,'cortex','owner','decision progress test',$2,$2)")
+            .bind(chat).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_inputs(input_id,session_id,text,needs_web,web_mode,use_memory,thinking,created_at) VALUES($1,$2,'decision fixture',false,'fast',false,false,$3)")
+            .bind(input).bind(chat).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_outputs(output_id,input_id,session_id,status,text,created_at) VALUES($1,$2,$3,'running','',$4)")
+            .bind(output).bind(input).bind(chat).bind(now).execute(&pool).await.unwrap();
+
+        let (tool_result_tx, _tool_results) = tokio::sync::mpsc::unbounded_channel();
+        let tools = cortex_api::domain::models::tools::ToolControl::new(tool_result_tx);
+        assert!(tools.set_pending(cortex_api::domain::models::tools::PendingTool {
+            call_id: call,
+            name: cortex_api::domain::models::tools::ToolName::RequestDecision,
+            arguments: json!({"question":"Which file?","recommended":"a.txt","recommended_reason":"It is newer.","alternative":"b.txt"}),
+            reason: None,
+        }));
+        let (cancel, _) = watch::channel(false);
+        let (stop_thinking, _) = watch::channel(false);
+        let (live, _) = tokio::sync::broadcast::channel(8);
+        let control = cortex_api::domain::services::output_controls::Control::new(
+            Arc::new(cancel),
+            Arc::new(stop_thinking),
+            live,
+            tools,
+        );
+        control.set_tools_protocol_v2(true);
+        let (event_sink, _events, _event_task) = cortex_api::domain::services::events::channel(
+            &cortex_api::core::config::Config::default(),
+            None,
+        );
+        control.set_event_sink(event_sink);
+        runtime.controls.open(output, control);
+
+        let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
+        let (status, body) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"request_decision"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["state"], "awaiting_decision");
+        assert!(body["data"]["remaining_ms"].as_u64().unwrap() > 0);
+        let (wrong_name, _) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("owner"),
+            Some(json!({"call_id":call,"name":"run_command"})),
+        )
+        .await;
+        assert_eq!(wrong_name, StatusCode::CONFLICT);
+        let (other_owner, _) = json_req(
+            &app,
+            "POST",
+            &progress_path,
+            Some("other-owner"),
+            Some(json!({"call_id":call,"name":"request_decision"})),
+        )
+        .await;
+        assert_ne!(other_owner, StatusCode::OK);
+        let active=runtime.controls.get(output).unwrap();
+        active.tools.clear_pending(call);
+        let delegated_call=Uuid::now_v7();
+        assert!(active.tools.set_pending(cortex_api::domain::models::tools::PendingTool{call_id:delegated_call,name:cortex_api::domain::models::tools::ToolName::InvokeSubagent,arguments:json!({"role":"validator","task":"Inspect synthetic project","context":null}),reason:None}));
+        let (status,body)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_eq!(status,StatusCode::OK,"{body}");assert_eq!(body["data"]["state"],"awaiting_delegation");
+        let before=active.tools.progress_receiver().borrow().clone();
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("other-owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"wrong owner cannot refresh the lease");
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":Uuid::now_v7(),"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"wrong call cannot refresh the lease");
+        active.tools.set_turn_deadline_after(Duration::from_millis(1));tokio::time::sleep(Duration::from_millis(5)).await;
+        let (status,_)=json_req(&app,"POST",&progress_path,Some("owner"),Some(json!({"call_id":delegated_call,"name":"invoke_subagent"}))).await;
+        assert_ne!(status,StatusCode::OK);assert_eq!(*active.tools.progress_receiver().borrow(),before,"expired lease cannot be extended");
+        let children:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_children").fetch_one(&pool).await.unwrap();
+        let actions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_output_actions").fetch_one(&pool).await.unwrap();
+        assert_eq!((children,actions),(0,0),"progress never creates/claims actions or starts delegated work");
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the explicitly approved cortex_api_test database"]
 async fn output_action_route_enforces_one_executor_and_idempotent_registration() {
     dotenvy::dotenv().ok();
     let admin = database::connect(Target::Test).await.unwrap();
@@ -900,6 +1059,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: Some("List the project files to find the build script.".into()),
         }));
         let (cancel, _) = watch::channel(false);
         let (stop_thinking, _) = watch::channel(false);
@@ -911,6 +1071,12 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             tools,
         );
         control.set_tools_protocol_v2(true);
+        // Tool progress needs open event delivery, like a live turn.
+        let (event_sink, _events, _event_task) = cortex_api::domain::services::events::channel(
+            &cortex_api::core::config::Config::default(),
+            None,
+        );
+        control.set_event_sink(event_sink);
         let test_tools = control.tools.clone();
         runtime.controls.open(output, control);
 
@@ -969,7 +1135,48 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(first["data"]["action_digest"], cli_digest);
+        assert!(
+            first["data"]["display"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nreason: List the project files to find the build script."),
+            "the approval display must carry the model's reason (Cortex 1.7)"
+        );
         let action_id = first["data"]["action_id"].as_str().unwrap();
+        // Advisory assessment never bypasses existing action ownership or
+        // decisions. These requests all fail before loading optional models.
+        sqlx::query("UPDATE chats SET chat_origin='cli' WHERE session_id=$1")
+            .bind(chat).execute(&pool).await.unwrap();
+        let assess_path = format!("{path}/{action_id}/assessment?human_message_count=1");
+        let assessment_body = json!({"schema_version":1,"operation_digest":"0".repeat(64),
+            "command":{"argv":command_arguments["argv"],"cwd":"/fixture","execution_kind":"argv"},
+            "task":{"human_messages":[]},"history":[]});
+        for caller in [None, Some("other-owner")] {
+            let (status, _) = json_req(&app,"POST",&assess_path,caller,Some(assessment_body.clone())).await;
+            assert!(!status.is_success(),"assessment must enforce the actual authenticated owner");
+        }
+        let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(assessment_body.clone())).await;
+        assert_eq!(status,StatusCode::CONFLICT,"mismatched operation digest cannot assess");
+        let mut private_thinking=assessment_body.clone();private_thinking["task"]["agent_reasoning"]=json!("not accepted");
+        let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(private_thinking)).await;
+        assert_eq!(status,StatusCode::UNPROCESSABLE_ENTITY);
+        for denied_or_expired in ["denied", "expired"] {
+            if denied_or_expired=="denied" {
+                sqlx::query("UPDATE remote_cli_output_actions SET approved=false WHERE action_id=$1")
+                    .bind(Uuid::parse_str(action_id).unwrap()).execute(&pool).await.unwrap();
+            } else {
+                sqlx::query("UPDATE remote_cli_output_actions SET approved=NULL,expires_at=NOW()-INTERVAL '1 second' WHERE action_id=$1")
+                    .bind(Uuid::parse_str(action_id).unwrap()).execute(&pool).await.unwrap();
+            }
+            let (status, _) = json_req(&app,"POST",&assess_path,Some("owner"),Some(assessment_body.clone())).await;
+            assert_eq!(status,StatusCode::CONFLICT,"{denied_or_expired} action cannot request another verdict");
+        }
+        sqlx::query("UPDATE remote_cli_output_actions SET approved=NULL,expires_at=$2 WHERE action_id=$1")
+            .bind(Uuid::parse_str(action_id).unwrap())
+            .bind(chrono::DateTime::parse_from_rfc3339(first["data"]["expires_at"].as_str().unwrap()).unwrap().with_timezone(&chrono::Utc))
+            .execute(&pool).await.unwrap();
+        let claimed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM remote_cli_output_actions WHERE claimed_at IS NOT NULL")
+            .fetch_one(&pool).await.unwrap();assert_eq!(claimed,0,"assessment never claims or dispatches a command");
         let progress_path = format!("/chats/{chat}/outputs/{output}/tool-progress");
         let (progress_status, progress) = json_req(
             &app,
@@ -1140,6 +1347,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: denied_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (denied_create_status, denied_action) = json_req(
             &app,
@@ -1221,6 +1429,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: parallel_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (parallel_create_status, parallel_action) = json_req(
             &app,
@@ -1303,6 +1512,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: expired_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments.clone(),
+            reason: None,
         }));
         let (expired_create_status, expired_action) = json_req(
             &app,
@@ -1361,6 +1571,7 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
             call_id: cancelled_call,
             name: cortex_api::domain::models::tools::ToolName::RunCommand,
             arguments: command_arguments,
+            reason: None,
         }));
         let (cancelled_create_status, cancelled_action) = json_req(
             &app,
@@ -1403,6 +1614,34 @@ async fn output_action_route_enforces_one_executor_and_idempotent_registration()
         )
         .await;
         assert_eq!(wrong_owner_status, StatusCode::FORBIDDEN);
+
+        // A normal CLI uses an execution-only session. Its local approvals must
+        // work without enabling or publishing a phone-control stream.
+        let private_session = remote_cli.register_with_phone_control("owner", "local executor", "linux", false, chrono::Utc::now().timestamp_millis() as u64).await.unwrap().session_id;
+        let private_call = Uuid::now_v7();
+        test_tools.clear_pending(cancelled_call);
+        assert!(test_tools.set_pending(cortex_api::domain::models::tools::PendingTool {
+            call_id: private_call,
+            name: cortex_api::domain::models::tools::ToolName::RunCommand,
+            arguments: json!({"cwd":"/tmp", "argv":["ls","-la","/tmp"]}),
+            reason: Some("Inspect filesystem statistics".into()),
+        }));
+        let private_path = format!("/remote/sessions/{private_session}/outputs/{chat}/{output}/actions");
+        let (created, action) = json_req(&app, "POST", &private_path, Some("owner"), Some(json!({"call_id":private_call}))).await;
+        assert_eq!(created, StatusCode::CREATED, "{action}");
+        assert_eq!(action["data"]["status"], "pending");
+        let id = action["data"]["action_id"].as_str().unwrap();
+        let digest = action["data"]["action_digest"].as_str().unwrap();
+        let (answered, answer) = json_req(&app, "POST", &format!("{private_path}/{id}/answer"), Some("owner"), Some(json!({"approved":true}))).await;
+        assert_eq!(answered, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["status"], "approved");
+        let claim = json!({"call_id":private_call,"action_digest":digest});
+        let (claimed, receipt) = json_req(&app, "POST", &format!("{private_path}/{id}/claim"), Some("owner"), Some(claim.clone())).await;
+        assert_eq!(claimed, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["data"]["status"], "claimed");
+        let (duplicate, _) = json_req(&app, "POST", &format!("{private_path}/{id}/claim"), Some("owner"), Some(claim)).await;
+        assert_eq!(duplicate, StatusCode::CONFLICT, "private sessions retain at-most-once claims");
+        assert!(matches!(remote_cli.ctrl_events_since(&private_session, "owner", 0).await, Err(cortex_api::domain::services::remote_cli::RemoteCliError::NotFound)));
     }
     .await;
     pool.close().await;
@@ -1880,6 +2119,7 @@ async fn t1_bound_child_inherits_parent_profile_and_approved_tool_result_is_deli
                     call_id: command_call,
                     name: cortex_api::domain::models::tools::ToolName::RunCommand,
                     arguments: command_arguments.clone(),
+                    reason: None,
                 })
         );
         let action_path = format!(
@@ -2739,4 +2979,472 @@ async fn remote_cli_chat_binding_is_owner_origin_cas_and_running_output_safe() {
         .execute(&admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn resumed_input_origin_is_verified_owner_scoped_and_survives_remote_cleanup() {
+    dotenvy::dotenv().ok();
+    if std::env::var_os("CORTEX_TEST_DATABASE_URL").is_none() {
+        eprintln!("Skipping origin PostgreSQL roundtrip: test database not configured");
+        return;
+    }
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("test_input_origin_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            database::options(Target::Test)
+                .unwrap()
+                .options([("search_path", schema.as_str())]),
+        )
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let repo = Chats { pool: pool.clone() };
+    let caller = cortex_api::domain::models::identity::Caller {
+        app_id: "cortex".into(),
+        user_id: Some("origin-owner".into()),
+        is_admin: false,
+    };
+    let prepared = cortex_api::domain::services::chat_session::new_permanent(
+        &Config::default(),
+        &caller,
+        serde_json::from_value(
+            json!({"app_id":"cortex","chat_origin":"cli","text":"original phone prompt"}),
+        )
+        .unwrap(),
+        &[],
+        chrono::Utc::now(),
+    )
+    .unwrap_or_else(|_| panic!("prepare origin fixture"));
+    repo.save_accepted(&prepared).await.unwrap();
+    let store = PostgresRemoteCliStore::new(pool.clone(), test_documents().await);
+    let remote = store
+        .register("origin-owner", "phone", "android", true, 1, 60_000)
+        .await
+        .unwrap();
+    store
+        .bind_chat(
+            &remote.session_id,
+            "origin-owner",
+            prepared.input.session_id,
+            None,
+        )
+        .await
+        .unwrap();
+    let wrong = store
+        .send_prompt(
+            &remote.session_id,
+            "origin-owner",
+            "different prompt",
+            &[],
+            Some("web"),
+            2,
+            60_000,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let accepted = |command| json!({"event":"stage","stage":"accept","status":"started","message":"Accepted","turn_id":prepared.output.output_id,"command_id":command});
+    store
+        .post_cli_event(
+            &remote.session_id,
+            "origin-owner",
+            RemoteEventKind::Progress,
+            &accepted(wrong.id),
+            None,
+            3,
+            60_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.page_origins(
+            &prepared.scope,
+            prepared.input.session_id,
+            &[prepared.input.input_id]
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    let command = store
+        .send_prompt(
+            &remote.session_id,
+            "origin-owner",
+            &prepared.input.text,
+            &[],
+            Some("phone"),
+            4,
+            60_000,
+            60_000,
+        )
+        .await
+        .unwrap();
+    store
+        .post_cli_event(
+            &remote.session_id,
+            "origin-owner",
+            RemoteEventKind::Progress,
+            &accepted(command.id),
+            None,
+            5,
+            60_000,
+        )
+        .await
+        .unwrap();
+    let ids = [prepared.input.input_id];
+    let origins = repo
+        .page_origins(&prepared.scope, prepared.input.session_id, &ids)
+        .await
+        .unwrap();
+    assert_eq!(origins.get(&ids[0]).map(String::as_str), Some("phone"));
+    let foreign = cortex_api::domain::models::storage::AppUser {
+        app_id: "cortex".into(),
+        user_id: "other-owner".into(),
+    };
+    assert!(
+        repo.page_origins(&foreign, prepared.input.session_id, &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("DELETE FROM remote_cli_sessions WHERE session_id=$1")
+        .bind(Uuid::parse_str(&remote.session_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.page_origins(&prepared.scope, prepared.input.session_id, &ids)
+            .await
+            .unwrap(),
+        origins
+    );
+    sqlx::query("DELETE FROM chats WHERE session_id=$1")
+        .bind(prepared.input.session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_input_origins")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "actual provider staging endpoint; requires isolated test SQL/Valkey and real OS CLI; local models need already-ready Prism"]
+async fn live_loopback_staging_model_harness() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cortex_api=warn,cortex_api::dal::remote::openrouter=debug")
+        .try_init();
+    use cortex_api::domain::models::usage::{
+        CallUsage, LedgerUnavailable, Share, UsageLedger, WaitingCall,
+    };
+    struct QaLedger;
+    impl UsageLedger for QaLedger {
+        fn share<'a>(
+            &'a self,
+            _: &'a str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Pending<'a, Result<Share, LedgerUnavailable>> {
+            Box::pin(async {
+                Ok(Share {
+                    usage: Default::default(),
+                    weight: 1.0,
+                    loyalty: None,
+                })
+            })
+        }
+        fn record<'a>(&'a self, _: CallUsage) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn waiting<'a>(
+            &'a self,
+            _: Vec<WaitingCall>,
+        ) -> Pending<'a, Result<(), LedgerUnavailable>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    assert_eq!(std::env::var("CORTEX_STAGING_QA").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("CORTEX_TEST_REDIS_URL").as_deref(),
+        Ok("redis://127.0.0.1:16389/")
+    );
+    dotenvy::dotenv().ok();
+    let admin = database::connect(Target::Test).await.unwrap();
+    let schema = format!("qa_live_harness_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = database::options(Target::Test)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let qa_prism_url = std::env::var("CORTEX_STAGING_PRISM_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:29100".into());
+    assert!(
+        ["http://127.0.0.1:29100", "http://127.0.0.1:18005"].contains(&qa_prism_url.as_str()),
+        "only explicit loopback QA inference endpoints are permitted"
+    );
+    let config = Config {
+        prism_url: qa_prism_url.clone(),
+        hippocampus_url: "http://127.0.0.1:1".into(),
+        bonsai_enabled: true,
+        prism_server_path: "/opt/prism/current/llama-server".into(),
+        bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
+        prism_profile_path: "/run/prism/profile".into(),
+        ..Config::default()
+    };
+    let (_, cache) = RedisCache::from_test_environment().expect("isolated Valkey required");
+    let remote_cli = RemoteCliService::new(
+        Arc::new(PostgresRemoteCliStore::new(
+            pool.clone(),
+            test_documents().await,
+        )),
+        cache.clone(),
+        &config,
+    );
+    let queue = cortex_api::domain::services::balancer::Scheduler::new(Arc::new(QaLedger));
+    // Borrow only an already ready production endpoint. Staging never starts,
+    // stops, reconfigures or claims ownership of the shared model service.
+    struct BorrowedRuntime {
+        client: reqwest::Client,
+        base: String,
+    }
+    impl BorrowedRuntime {
+        async fn ready(
+            &self,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+        ) -> Result<bool, DriverError> {
+            let response = self
+                .client
+                .get(format!("{}/v1/models", self.base))
+                .send()
+                .await
+                .map_err(|_| DriverError::Ollama)?;
+            if !response.status().is_success() {
+                return Ok(false);
+            }
+            let value: Value = response.json().await.map_err(|_| DriverError::Ollama)?;
+            Ok(value["data"].as_array().is_some_and(|models| {
+                models.iter().any(|model| {
+                    Some(model["id"].as_str().unwrap_or("")) == profile.runtime_alias()
+                })
+            }))
+        }
+    }
+    impl cortex_api::dal::remote::prism::PrismProcessControl for BorrowedRuntime {
+        fn ensure<'a>(
+            &'a self,
+            _: &'a Config,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+            cancel: &'a mut watch::Receiver<bool>,
+        ) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async move {
+                if *cancel.borrow() {
+                    return Err(DriverError::Cancelled);
+                }
+                if self.ready(profile).await? {
+                    Ok(())
+                } else {
+                    Err(DriverError::Ollama)
+                }
+            })
+        }
+        fn stop<'a>(&'a self) -> Pending<'a, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn is_running<'a>(
+            &'a self,
+            profile: cortex_api::domain::models::model_profile::ModelProfile,
+        ) -> Pending<'a, Result<bool, DriverError>> {
+            Box::pin(self.ready(profile))
+        }
+    }
+    let supervisor = Arc::new(BorrowedRuntime {
+        base: qa_prism_url,
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
+    });
+    let prism = Arc::new(cortex_api::dal::remote::prism::Prism::managed(
+        config.clone(),
+        queue.clone(),
+        supervisor,
+    ));
+    struct QaDriver {
+        prism: Arc<cortex_api::dal::remote::prism::Prism>,
+        queue: cortex_api::domain::services::balancer::Scheduler,
+        calls: std::sync::atomic::AtomicU64,
+        receipt: std::sync::Mutex<std::fs::File>,
+    }
+    impl QaDriver {
+        fn record(&self, record: serde_json::Value) {
+            use std::io::Write;
+            let mut file = self.receipt.lock().unwrap();
+            writeln!(file, "{record}").unwrap();
+            file.flush().unwrap();
+        }
+    }
+    impl ModelDriver for QaDriver {
+        fn call<'a>(
+            &'a self,
+            output: &'a OutputModel,
+            input: CallInput,
+            events: mpsc::UnboundedSender<DriverEvent>,
+            cancel: watch::Receiver<bool>,
+        ) -> Pending<'a, Result<CallOutcome, DriverError>> {
+            Box::pin(async move {
+                let id = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.record(serde_json::json!({
+                    "event":"started", "call":id, "role":input.role,
+                    "model":output.model_id(), "output_id":output.output_id,
+                    "allow_tools":input.allow_tools, "tool_history_count":input.tool_history.len(),
+                    "context_tokens":input.context_tokens, "max_tokens":input.max_tokens,
+                }));
+                let result = if output.provider().is_some() {
+                    cortex_api::dal::remote::openrouter::call(
+                        output,
+                        input,
+                        events,
+                        cancel,
+                        &self.queue,
+                    )
+                    .await
+                } else {
+                    self.prism.call(output, input, events, cancel).await
+                };
+                match &result {
+                    Ok(outcome) => self.record(serde_json::json!({
+                        "event":"completed", "call":id,
+                        "text_bytes":outcome.text.len(),
+                        "exact_pass":outcome.text.trim().eq_ignore_ascii_case("PASS"),
+                        "tool_request":outcome.tool_request.is_some(),
+                        "has_error":outcome.error.is_some(),
+                        "input_tokens":outcome.usage.input_tokens,
+                        "output_tokens":outcome.usage.output_tokens,
+                        "usage_measured":outcome.usage_measured,
+                        "duration_ms":outcome.usage.total_ms,
+                    })),
+                    Err(_) => self.record(serde_json::json!({"event":"failed","call":id})),
+                }
+                result
+            })
+        }
+    }
+    // Content-free QA metrics only: no prompt, command, token stream, key or private reasoning.
+    let receipt_path =
+        std::env::var("CORTEX_STAGING_CALL_RECEIPT").expect("QA metrics path required");
+    let receipt = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(receipt_path)
+        .unwrap();
+    let driver = Arc::new(QaDriver {
+        prism,
+        queue,
+        calls: std::sync::atomic::AtomicU64::new(0),
+        receipt: std::sync::Mutex::new(receipt),
+    });
+    // QA-only in-memory run documents, with relational usage in the isolated
+    // SQL schema. Neither production nor test CouchDB run data is modified.
+    type QaDocs = Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>;
+    let docs = QaDocs::default();
+    let run_router = axum::Router::new()
+        .route(
+            "/runs/_all_docs",
+            axum::routing::post(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let db = docs.lock().unwrap();
+                    let rows = body["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|key| {
+                            let id = key.as_str()?;
+                            Some(match db.get(id) {
+                                Some(value) => serde_json::json!({"id":id,"key":id,"doc":value}),
+                                None => serde_json::json!({"key":id,"error":"not_found"}),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    axum::Json(serde_json::json!({"rows":rows}))
+                },
+            ),
+        )
+        .route(
+            "/runs/{id}",
+            axum::routing::get(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    match docs.lock().unwrap().get(&id).cloned() {
+                        Some(value) => axum::Json(value).into_response(),
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            )
+            .put(
+                |axum::extract::State(docs): axum::extract::State<QaDocs>,
+                 axum::extract::Path(id): axum::extract::Path<String>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    docs.lock().unwrap().insert(id, body);
+                    axum::Json(serde_json::json!({"ok":true}))
+                },
+            ),
+        )
+        .with_state(docs);
+    let run_listener = tokio::net::TcpListener::bind("127.0.0.1:18004")
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        axum::serve(run_listener, run_router).await.unwrap();
+    });
+    let runs = cortex_api::domain::services::agent_runs::AgentRunService::new(
+        Arc::new(PostgresAgentRunStore::new(pool.clone())),
+        120_000,
+        4,
+        2,
+        8192,
+    );
+    let (app, _) = build_real_app_router_with_agent_runs_and_driver_config(
+        pool, cache, remote_cli, runs, driver, config,
+    );
+    std::fs::write(
+        "/home/main-server/.cache/asodya-alignment-dec10/staging-sql-schema.txt",
+        &schema,
+    )
+    .unwrap();
+    // Only fixture wiring is skipped: no loyalty/retention/production-cache or
+    // production-memory writer is initialized. Main production entry is untouched.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:18003")
+        .await
+        .unwrap();
+    println!("Loopback staging ready; isolated SQL schema {schema}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }

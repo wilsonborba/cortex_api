@@ -28,6 +28,10 @@ pub enum CacheKey {
     ResearchCooldown(String),
     /// Cached conditional web page metadata and body (#128).
     ResearchPageCache(String),
+    /// Active conversation per-file manifest (#147).
+    ChatFilesManifest(String),
+    /// User-scoped realtime sync stream key (#147/#148).
+    UserSync(String),
 }
 impl CacheKey {
     pub fn name(&self) -> String {
@@ -48,6 +52,8 @@ impl CacheKey {
             Self::ResearchLimit(scope) => format!("cortex:research:limit:{scope}"),
             Self::ResearchCooldown(scope) => format!("cortex:research:cooldown:{scope}"),
             Self::ResearchPageCache(key) => format!("cortex:research:page:{key}"),
+            Self::ChatFilesManifest(id) => format!("cortex:chat:{id}:files"),
+            Self::UserSync(user) => format!("cortex:user:{user}:sync"),
         }
     }
 }

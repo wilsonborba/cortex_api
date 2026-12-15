@@ -280,6 +280,7 @@ struct GeneratedAnswer {
     tool_request: Option<crate::domain::models::tools::ToolRequest>,
     probabilities: bool,
     error: Option<DriverError>,
+    recoverable_tool_error: bool,
     tokens_per_second: Option<f64>,
 }
 
@@ -352,6 +353,10 @@ fn messages(input: &CallInput) -> Result<Vec<Value>, DriverError> {
     if !input.system.is_empty() {
         messages.push(json!({"role":"system","content":input.system}));
     }
+    for exchange in &input.conversation_history {
+        messages.push(json!({"role":"user","content":exchange.input}));
+        messages.push(json!({"role":"assistant","content":exchange.output}));
+    }
     messages.push(json!({"role":"user","content":input.prompt}));
     if let Some(prefix) = &input.prefix {
         messages.push(json!({"role":"assistant","content":prefix}));
@@ -384,25 +389,35 @@ impl Prism {
         existing_permit: Option<crate::domain::services::balancer::Permit>,
     ) -> Pending<'a, Result<CallOutcome, DriverError>> {
         Box::pin(async move {
+            let max_ctx = output
+                .local_profile()
+                .map_or(self.config.bonsai_context_tokens, |profile| {
+                    profile.context_tokens(&self.config)
+                })
+                .clamp(1024, 32_768);
             if !self.config.bonsai_enabled
                 || !self.config.prism_url_is_loopback()
-                || !output.profile().uses_prism()
+                || !output
+                    .local_profile()
+                    .is_some_and(|profile| profile.uses_prism())
                 || self.supervisor.is_none()
                 || !input.temperature.is_finite()
                 || input.temperature < 0.0
                 || input.max_tokens == 0
-                || input.context_tokens > 8192
+                || u64::from(input.context_tokens) > max_ctx
                 || input.max_tokens > input.context_tokens
-                || input.allow_tools && input.role != "answer"
+                || input.allow_tools && !matches!(input.role.as_str(), "answer" | "tool_verify")
             {
                 return Err(DriverError::InvalidInput);
             }
             let messages = messages(&input)?;
             let mut body = json!({
-                "model": output.profile().runtime_alias().ok_or(DriverError::InvalidInput)?,
+                "model": output.local_profile().and_then(|profile| profile.runtime_alias()).ok_or(DriverError::InvalidInput)?,
                 "messages": messages,
                 "temperature": input.temperature,
                 "max_tokens": input.max_tokens,
+                "repeat_penalty": 1.1,
+                "presence_penalty": 0.15,
                 "stream": true,
                 "stream_options": {"include_usage": true},
                 "chat_template_kwargs": {"enable_thinking": false},
@@ -410,7 +425,17 @@ impl Prism {
                 "add_generation_prompt": input.prefix.is_none(),
             });
             if input.allow_tools {
-                body["tools"] = crate::domain::models::tools::provider_definitions();
+                let mut schema_opts = input.tool_schema_options;
+                schema_opts.decisions = input.allow_decisions;
+                body["tools"] = if output.capability_profile().compact_tool_schemas
+                    && self.config.bench_ablation.compact_tool_schemas
+                {
+                    crate::domain::models::tools::compact_provider_definitions_with_options(
+                        schema_opts,
+                    )
+                } else {
+                    crate::domain::models::tools::provider_definitions_with_options(schema_opts)
+                };
                 // The output journal and CLI authorize one exact pending call at a time.
                 body["parallel_tool_calls"] = json!(false);
             }
@@ -437,7 +462,7 @@ impl Prism {
                 self.supervisor.as_ref().map(std::sync::Arc::clone),
             );
             drop(self.idle.gate.lock().await);
-            let profile = output.profile();
+            let profile = output.local_profile().ok_or(DriverError::InvalidInput)?;
             if let Some(supervisor) = &self.supervisor {
                 let alias = match profile.runtime_alias() {
                     Some(alias) => alias,
@@ -450,6 +475,7 @@ impl Prism {
                     model: alias.into(),
                 });
                 if let Err(err) = supervisor.ensure(&self.config, profile, &mut cancel).await {
+                    tracing::warn!(?err, role = %input.role, "Prism runtime did not start for the model request");
                     activity.mark_handled();
                     return Err(err);
                 }
@@ -484,6 +510,7 @@ impl Prism {
             .await
             .unwrap_or(Err(DriverError::Ollama));
             if let Err(error) = ready {
+                tracing::warn!(?error, role = %input.role, "Prism was not ready for the model request");
                 activity.mark_handled();
                 if let Some(supervisor) = &self.supervisor {
                     stop_owned_runtime(&self.idle, supervisor, None).await?;
@@ -529,6 +556,12 @@ impl Prism {
                         .iter()
                         .any(|w| error.contains(w));
                     if !request_probabilities || !unsupported_logprobs {
+                        tracing::warn!(
+                            status = status.as_u16(),
+                            role = %input.role,
+                            error = %error.chars().take(300).collect::<String>(),
+                            "Prism refused the model request"
+                        );
                         return Err(DriverError::Ollama);
                     }
                     request_probabilities = false;
@@ -724,24 +757,78 @@ impl Prism {
                         })
                     );
                 }
-                let (tool_request, tool_error) = if stream_error.is_some() || calls.is_empty() {
+                let mut recoverable_tool_error = false;
+                let (tool_request, tool_error) = if stream_error.is_some() {
                     (None, None)
-                } else if !input.allow_tools || calls.len() != 1 {
+                } else if calls.is_empty() {
+                    if let Some((xml_name, xml_args, cleaned)) =
+                        crate::domain::models::tools::extract_xml_tool_call(&text)
+                    {
+                        text = cleaned;
+                        if !input.allow_tools {
+                            (None, Some(DriverError::InvalidInput))
+                        } else {
+                            match crate::domain::models::tools::ToolRequest::from_provider_detailed(
+                                &xml_name, &xml_args,
+                            ) {
+                                Ok(req) => (Some(req), None),
+                                Err(val_err) => {
+                                    tracing::warn!(
+                                        tool_name = %xml_name,
+                                        issue = %val_err.issue,
+                                        "prism leaked <tool_call> failed validation"
+                                    );
+                                    let _ = events.send(DriverEvent::ToolValidationError(val_err));
+                                    recoverable_tool_error = true;
+                                    (None, Some(DriverError::InvalidInput))
+                                }
+                            }
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else if !input.allow_tools {
                     (None, Some(DriverError::InvalidInput))
                 } else {
-                    let (_, (id, name, arguments)) = calls.into_iter().next().expect("one call");
-                    let _provider_call_id = id;
-                    match serde_json::from_str::<Value>(&arguments)
-                        .map_err(|_| DriverError::InvalidInput)
-                        .and_then(|arguments| {
-                            crate::domain::models::tools::ToolRequest::from_provider(
-                                &name, arguments,
-                            )
-                            .map_err(|_| DriverError::InvalidInput)
-                        })
-                    {
-                        Ok(request) => (Some(request), None),
-                        Err(error) => (None, Some(error)),
+                    if calls.len() > 1 {
+                        tracing::warn!(
+                            tool_calls = calls.len(),
+                            "prism emitted multiple tool calls; selecting the first valid call"
+                        );
+                    }
+                    let mut selected = None;
+                    let mut first_validation_error = None;
+                    for (_, (id, name, arguments)) in calls {
+                        let _provider_call_id = id;
+                        match crate::domain::models::tools::ToolRequest::from_provider_detailed(
+                            &name,
+                            &arguments,
+                        ) {
+                            Ok(req) => {
+                                selected = Some(req);
+                                break;
+                            }
+                            Err(val_err) => {
+                                tracing::warn!(
+                                    tool_name = %name,
+                                    issue = %val_err.issue,
+                                    "ignoring invalid tool call from prism"
+                                );
+                                if first_validation_error.is_none() {
+                                    first_validation_error = Some(val_err);
+                                }
+                            }
+                        }
+                    }
+                    match selected {
+                        Some(request) => (Some(request), None),
+                        None => {
+                            if let Some(val_err) = first_validation_error {
+                                let _ = events.send(DriverEvent::ToolValidationError(val_err));
+                            }
+                            recoverable_tool_error = true;
+                            (None, Some(DriverError::InvalidInput))
+                        }
                     }
                 };
                 Ok(GeneratedAnswer {
@@ -753,6 +840,7 @@ impl Prism {
                     tool_request,
                     probabilities: request_probabilities,
                     error: stream_error.or(tool_error),
+                    recoverable_tool_error,
                     tokens_per_second,
                 })
             }.await;
@@ -765,10 +853,12 @@ impl Prism {
                 tool_request,
                 probabilities,
                 error,
+                recoverable_tool_error,
                 tokens_per_second,
             } = match generated_result {
                 Ok(generated) => generated,
                 Err(error) => {
+                    tracing::warn!(?error, role = %input.role, "Prism model request failed");
                     activity.mark_handled();
                     if let Some(supervisor) = &self.supervisor {
                         stop_owned_runtime(&self.idle, supervisor, None).await?;
@@ -779,6 +869,7 @@ impl Prism {
             let mut error = error;
             let mut stopped_on_error = false;
             if error.is_some()
+                && !recoverable_tool_error
                 && let Some(supervisor) = &self.supervisor
             {
                 stopped_on_error = true;
@@ -807,6 +898,7 @@ impl Prism {
             });
             let usage_measured = prompt_tokens.is_some() && completion_tokens.is_some();
             let usage = ModelCall {
+                provider_cost_nanodollars: None,
                 images: Some(0),
                 audio: None,
                 role: input.role.clone(),
@@ -919,14 +1011,24 @@ async fn readiness_json(
         _ = cancelled(cancel) => return Err(DriverError::Cancelled),
         response = client.get(url).send() => match response {
             Ok(response) => response,
-            Err(error) if error.is_connect() || error.is_timeout() => return Ok(None),
-            Err(_) => return Err(DriverError::Ollama),
+            // Refused, timed out or closed without a response: the runtime
+            // is starting or stopping, so it is not ready yet. The caller
+            // retries within its readiness limit and checks the unit each time.
+            Err(error) if !error.is_builder() => return Ok(None),
+            Err(_) => {
+                tracing::warn!("Prism readiness failed: the status request failed");
+                return Err(DriverError::Ollama);
+            }
         },
     };
     if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return Ok(None);
     }
     if !response.status().is_success() {
+        tracing::warn!(
+            status = response.status().as_u16(),
+            "Prism readiness failed: the status request was refused"
+        );
         return Err(DriverError::Ollama);
     }
     read_limited_json(response, 64 * 1024, cancel)
@@ -950,6 +1052,7 @@ async fn wait_for_ready(
         if let Some(supervisor) = supervisor
             && !supervisor.is_running(profile).await?
         {
+            tracing::warn!("Prism readiness failed: the supervised runtime is not running");
             return Err(DriverError::Ollama);
         }
         let Some(props) = readiness_json(client, format!("{base}/props"), cancel).await? else {
@@ -961,6 +1064,7 @@ async fn wait_for_ready(
         };
         let model_path = props.get("model_path").and_then(Value::as_str);
         if !model_path.is_some_and(|path| path.ends_with(expected_file)) {
+            tracing::warn!("Prism readiness failed: another model file is loaded");
             return Err(DriverError::Ollama);
         }
         let context_ready = props
@@ -997,11 +1101,13 @@ async fn wait_for_ready(
             .iter()
             .any(|model| model.get("id").and_then(Value::as_str) == Some(expected_alias))
         {
+            tracing::warn!("Prism readiness failed: the model alias is missing");
             return Err(DriverError::Ollama);
         }
         if let Some(supervisor) = supervisor
             && !supervisor.is_running(profile).await?
         {
+            tracing::warn!("Prism readiness failed: the supervised runtime is not running");
             return Err(DriverError::Ollama);
         }
         return Ok(());
@@ -1118,6 +1224,7 @@ mod tests {
         CallInput {
             role: "answer".into(),
             system: "system".into(),
+            conversation_history: vec![],
             prompt: "prompt".into(),
             images: vec![],
             temperature: 0.0,
@@ -1125,6 +1232,8 @@ mod tests {
             context_tokens: 8192,
             prefix: None,
             allow_tools: false,
+            allow_decisions: false,
+            tool_schema_options: Default::default(),
             tool_history: vec![],
         }
     }
@@ -1171,7 +1280,9 @@ mod tests {
                         assert!(headers.starts_with("POST /v1/chat/completions "));
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body["parallel_tool_calls"], false);
-                        assert!(body["tools"].as_array().is_some_and(|tools| tools.len() == 5));
+                        assert!(body["tools"].as_array().is_some_and(|tools| tools.len() == 7));
+                        assert!(body.get("repeat_penalty").is_some());
+                        assert!(body.get("presence_penalty").is_some());
                         assert!(body.get("logprobs").is_none());
                         assert!(body.get("top_logprobs").is_none());
                         let frames = [
@@ -1188,6 +1299,7 @@ mod tests {
         });
         let mut call = input();
         call.allow_tools = true;
+        call.role = "tool_verify".into();
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel) = watch::channel(false);
         let outcome = tokio::time::timeout(
@@ -1491,6 +1603,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_retries_a_status_request_that_a_stopping_runtime_closed() {
+        // Prism stops when idle and starts again on demand. A status request
+        // on a connection that the old process closes gets no response; that
+        // is "not ready yet", not a failed model call (1012).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = request(&mut stream).await;
+            drop(stream);
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let result = readiness_json(&client, format!("{base}/props"), &mut cancel).await;
+        assert!(matches!(result, Ok(None)), "{result:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancellation_holds_scheduler_until_owned_runtime_stop_finishes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1633,11 +1768,13 @@ mod tests {
     async fn cancellation_interrupts_a_stalled_readiness_body() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stalled, body_started) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = request(&mut stream).await;
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}").await.unwrap();
             stream.flush().await.unwrap();
+            stalled.send(()).unwrap();
             let mut buffer = [0; 8];
             let _ =
                 tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buffer))
@@ -1652,7 +1789,10 @@ mod tests {
             let prism = prism.clone();
             tokio::spawn(async move { prism.call(&output, input(), events, cancel).await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), body_started)
+            .await
+            .expect("readiness request should reach the stalled response")
+            .unwrap();
         cancel_tx.send(true).unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
@@ -2113,5 +2253,142 @@ mod tests {
         assert_eq!(sup_err.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(prism_err.last_idle_stop_failed());
         server_err.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaked_xml_tool_call_and_validation_event_preserve_supervisor() {
+        // Case 1: leaked <tool_call> XML block in text content resolves to ToolRequest
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Checking now.\\n<tool_call>{\\\"name\\\":\\\"view_file\\\",\\\"arguments\\\":\\\"{\\\\\\\"path\\\\\\\":\\\\\\\"src/alpha.rs\\\\\\\"}\\\"}</tool_call>\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (hdr, body) = request(&mut stream).await;
+                if hdr.starts_with("GET /props") {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"model_path":"/weights/bonsai25-official-PTQ1_0-mtp.gguf","default_generation_settings":{"n_ctx":8192}}"#,
+                    )
+                    .await;
+                    continue;
+                }
+                if hdr.starts_with("GET /v1/models") {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"data":[{"id":"bonsai25-official"}]}"#,
+                    )
+                    .await;
+                    continue;
+                }
+                assert!(hdr.starts_with("POST /v1/chat/completions "));
+                let body_json: Value = serde_json::from_slice(&body).unwrap();
+                assert!(
+                    body_json["tools"].to_string().len()
+                        < crate::domain::models::tools::provider_definitions(true)
+                            .to_string()
+                            .len()
+                );
+                reply(&mut stream, "200 OK", "text/event-stream", sse.as_bytes()).await;
+                break;
+            }
+        });
+        let queue = Scheduler::new(Arc::new(EmptyLedger));
+        let sup = Arc::new(FakeProcessControl {
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let prism = Prism::managed(
+            Config {
+                prism_url: base,
+                bonsai_enabled: true,
+                ollama_keep_alive: "2m".into(),
+                ..Config::default()
+            },
+            queue,
+            sup.clone(),
+        );
+        let mut inp = input();
+        inp.allow_tools = true;
+        let output = test_output();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_ctx, cancel) = watch::channel(false);
+        let outcome = prism.call(&output, inp, events, cancel).await.unwrap();
+        assert_eq!(outcome.text, "Checking now.");
+        let req = outcome.tool_request.expect("xml tool call recovered");
+        assert_eq!(req.name, crate::domain::models::tools::ToolName::ViewFile);
+        assert_eq!(req.arguments["path"], "src/alpha.rs");
+        assert_eq!(sup.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.await.unwrap();
+
+        // Case 2: malformed tool_calls emits ToolValidationError without stopping supervisor
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}", listener2.local_addr().unwrap());
+        let sse2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cwd\\\":\\\"/tmp\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":8}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let server2 = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener2.accept().await.unwrap();
+                let (hdr, _) = request(&mut stream).await;
+                if hdr.starts_with("GET /props") {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"model_path":"/weights/bonsai25-official-PTQ1_0-mtp.gguf","default_generation_settings":{"n_ctx":8192}}"#,
+                    )
+                    .await;
+                    continue;
+                }
+                if hdr.starts_with("GET /v1/models") {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"data":[{"id":"bonsai25-official"}]}"#,
+                    )
+                    .await;
+                    continue;
+                }
+                assert!(hdr.starts_with("POST /v1/chat/completions "));
+                reply(&mut stream, "200 OK", "text/event-stream", sse2.as_bytes()).await;
+                break;
+            }
+        });
+        let prism2 = Prism::managed(
+            Config {
+                prism_url: base2,
+                bonsai_enabled: true,
+                ollama_keep_alive: "2m".into(),
+                ..Config::default()
+            },
+            Scheduler::new(Arc::new(EmptyLedger)),
+            sup.clone(),
+        );
+        let mut inp2 = input();
+        inp2.allow_tools = true;
+        let (events2, mut rx2) = mpsc::unbounded_channel();
+        let (_ctx2, cancel2) = watch::channel(false);
+        let outcome2 = prism2.call(&output, inp2, events2, cancel2).await.unwrap();
+        assert_eq!(outcome2.error, Some(DriverError::InvalidInput));
+        let mut saw_validation = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if let DriverEvent::ToolValidationError(err) = ev {
+                assert_eq!(err.tool_name, "run_command");
+                assert!(err.issue.contains("argv"));
+                saw_validation = true;
+            }
+        }
+        assert!(saw_validation);
+        assert_eq!(sup.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server2.await.unwrap();
     }
 }

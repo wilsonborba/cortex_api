@@ -25,6 +25,10 @@ impl StoredEvent {
                 self.name.as_str(),
                 "stage"
                     | "step"
+                    | "commentary"
+                    | "task_progress"
+                    | "server_tool_proposed"
+                    | "server_tool_observed"
                     | "sources"
                     | "memories"
                     | "thinking"
@@ -72,6 +76,12 @@ impl StoredEvent {
                                             | "grep_search"
                                             | "replace_file_content"
                                             | "run_command"
+                                            | "process_status"
+                                            | "process_stop"
+                                            | "list_account_conversations"
+                                            | "list_account_files"
+                                            | "search_memory"
+                                            | "web_search"
                                             | "invoke_subagent"
                                     )
                                 })

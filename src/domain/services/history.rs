@@ -14,6 +14,7 @@ pub struct History {
     cache: RedisCache,
     limit: usize,
     lifetime: Lifetime,
+    compactions: Option<crate::dal::local::history_summaries::HistorySummaries>,
 }
 impl History {
     pub fn new(repo: Chats, cache: RedisCache, config: &Config) -> Result<Self, CacheError> {
@@ -22,6 +23,30 @@ impl History {
             cache,
             limit: config.history_cache_exchanges,
             lifetime: Lifetime::new(config.history_cache_ttl)?,
+            compactions: None,
+        })
+    }
+    pub fn with_compaction_documents(
+        mut self,
+        documents: crate::dal::local::remote_documents::RemoteDocuments,
+    ) -> Self {
+        self.compactions = Some(crate::dal::local::history_summaries::HistorySummaries {
+            chats: self.repo.clone(),
+            documents,
+        });
+        self
+    }
+    pub fn compactions(&self) -> Option<&crate::dal::local::history_summaries::HistorySummaries> {
+        self.compactions.as_ref()
+    }
+    pub fn execution_ledgers(
+        &self,
+    ) -> Option<crate::dal::local::execution_ledgers::ExecutionLedgers> {
+        self.compactions.as_ref().map(|compactions| {
+            crate::dal::local::execution_ledgers::ExecutionLedgers {
+                chats: compactions.chats.clone(),
+                documents: compactions.documents.clone(),
+            }
         })
     }
     pub async fn recent(
@@ -29,6 +54,13 @@ impl History {
         scope: &AppUser,
         session: Uuid,
     ) -> Result<Vec<HistoryExchange>, StorageError> {
+        Ok(self.recent_with_count(scope, session).await?.exchanges)
+    }
+    pub async fn recent_with_count(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+    ) -> Result<RecentHistory, StorageError> {
         // Always check SQL ownership and the immutable-completion count first.
         // A slow old cache write cannot hide a more recent completed exchange.
         let count = self
@@ -45,7 +77,10 @@ impl History {
             && cached.completed_count == count
             && cached.exchanges.len() <= self.limit
         {
-            return Ok(cached.exchanges);
+            return Ok(RecentHistory {
+                completed_count: count as u64,
+                exchanges: cached.exchanges,
+            });
         }
         let exchanges = self.repo.recent_history(scope, session, self.limit).await?;
         let cached = CachedHistory {
@@ -63,7 +98,10 @@ impl History {
                 self.lifetime,
             )
             .await;
-        Ok(exchanges)
+        Ok(RecentHistory {
+            completed_count: count as u64,
+            exchanges,
+        })
     }
     pub async fn files(
         &self,
@@ -85,5 +123,38 @@ impl History {
         // Cache faults never undo the permanent SQL answer.
         let _ = self.recent(scope, output.session_id).await;
         Ok(())
+    }
+
+    pub fn cache(&self) -> &RedisCache {
+        &self.cache
+    }
+
+    pub async fn load_file_manifest(
+        &self,
+        session: Uuid,
+    ) -> Option<crate::domain::models::harness::SessionFileManifest> {
+        let key = CacheKey::ChatFilesManifest(session.to_string());
+        let value = self.cache.get(&key).await.ok().flatten()?;
+        serde_json::from_value(value).ok().filter(
+            |m: &crate::domain::models::harness::SessionFileManifest| m.session_id == session,
+        )
+    }
+
+    pub async fn save_file_manifest(
+        &self,
+        manifest: &crate::domain::models::harness::SessionFileManifest,
+    ) {
+        let key = CacheKey::ChatFilesManifest(manifest.session_id.to_string());
+        if let Ok(value) = serde_json::to_value(manifest) {
+            let _ = self.cache.put(&key, &value, self.lifetime).await;
+        }
+    }
+
+    pub async fn clear_chat_caches(&self, sessions: &[Uuid]) {
+        for session in sessions {
+            let id = session.to_string();
+            let _ = self.cache.remove(&CacheKey::History(id.clone())).await;
+            let _ = self.cache.remove(&CacheKey::ChatFilesManifest(id)).await;
+        }
     }
 }

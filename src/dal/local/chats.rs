@@ -30,6 +30,30 @@ impl Chats {
     pub async fn insert_input(&self, s: &AppUser, i: &ChatInput) -> Result<(), StorageError> {
         inserted(sqlx::query("INSERT INTO chat_inputs(input_id,session_id,text,needs_web,web_mode,use_memory,memory_topic,thinking,created_at,model_id) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM chats WHERE session_id=$2 AND app_id=$11 AND user_id=$12").bind(i.input_id).bind(i.session_id).bind(&i.text).bind(i.needs_web).bind(&i.web_mode).bind(i.use_memory).bind(&i.memory_topic).bind(i.thinking).bind(i.created_at).bind(&i.model_id).bind(&s.app_id).bind(&s.user_id).execute(&self.pool).await?.rows_affected())
     }
+    pub async fn record_steer_input(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        model_id: &str,
+        text: &str,
+    ) -> Result<Uuid, StorageError> {
+        let input_id = Uuid::now_v7();
+        let input = ChatInput {
+            input_id,
+            session_id: session,
+            text: text.to_owned(),
+            needs_web: false,
+            web_mode: "fast".into(),
+            use_memory: false,
+            memory_topic: None,
+            thinking: false,
+            model_id: model_id.to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        self.insert_input(scope, &input).await?;
+        Ok(input_id)
+    }
+
     pub async fn input(&self, s: &AppUser, id: Uuid) -> Result<Option<ChatInput>, StorageError> {
         Ok(sqlx::query_as("SELECT i.* FROM chat_inputs i JOIN chats c USING(session_id) WHERE i.input_id=$1 AND c.app_id=$2 AND c.user_id=$3").bind(id).bind(&s.app_id).bind(&s.user_id).fetch_optional(&self.pool).await?)
     }
@@ -39,6 +63,27 @@ impl Chats {
     pub async fn files(&self, s: &AppUser, id: Uuid) -> Result<Vec<InputFile>, StorageError> {
         Ok(sqlx::query_as("SELECT f.* FROM chat_input_files f JOIN chat_inputs i USING(input_id) JOIN chats c USING(session_id) WHERE f.input_id=$1 AND c.app_id=$2 AND c.user_id=$3 ORDER BY f.position").bind(id).bind(&s.app_id).bind(&s.user_id).fetch_all(&self.pool).await?)
     }
+    pub async fn page_origins(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        inputs: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>, StorageError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT origin.input_id, origin.origin FROM chat_input_origins origin
+             JOIN chat_inputs input USING(input_id) JOIN chats chat USING(session_id)
+             WHERE chat.session_id=$1 AND chat.app_id=$2 AND chat.user_id=$3
+             AND input.input_id=ANY($4)",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .bind(inputs)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn page_files(
         &self,
         scope: &AppUser,
@@ -110,6 +155,26 @@ impl Chats {
     ) -> Result<Option<i64>, StorageError> {
         Ok(sqlx::query_scalar("SELECT (SELECT count(*) FROM chat_outputs o WHERE o.session_id=c.session_id AND o.status='done') FROM chats c WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3").bind(session).bind(&scope.app_id).bind(&scope.user_id).fetch_optional(&self.pool).await?)
     }
+    /// Eligible completed turns before a continuation's source input. Later
+    /// turns are intentionally outside its context and are not reported omitted.
+    pub async fn history_count_before_output(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        output: Uuid,
+    ) -> Result<u64, StorageError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chats c
+             JOIN chat_inputs boundary ON boundary.session_id=c.session_id
+             JOIN chat_outputs source ON source.input_id=boundary.input_id AND source.session_id=c.session_id
+             JOIN chat_inputs i ON i.session_id=c.session_id
+             JOIN chat_outputs o ON o.input_id=i.input_id AND o.session_id=c.session_id
+             WHERE c.session_id=$1 AND c.app_id=$2 AND c.user_id=$3 AND source.output_id=$4
+             AND o.status='done' AND (i.created_at,i.input_id)<(boundary.created_at,boundary.input_id)"
+        ).bind(session).bind(&scope.app_id).bind(&scope.user_id).bind(output).fetch_one(&self.pool).await?;
+        Ok(count as u64)
+    }
+
     pub async fn recent_history(
         &self,
         scope: &AppUser,
@@ -153,7 +218,90 @@ impl Chats {
     }
 }
 
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct AccountConversationRow {
+    pub session_id: Uuid,
+    pub title: String,
+    pub origin: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub remote_shared: bool,
+    pub message_count: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct AccountFileRow {
+    pub file_id: String,
+    pub memory_id: String,
+    pub session_id: Uuid,
+    pub chat_title: String,
+    pub origin: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl Chats {
+    /// List caller-owned top-level conversations across origins cleanly.
+    pub async fn list_account_conversations(
+        &self,
+        user: &str,
+        origin_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AccountConversationRow>, StorageError> {
+        let clamped = limit.clamp(1, 50);
+        Ok(sqlx::query_as(
+            "SELECT c.session_id,
+                    c.title,
+                    c.chat_origin::text AS origin,
+                    c.updated_at,
+                    (c.remote_shared_at IS NOT NULL) AS remote_shared,
+                    (SELECT COUNT(*) FROM chat_inputs i WHERE i.session_id = c.session_id) AS message_count
+             FROM chats c
+             WHERE c.user_id = $1
+               AND c.is_agent_child = false
+               AND (
+                   $2::text IS NULL
+                   OR $2 = 'all'
+                   OR c.chat_origin::text = $2
+                   OR ($2 = 'android' AND c.remote_shared_at IS NOT NULL)
+               )
+             ORDER BY c.is_pinned DESC, c.updated_at DESC, c.session_id DESC
+             LIMIT $3",
+        )
+        .bind(user)
+        .bind(origin_filter)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// List caller-owned attached and stored files across chats cleanly.
+    pub async fn list_account_files(
+        &self,
+        user: &str,
+        limit: i64,
+    ) -> Result<Vec<AccountFileRow>, StorageError> {
+        let clamped = limit.clamp(1, 50);
+        Ok(sqlx::query_as(
+            "SELECT f.file_id,
+                    f.memory_id,
+                    c.session_id,
+                    c.title AS chat_title,
+                    c.chat_origin::text AS origin,
+                    MAX(i.created_at) AS created_at
+             FROM chat_input_files f
+             JOIN chat_inputs i USING (input_id)
+             JOIN chats c USING (session_id)
+             WHERE c.user_id = $1
+               AND c.is_agent_child = false
+             GROUP BY f.file_id, f.memory_id, c.session_id, c.title, c.chat_origin
+             ORDER BY MAX(i.created_at) DESC, f.file_id DESC
+             LIMIT $2",
+        )
+        .bind(user)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// The app comes from the owned chat, not from a caller override.
     pub async fn owned_chat(
         &self,
@@ -168,6 +316,22 @@ impl Chats {
                 .await?,
         )
     }
+    pub async fn mark_remote_shared(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chats SET remote_shared_at = COALESCE(remote_shared_at, $4) WHERE session_id=$1 AND app_id=$2 AND user_id=$3")
+            .bind(session)
+            .bind(&scope.app_id)
+            .bind(&scope.user_id)
+            .bind(at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_chats(
         &self,
         user: &str,
@@ -195,7 +359,10 @@ impl Chats {
                 SELECT $1::uuid AS session_id
                 UNION
                 SELECT ch.child_chat_session_id
-                FROM remote_cli_children ch
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
                 JOIN tree t ON ch.parent_chat_session_id = t.session_id
                 WHERE ch.child_chat_session_id IS NOT NULL
             )
@@ -228,7 +395,10 @@ impl Chats {
                 SELECT $1::uuid AS session_id
                 UNION
                 SELECT ch.child_chat_session_id
-                FROM remote_cli_children ch
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
                 JOIN tree t ON ch.parent_chat_session_id = t.session_id
                 WHERE ch.child_chat_session_id IS NOT NULL
             )
@@ -308,6 +478,260 @@ impl Chats {
             ChatPatch::Pin { is_pinned } => (None, Some(*is_pinned)),
         };
         sqlx::query_as("UPDATE chats SET title=COALESCE($4,title),is_pinned=COALESCE($5,is_pinned) WHERE session_id=$1 AND app_id=$2 AND user_id=$3 RETURNING *").bind(session).bind(&scope.app_id).bind(&scope.user_id).bind(title).bind(pin).fetch_optional(&self.pool).await?.ok_or(StorageError::NotFound)
+    }
+}
+
+pub type ChatSettingsOverrideRow = (
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+    Option<String>,
+);
+
+impl Chats {
+    pub async fn user_defaults(
+        &self,
+        user: &str,
+    ) -> Result<crate::domain::models::settings::UserChatDefaults, StorageError> {
+        let row: Option<crate::domain::models::settings::UserChatDefaults> = sqlx::query_as(
+            "SELECT user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at
+             FROM user_chat_defaults
+             WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or_else(|| {
+            crate::domain::models::settings::UserChatDefaults::with_default_values(user)
+        }))
+    }
+
+    pub async fn upsert_user_defaults(
+        &self,
+        user: &str,
+        patch: &crate::domain::models::settings::UserChatDefaultsPatch,
+    ) -> Result<crate::domain::models::settings::UserChatDefaults, StorageError> {
+        let current = self.user_defaults(user).await?;
+        let effort = patch
+            .effort
+            .map(|v| v.as_str().to_owned())
+            .unwrap_or(current.effort);
+        let memory_scope = patch
+            .memory_scope
+            .map(|v| v.as_str().to_owned())
+            .unwrap_or(current.memory_scope);
+        let thinking = patch.thinking.unwrap_or(current.thinking);
+        let needs_web = patch.needs_web.unwrap_or(current.needs_web);
+        let web_mode = patch
+            .web_mode
+            .map(|v| match v {
+                crate::domain::models::run_record::WebMode::Fast => "fast".to_owned(),
+                crate::domain::models::run_record::WebMode::Medium => "medium".to_owned(),
+                crate::domain::models::run_record::WebMode::Deep => "deep".to_owned(),
+            })
+            .unwrap_or(current.web_mode);
+        let cli_auto_update = patch.cli_auto_update.unwrap_or(current.cli_auto_update);
+        let model_id = patch.model_id.clone().unwrap_or(current.model_id);
+        Ok(sqlx::query_as(
+            "INSERT INTO user_chat_defaults (user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+             ON CONFLICT (user_id) DO UPDATE SET
+                effort = EXCLUDED.effort,
+                memory_scope = EXCLUDED.memory_scope,
+                thinking = EXCLUDED.thinking,
+                needs_web = EXCLUDED.needs_web,
+                web_mode = EXCLUDED.web_mode,
+                cli_auto_update = EXCLUDED.cli_auto_update,
+                model_id = EXCLUDED.model_id,
+                updated_at = now()
+             RETURNING user_id, effort, memory_scope, thinking, needs_web, web_mode, cli_auto_update, model_id, updated_at",
+        )
+        .bind(user)
+        .bind(&effort)
+        .bind(&memory_scope)
+        .bind(thinking)
+        .bind(needs_web)
+        .bind(&web_mode)
+        .bind(cli_auto_update)
+        .bind(model_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn chat_settings_overrides(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+    ) -> Result<ChatSettingsOverrideRow, StorageError> {
+        let row: Option<ChatSettingsOverrideRow> = sqlx::query_as(
+            "SELECT effort_override, memory_scope_override, thinking_override, needs_web_override, web_mode_override
+             FROM chats
+             WHERE session_id = $1 AND app_id = $2 AND user_id = $3",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or(StorageError::NotFound)
+    }
+
+    pub async fn patch_chat_settings(
+        &self,
+        scope: &AppUser,
+        session: Uuid,
+        patch: &crate::domain::models::settings::ChatSettingsOverrides,
+    ) -> Result<(), StorageError> {
+        let current = self.chat_settings_overrides(scope, session).await?;
+        let effort = match patch.effort_override {
+            Some(Some(v)) => Some(v.as_str().to_owned()),
+            Some(None) => None,
+            None => current.0,
+        };
+        let memory_scope = match patch.memory_scope_override {
+            Some(Some(v)) => Some(v.as_str().to_owned()),
+            Some(None) => None,
+            None => current.1,
+        };
+        let thinking = patch.thinking_override.unwrap_or(current.2);
+        let needs_web = patch.needs_web_override.unwrap_or(current.3);
+        let web_mode = match patch.web_mode_override {
+            Some(Some(v)) => Some(match v {
+                crate::domain::models::run_record::WebMode::Fast => "fast".to_owned(),
+                crate::domain::models::run_record::WebMode::Medium => "medium".to_owned(),
+                crate::domain::models::run_record::WebMode::Deep => "deep".to_owned(),
+            }),
+            Some(None) => None,
+            None => current.4,
+        };
+        let rows = sqlx::query(
+            "UPDATE chats SET
+                effort_override = $4,
+                memory_scope_override = $5,
+                thinking_override = $6,
+                needs_web_override = $7,
+                web_mode_override = $8,
+                updated_at = now()
+             WHERE session_id = $1 AND app_id = $2 AND user_id = $3",
+        )
+        .bind(session)
+        .bind(&scope.app_id)
+        .bind(&scope.user_id)
+        .bind(effort)
+        .bind(memory_scope)
+        .bind(thinking)
+        .bind(needs_web)
+        .bind(web_mode)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        inserted(rows)
+    }
+
+    pub async fn set_input_effort_and_scope(
+        &self,
+        input_id: Uuid,
+        effort: &str,
+        memory_scope: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE chat_inputs SET effort = $2, memory_scope = $3 WHERE input_id = $1")
+            .bind(input_id)
+            .bind(effort)
+            .bind(memory_scope)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn tree_session_and_remote_ids(
+        &self,
+        session: Uuid,
+    ) -> Result<(Vec<Uuid>, Vec<Uuid>), StorageError> {
+        let tree_ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE tree AS (
+                SELECT $1::uuid AS session_id
+                UNION
+                SELECT ch.child_chat_session_id
+                FROM (
+                  SELECT parent_chat_session_id,child_chat_session_id FROM remote_cli_children
+                  UNION SELECT parent_chat_session_id,child_chat_session_id FROM chat_output_work_child_chats
+                ) ch
+                JOIN tree t ON ch.parent_chat_session_id = t.session_id
+                WHERE ch.child_chat_session_id IS NOT NULL
+            )
+            SELECT session_id FROM tree",
+        )
+        .bind(session)
+        .fetch_all(&self.pool)
+        .await?;
+        let remote_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT session_id FROM remote_cli_sessions WHERE chat_session_id = ANY($1)",
+        )
+        .bind(&tree_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((tree_ids, remote_ids))
+    }
+
+    pub async fn upsert_harness_plan(
+        &self,
+        plan: &crate::domain::models::harness::HarnessPlanRecord,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO harness_plans (plan_id, session_id, user_id, effort, status, goal, current_stage, verification_status, critic_status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (plan_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                current_stage = EXCLUDED.current_stage,
+                verification_status = EXCLUDED.verification_status,
+                critic_status = EXCLUDED.critic_status,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(plan.plan_id)
+        .bind(plan.session_id)
+        .bind(&plan.user_id)
+        .bind(&plan.effort)
+        .bind(&plan.status)
+        .bind(&plan.goal)
+        .bind(&plan.current_stage)
+        .bind(&plan.verification_status)
+        .bind(&plan.critic_status)
+        .bind(plan.created_at)
+        .bind(plan.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_harness_subtask(
+        &self,
+        subtask: &crate::domain::models::harness::HarnessSubtaskRecord,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO harness_subtasks (subtask_id, plan_id, step_order, kind, status, target_ref, summary, attempts, last_error, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (subtask_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                summary = EXCLUDED.summary,
+                attempts = EXCLUDED.attempts,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(subtask.subtask_id)
+        .bind(subtask.plan_id)
+        .bind(subtask.step_order)
+        .bind(&subtask.kind)
+        .bind(&subtask.status)
+        .bind(&subtask.target_ref)
+        .bind(&subtask.summary)
+        .bind(subtask.attempts)
+        .bind(&subtask.last_error)
+        .bind(subtask.created_at)
+        .bind(subtask.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

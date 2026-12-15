@@ -10,6 +10,8 @@ use uuid::Uuid;
 type Error = RemoteCliError;
 const SCHEMA: &str = "remote_event";
 const VERSION: i32 = 1;
+pub const SCHEMA_FILE_ARTIFACTS: &str = "file_artifacts";
+pub const VERSION_FILE_ARTIFACTS: i32 = 1;
 #[derive(Clone)]
 pub struct RemoteDocuments {
     couch: RunStore,
@@ -57,6 +59,186 @@ impl RemoteDocuments {
         read_validated_document(&self.couch, SCHEMA, VERSION, id, version)
             .await
             .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn store_history_summary(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        summary: &str,
+    ) -> Result<(), Error> {
+        if summary.trim().is_empty() || summary.len() > 8192 {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            "history_summary",
+            1,
+            id,
+            &json!({"summary":summary}),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_history_summary(&self, id: Uuid, version: i32) -> Result<String, Error> {
+        let payload = read_validated_document(&self.couch, "history_summary", 1, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if payload.as_object().is_none_or(|object| object.len() != 1) {
+            return Err(Error::Unavailable);
+        }
+        payload["summary"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
+            .map(str::to_owned)
+            .ok_or(Error::Unavailable)
+    }
+
+    pub async fn store_public_work(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        payload: &crate::domain::models::public_work::PublicWorkPayload,
+    ) -> Result<(), Error> {
+        use crate::domain::models::public_work::{SCHEMA, VERSION};
+        if !payload.valid() {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            SCHEMA,
+            VERSION,
+            id,
+            &serde_json::to_value(payload).map_err(|_| Error::Unavailable)?,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_public_work(
+        &self,
+        id: Uuid,
+        version: i32,
+    ) -> Result<crate::domain::models::public_work::PublicWorkPayload, Error> {
+        use crate::domain::models::public_work::{PublicWorkPayload, SCHEMA, VERSION};
+        let value = read_validated_document(&self.couch, SCHEMA, VERSION, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let payload: PublicWorkPayload =
+            serde_json::from_value(value).map_err(|_| Error::Unavailable)?;
+        if !payload.valid() {
+            return Err(Error::Unavailable);
+        }
+        Ok(payload)
+    }
+
+    pub async fn store_execution_ledger(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        ledger: &crate::domain::models::execution_ledger::ExecutionLedger,
+    ) -> Result<(), Error> {
+        let encoded = serde_json::to_string(ledger).map_err(|_| Error::Unavailable)?;
+        if encoded.len() > 32_768 {
+            return Err(Error::Unavailable);
+        }
+        validate_and_store_document(
+            &self.couch,
+            tx,
+            "remote_document_cleanup",
+            "execution_ledger",
+            1,
+            id,
+            &json!({"schema_version": u64::from(ledger.schema_version), "ledger": encoded}),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn read_execution_ledger(
+        &self,
+        id: Uuid,
+        version: i32,
+    ) -> Result<crate::domain::models::execution_ledger::ExecutionLedger, Error> {
+        let payload = read_validated_document(&self.couch, "execution_ledger", 1, id, version)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let encoded = payload["ledger"].as_str().ok_or(Error::Unavailable)?;
+        serde_json::from_str(encoded).map_err(|_| Error::Unavailable)
+    }
+
+    pub async fn upsert_chat_file_artifact(
+        &self,
+        pool: &PgPool,
+        session_id: Uuid,
+        file_id: &str,
+        payload: &Value,
+    ) -> Result<(), Error> {
+        let id = Self::reserve(pool).await?;
+        let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+        validate_and_store_document(
+            &self.couch,
+            &mut tx,
+            "remote_document_cleanup",
+            SCHEMA_FILE_ARTIFACTS,
+            VERSION_FILE_ARTIFACTS,
+            id,
+            payload,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO chat_file_artifact_links (document_id, session_id, file_id, schema_name, schema_version, updated_at)
+             VALUES ($1, $2, $3, $4, $5, now())
+             ON CONFLICT (session_id, file_id)
+             DO UPDATE SET document_id = EXCLUDED.document_id, updated_at = now()",
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(file_id)
+        .bind(SCHEMA_FILE_ARTIFACTS)
+        .bind(VERSION_FILE_ARTIFACTS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        tx.commit().await.map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    pub async fn read_chat_file_artifact(
+        &self,
+        pool: &PgPool,
+        session_id: Uuid,
+        file_id: &str,
+    ) -> Result<Option<Value>, Error> {
+        let row: Option<(Uuid, i32)> = sqlx::query_as(
+            "SELECT document_id, schema_version
+             FROM chat_file_artifact_links
+             WHERE session_id = $1 AND file_id = $2",
+        )
+        .bind(session_id)
+        .bind(file_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        let Some((doc_id, version)) = row else {
+            return Ok(None);
+        };
+        read_validated_document(
+            &self.couch,
+            SCHEMA_FILE_ARTIFACTS,
+            VERSION_FILE_ARTIFACTS,
+            doc_id,
+            version,
+        )
+        .await
+        .map(Some)
+        .map_err(|_| Error::Unavailable)
     }
     pub async fn clean(&self, pool: &PgPool) -> Result<(), Error> {
         for _ in 0..64 {

@@ -1,3 +1,4 @@
+pub mod apple_artifacts;
 pub mod cache;
 pub mod model_router;
 pub mod ollama;
@@ -21,3 +22,5 @@ pub mod timing;
 pub mod web_page;
 
 pub mod loyalty;
+
+pub mod openrouter;

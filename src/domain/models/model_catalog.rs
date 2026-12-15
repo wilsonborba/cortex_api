@@ -48,7 +48,7 @@ impl From<&Config> for ModelsData {
             } else {
                 ModelProfile::legacy_default().id()
             },
-            max_input_tokens: config.max_input_tokens(),
+            max_input_tokens: ModelProfile::legacy_default().max_input_tokens(config),
             estimate_rule: config.input_estimate_rule(),
         }
     }
@@ -69,7 +69,7 @@ mod tests {
         let enabled = ModelsData::from(&config);
         assert_eq!(enabled.models.len(), 3);
         assert_eq!(enabled.default_model_id, "bonsai25-uncensored");
-        assert_eq!(ModelProfile::Bonsai25Official.context_tokens(&config), 8192);
+        assert_eq!(ModelProfile::Bonsai25Official.context_tokens(&config), 32_768);
     }
 }
 

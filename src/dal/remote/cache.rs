@@ -16,7 +16,7 @@ impl RedisCache {
     pub fn from_environment() -> Self {
         Self::new(
             std::env::var("CORTEX_REDIS_URL").ok().as_deref(),
-            Config::default().cache_operation_timeout,
+            Config::cache_operation_timeout_from_env(),
         )
     }
     /// Reads only `CORTEX_TEST_REDIS_URL` for isolated cache tests.
@@ -38,21 +38,30 @@ impl RedisCache {
             timeout,
         }
     }
-    async fn connection(&self) -> Result<MultiplexedConnection, CacheError> {
-        let mut saved = self.connection.lock().await;
-        if let Some(connection) = saved.as_ref() {
-            return Ok(connection.clone());
+    async fn connection(&self, force_reconnect: bool) -> Result<MultiplexedConnection, CacheError> {
+        {
+            let mut saved = self.connection.lock().await;
+            if force_reconnect {
+                *saved = None;
+            } else if let Some(connection) = saved.as_ref() {
+                return Ok(connection.clone());
+            }
         }
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(self.timeout)
             .set_response_timeout(self.timeout);
-        let connection = self
-            .client
-            .as_ref()
-            .ok_or(CacheError::Unavailable)?
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(|_| CacheError::Unavailable)?;
+        let client = self.client.as_ref().ok_or(CacheError::Unavailable)?;
+        let connection = tokio::time::timeout(
+            self.timeout,
+            client.get_multiplexed_async_connection_with_config(&config),
+        )
+        .await
+        .map_err(|_| CacheError::Unavailable)?
+        .map_err(|_| CacheError::Unavailable)?;
+        let mut saved = self.connection.lock().await;
+        if let Some(existing) = saved.as_ref() {
+            return Ok(existing.clone());
+        }
         *saved = Some(connection.clone());
         Ok(connection)
     }
@@ -60,21 +69,31 @@ impl RedisCache {
         &self,
         command: &redis::Cmd,
     ) -> Result<T, CacheError> {
-        let result = tokio::time::timeout(self.timeout, async {
-            let mut connection = self.connection().await?;
-            command
-                .query_async(&mut connection)
-                .await
-                .map_err(|_| CacheError::Unavailable)
-        })
-        .await
-        .unwrap_or(Err(CacheError::Unavailable));
-        if result.is_err()
-            && let Ok(mut saved) = self.connection.try_lock()
-        {
-            *saved = None;
+        for attempt in 0..2 {
+            let mut connection = match self.connection(attempt > 0).await {
+                Ok(conn) => conn,
+                Err(_) if attempt == 0 => continue,
+                Err(err) => return Err(err),
+            };
+            let outcome = tokio::time::timeout(
+                self.timeout,
+                command.query_async::<T>(&mut connection),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(_)) | Err(_) => {
+                    if let Ok(mut saved) = self.connection.try_lock() {
+                        *saved = None;
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(CacheError::Unavailable);
+                }
+            }
         }
-        result
+        Err(CacheError::Unavailable)
     }
     pub async fn put(
         &self,
@@ -163,5 +182,108 @@ impl RedisCache {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::RedisCache;
+
+    fn parse_resp_commands(buf: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(buf);
+        let mut lines = text.split("\r\n").peekable();
+        let mut cmds = Vec::new();
+        while let Some(line) = lines.next() {
+            if let Some(count_str) = line.strip_prefix('*')
+                && let Ok(count) = count_str.parse::<usize>()
+            {
+                let mut first_arg = None;
+                for i in 0..count {
+                    let Some(len_line) = lines.next() else {
+                        break;
+                    };
+                    let Some(val) = lines.next() else {
+                        break;
+                    };
+                    if i == 0 && len_line.starts_with('$') {
+                        first_arg = Some(val.to_ascii_uppercase());
+                    }
+                }
+                if let Some(cmd) = first_arg {
+                    cmds.push(cmd);
+                }
+            }
+        }
+        cmds
+    }
+
+    #[tokio::test]
+    async fn redis_cache_retries_once_on_transient_stall_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = eval_calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = server_calls.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    'conn: loop {
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        for cmd in parse_resp_commands(&buf[..n]) {
+                            match cmd.as_str() {
+                                "HELLO" => {
+                                    let _ = socket.write_all(b"-ERR unknown command 'HELLO'\r\n").await;
+                                }
+                                "PING" => {
+                                    let _ = socket.write_all(b"+PONG\r\n").await;
+                                }
+                                "CLIENT" | "SET" => {
+                                    let _ = socket.write_all(b"+OK\r\n").await;
+                                }
+                                "EVAL" => {
+                                    let count = calls.fetch_add(1, Ordering::SeqCst);
+                                    if count == 0 {
+                                        // Stall first EVAL past the 80 ms timeout and close so the
+                                        // client reconnects cleanly on retry.
+                                        tokio::time::sleep(Duration::from_millis(140)).await;
+                                        break 'conn;
+                                    }
+                                    let _ = socket.write_all(b":1\r\n").await;
+                                }
+                                _ => {
+                                    let _ = socket.write_all(b"+OK\r\n").await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("redis://{addr}");
+        let cache = RedisCache::new(Some(&url), Duration::from_millis(80));
+        let value: i64 = cache
+            .execute(redis::cmd("EVAL").arg("return 1").arg(0))
+            .await
+            .expect("retry after single transient timeout succeeds");
+        assert_eq!(value, 1);
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
     }
 }

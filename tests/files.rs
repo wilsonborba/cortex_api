@@ -65,11 +65,11 @@ async fn node(
         .lock()
         .unwrap()
         .push((format!("node {id}"), q.clone()));
-    if id != "resource:r-a" || q["user_id"] != "alice" {
+    if id != "resource:r-a" || q["user_uuid_id"] != "alice" {
         return (StatusCode::NOT_FOUND, Json(json!({"detail":"not found"}))).into_response();
     }
     Json(json!({"data":{"nodes":[
-        {"id":"m-a","node_type":"memory","label":"a.txt","metadata":{"id":"m-a","workspace_id":"cortex","app_id":"cortex","user_id":"alice"}},
+        {"id":"m-a","node_type":"memory","label":"a.txt","metadata":{"id":"m-a","workspace_id":"cortex","app_id":"cortex","user_uuid_id":"alice"}},
         {"id":"resource:r-a","node_type":"file","label":"a.txt","metadata":{}}],
         "edges":[{"source_id":"m-a","target_id":"resource:r-a","edge_type":"attachment"}],"truncated":false,
         "node":{"id":"resource:r-a"}}})).into_response()
@@ -83,7 +83,7 @@ async fn content(
         .lock()
         .unwrap()
         .push((format!("content {id}"), q.clone()));
-    if id != "r-a" || q["user_id"] != "alice" {
+    if id != "r-a" || q["user_uuid_id"] != "alice" {
         return (StatusCode::NOT_FOUND, Json(json!({"detail":"not found"}))).into_response();
     }
     (
@@ -421,7 +421,7 @@ async fn upload_sends_file_scope_and_text_in_one_call() {
     assert_eq!(kind, "save");
     assert_eq!(f["workspace_id"], "cortex");
     assert_eq!(f["app_id"], "cortex");
-    assert_eq!(f["user_id"], "alice");
+    assert_eq!(f["user_uuid_id"], "alice");
     assert_eq!(f["extracted_text"], "hello world");
     assert_eq!(f["file"], "hello world");
     assert_eq!(f["file_name"], "a.txt");
@@ -501,25 +501,25 @@ async fn selected_audio_passes_only_requested_intervals_to_transcriber() {
     assert!(double.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
-async fn extraction_failure_still_saves_with_empty_text() {
+async fn unreadable_uploads_are_refused_before_hippocampus() {
     let (double, config) = server().await;
-    let (status, body) = upload(
-        app(&config, no_redis()),
-        Some("alice"),
-        &[
-            ("app_id", None, "cortex"),
-            ("file", Some("application/octet-stream"), "raw"),
-        ],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["data"]["file_id"], "r-a");
-    let calls = double.calls.lock().unwrap();
-    assert_eq!(calls[0].1["extracted_text"], "");
-    assert_eq!(calls[0].1["file"], "raw");
+    for (kind, value, number) in [
+        ("application/octet-stream", "\u{1}\u{2}binary", 1030),
+        ("text/plain", "   ", 1032),
+    ] {
+        let (status, body) = upload(
+            app(&config, no_redis()),
+            Some("alice"),
+            &[("app_id", None, "cortex"), ("file", Some(kind), value)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["error_number"], number);
+    }
+    assert!(double.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
-async fn save_failure_is_a_file_not_saved_notice() {
+async fn save_failure_is_a_file_not_saved_error() {
     let (double, config) = server().await;
     double.fail.store(true, Ordering::SeqCst);
     let (status, body) = upload(
@@ -531,8 +531,8 @@ async fn save_failure_is_a_file_not_saved_notice() {
         ],
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"]["notice_number"], 1040);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["data"]["error_number"], 1040);
     assert!(body["data"].get("file_id").is_none());
 }
 #[tokio::test]
@@ -587,7 +587,7 @@ async fn download_checks_scope_first_and_other_user_gets_an_error() {
             ["node resource:r-a", "content r-a"]
         );
         assert_eq!(calls[1].1["workspace_id"], "cortex");
-        assert_eq!(calls[1].1["user_id"], "alice");
+        assert_eq!(calls[1].1["user_uuid_id"], "alice");
     }
     let (status, body) = send(
         app(&config, no_redis()),
@@ -705,22 +705,34 @@ async fn temporary_upload_stays_in_redis() {
 }
 
 #[tokio::test]
-async fn audio_is_transcribed_and_a_failure_still_saves_the_file() {
+async fn audio_and_video_are_transcribed_and_failures_are_explicit() {
     let (double, config) = server().await;
-    for (bytes, expected) in [("ok audio", "spoken text"), ("broken", "")] {
+    for kind in ["audio/ogg", "video/mp4"] {
         let (status, body) = upload(
             app(&config, no_redis()),
             Some("alice"),
-            &[
-                ("app_id", None, "cortex"),
-                ("file", Some("audio/ogg"), bytes),
-            ],
+            &[("app_id", None, "cortex"), ("file", Some(kind), "ok media")],
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(
             double.calls.lock().unwrap().last().unwrap().1["extracted_text"],
-            expected
+            "spoken text"
         );
     }
+    let saved = double.calls.lock().unwrap().len();
+    for (bytes, number) in [("broken", 1049), ("silent", 1063)] {
+        let (status, body) = upload(
+            app(&config, no_redis()),
+            Some("alice"),
+            &[
+                ("app_id", None, "cortex"),
+                ("file", Some("video/mp4"), bytes),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["data"]["error_number"], number);
+    }
+    assert_eq!(double.calls.lock().unwrap().len(), saved);
 }

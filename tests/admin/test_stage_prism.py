@@ -21,7 +21,7 @@ SPEC.loader.exec_module(stager)
 def write_contract(deploy, entries):
     contract = {
         "schema_version": "1.0.0",
-        "service": {"unit_name": "prism.service", "loopback_address": "127.0.0.1", "fixed_port": 49100, "cortex_binding": "cortex-api.service"},
+        "service": {"unit_name": "prism.service", "loopback_address": "127.0.0.1", "fixed_port": 29100, "cortex_binding": "cortex-api.service"},
         "profiles": {name: {"model_path": values[0], "model_sha256": values[1], "runtime_alias": values[2]} for name, values in stager.PROFILE_BINDINGS.items()},
         "runtime_server": {"path": "/opt/prism/current/llama-server", "sha256": next(item["sha256"] for item in entries if item["path"] == "llama-server")},
         "staged_files": [],

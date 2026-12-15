@@ -1,3 +1,4 @@
+pub mod apple_releases;
 pub mod balancer;
 pub mod community_research;
 pub mod files;
@@ -50,3 +51,6 @@ pub mod telemetry_reads;
 pub mod temporary;
 pub mod thinking;
 pub mod transcription;
+pub mod user_sync;
+
+pub mod history_compaction;

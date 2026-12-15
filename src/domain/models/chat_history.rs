@@ -50,11 +50,21 @@ pub struct OutputDetails {
 }
 #[derive(Serialize)]
 pub struct OutputRunMetadata {
+    /// Existing typed operational phases, owner-checked with the run identity.
+    pub stages: Vec<crate::domain::models::run_record::StageRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cost: Option<OutputProviderCost>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_number: Option<u16>,
     pub total_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<OutputTokenCounts>,
+}
+#[derive(Serialize)]
+pub struct OutputProviderCost {
+    /// Provider-reported USD, rounded to the nearest billionth of a dollar.
+    pub usd: Option<String>,
+    pub complete: bool,
 }
 #[derive(Serialize)]
 pub struct OutputTokenCounts {
@@ -67,11 +77,25 @@ pub struct ChatWithMemory {
     #[serde(flatten)]
     pub chat: Chat,
     pub memory_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_scope_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_override: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_web_override: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_mode_override: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AttachmentRef {
     pub file_id: String,
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 #[derive(Serialize)]
 pub struct ChatPage {
@@ -79,5 +103,8 @@ pub struct ChatPage {
     pub inputs: Vec<ChatInput>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub input_attachments: std::collections::HashMap<Uuid, Vec<AttachmentRef>>,
+    /// Verified remote origins only; absent legacy/local origins stay unknown.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub input_origins: std::collections::HashMap<Uuid, String>,
     pub outputs: Vec<OutputDetails>,
 }

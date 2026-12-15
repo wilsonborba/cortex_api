@@ -426,6 +426,8 @@ pub struct RemoteCliSessionView {
     pub session_id: String,
     pub device_name: String,
     pub platform: String,
+    #[serde(default)]
+    pub workspace_path: String,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
     pub phone_control: bool,
@@ -445,6 +447,7 @@ pub struct RemoteCliSessionRecord {
     pub session_id: String,
     pub device_name: String,
     pub platform: String,
+    pub workspace_path: String,
     pub last_seen_ms: u64,
     pub phone_control: bool,
     pub cli_connected: bool,
@@ -473,6 +476,29 @@ pub trait RemoteCliStore: Send + Sync {
         now_ms: u64,
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_workspace<'a>(
+        &'a self,
+        owner_user: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        workspace_path: &'a str,
+        phone_control: bool,
+        now_ms: u64,
+        session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
+        let _ = workspace_path;
+        self.register(
+            owner_user,
+            device_name,
+            platform,
+            phone_control,
+            now_ms,
+            session_ttl_ms,
+        )
+    }
 
     fn heartbeat<'a>(
         &'a self,
@@ -621,6 +647,7 @@ struct MemSession {
     owner_user: String,
     device_name: String,
     platform: String,
+    workspace_path: String,
     phone_control: bool,
     last_seen_ms: u64,
     cli_connected: bool,
@@ -662,6 +689,29 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
         session_ttl_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
     {
+        self.register_with_workspace(
+            owner_user,
+            device_name,
+            platform,
+            "",
+            phone_control,
+            now_ms,
+            session_ttl_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_workspace<'a>(
+        &'a self,
+        owner_user: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        workspace_path: &'a str,
+        phone_control: bool,
+        now_ms: u64,
+        session_ttl_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteCliSessionRecord, RemoteCliError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let sid = Uuid::now_v7().to_string();
             let rec = MemSession {
@@ -669,6 +719,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 owner_user: owner_user.to_string(),
                 device_name: device_name.to_string(),
                 platform: platform.to_string(),
+                workspace_path: workspace_path.to_string(),
                 phone_control,
                 last_seen_ms: now_ms,
                 cli_connected: phone_control,
@@ -686,6 +737,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: rec.session_id.clone(),
                 device_name: rec.device_name.clone(),
                 platform: rec.platform.clone(),
+                workspace_path: rec.workspace_path.clone(),
                 last_seen_ms: rec.last_seen_ms,
                 phone_control: rec.phone_control,
                 cli_connected: rec.cli_connected,
@@ -715,6 +767,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: s.session_id.clone(),
                 device_name: s.device_name.clone(),
                 platform: s.platform.clone(),
+                workspace_path: s.workspace_path.clone(),
                 last_seen_ms: s.last_seen_ms,
                 phone_control: s.phone_control,
                 cli_connected: s.cli_connected,
@@ -758,6 +811,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                     session_id: s.session_id.clone(),
                     device_name: s.device_name.clone(),
                     platform: s.platform.clone(),
+                    workspace_path: s.workspace_path.clone(),
                     last_seen_ms: s.last_seen_ms,
                     phone_control: s.phone_control,
                     cli_connected: s.cli_connected,
@@ -792,6 +846,7 @@ impl RemoteCliStore for InMemoryRemoteCliStore {
                 session_id: session.session_id.clone(),
                 device_name: session.device_name.clone(),
                 platform: session.platform.clone(),
+                workspace_path: session.workspace_path.clone(),
                 last_seen_ms: session.last_seen_ms,
                 phone_control: session.phone_control,
                 cli_connected: session.cli_connected,
@@ -1563,6 +1618,43 @@ mod local_session_tests {
     }
 
     #[tokio::test]
+    async fn approval_delivery_supports_private_execution_without_phone_presence() {
+        let svc = RemoteCliService::in_memory(15_000, 10_000, 1_000);
+        let private = svc
+            .register_with_phone_control("alice", "local", "linux", false, 100)
+            .await
+            .unwrap();
+        let payload = serde_json::json!({"approval_id": "private-action", "action": "cwd: /tmp\ncommand: [ls]"});
+        svc.post_output_approval_request(&private.session_id, "alice", payload.clone(), 101)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.post_output_approval_request(&private.session_id, "bob", payload.clone(), 102)
+                .await,
+            Err(RemoteCliError::Forbidden)
+        );
+        assert!(svc.list_sessions("alice", 103).await.unwrap().is_empty());
+        assert!(matches!(
+            svc.ctrl_events_since(&private.session_id, "alice", 0).await,
+            Err(RemoteCliError::NotFound)
+        ));
+        let phone = svc
+            .register("alice", "phone-enabled", "linux", 104)
+            .await
+            .unwrap();
+        svc.post_output_approval_request(&phone.session_id, "alice", payload.clone(), 105)
+            .await
+            .unwrap();
+        let (events, _) = svc
+            .ctrl_events_since(&phone.session_id, "alice", 0)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, RemoteEventKind::ApprovalRequest);
+        assert_eq!(events[0].payload, payload);
+    }
+
+    #[tokio::test]
     async fn legacy_session_registration_keeps_phone_control_enabled() {
         let store = InMemoryRemoteCliStore::default();
         let session = store
@@ -1608,6 +1700,7 @@ mod local_session_tests {
 #[derive(Clone)]
 pub struct RemoteCliService {
     store: Arc<dyn RemoteCliStore>,
+    file_metadata: Option<crate::dal::remote::hippocampus::Hippocampus>,
     cache: RedisCache,
     reconnect_window_ms: u64,
     command_ttl_ms: u64,
@@ -1626,6 +1719,7 @@ impl RemoteCliService {
     pub fn new(store: Arc<dyn RemoteCliStore>, cache: RedisCache, config: &Config) -> Self {
         Self {
             store,
+            file_metadata: None,
             cache,
             reconnect_window_ms: config.remote_cli_reconnect_window.as_millis() as u64,
             command_ttl_ms: config.remote_cli_command_ttl.as_millis() as u64,
@@ -1644,6 +1738,7 @@ impl RemoteCliService {
     ) -> Self {
         Self {
             store,
+            file_metadata: None,
             cache,
             reconnect_window_ms,
             command_ttl_ms,
@@ -1651,6 +1746,14 @@ impl RemoteCliService {
             local_cli_tx: Arc::new(RwLock::new(HashMap::new())),
             local_ctrl_tx: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn with_file_metadata(
+        mut self,
+        source: crate::dal::remote::hippocampus::Hippocampus,
+    ) -> Self {
+        self.file_metadata = Some(source);
+        self
     }
 
     pub fn in_memory(reconnect_window_ms: u64, command_ttl_ms: u64, session_ttl_ms: u64) -> Self {
@@ -1758,6 +1861,19 @@ impl RemoteCliService {
         phone_control: bool,
         now_ms: u64,
     ) -> Result<RemoteCliSessionView, RemoteCliError> {
+        self.register_with_workspace(owner_user, device_name, platform, "", phone_control, now_ms)
+            .await
+    }
+
+    pub async fn register_with_workspace(
+        &self,
+        owner_user: &str,
+        device_name: &str,
+        platform: &str,
+        workspace_path: &str,
+        phone_control: bool,
+        now_ms: u64,
+    ) -> Result<RemoteCliSessionView, RemoteCliError> {
         if device_name.trim().is_empty() || platform.trim().is_empty() {
             return Err(RemoteCliError::BadRequest(
                 "device_name and platform are required".into(),
@@ -1765,10 +1881,11 @@ impl RemoteCliService {
         }
         let rec = self
             .store
-            .register(
+            .register_with_workspace(
                 owner_user,
                 device_name.trim(),
                 platform.trim(),
+                workspace_path.trim(),
                 phone_control,
                 now_ms,
                 self.session_ttl_ms,
@@ -1781,6 +1898,7 @@ impl RemoteCliService {
             session_id: rec.session_id,
             device_name: rec.device_name,
             platform: rec.platform,
+            workspace_path: rec.workspace_path,
             last_seen_ms: rec.last_seen_ms,
             expires_at_ms: now_ms.saturating_add(self.session_ttl_ms),
             phone_control,
@@ -1824,6 +1942,7 @@ impl RemoteCliService {
             session_id: rec.session_id,
             device_name: rec.device_name,
             platform: rec.platform,
+            workspace_path: rec.workspace_path,
             last_seen_ms: rec.last_seen_ms,
             expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
             phone_control: rec.phone_control,
@@ -1900,6 +2019,7 @@ impl RemoteCliService {
                     session_id: rec.session_id,
                     device_name: rec.device_name,
                     platform: rec.platform,
+                    workspace_path: rec.workspace_path,
                     last_seen_ms: rec.last_seen_ms,
                     expires_at_ms: rec.last_seen_ms.saturating_add(self.session_ttl_ms),
                     phone_control: rec.phone_control,
@@ -1974,6 +2094,30 @@ impl RemoteCliService {
         self.notify_cli(session_id, ev.id).await;
         self.notify_ctrl(session_id, 0).await;
         Ok(ev)
+    }
+
+    /// Private execution sessions use the same approval ledger without exposing
+    /// a phone-control event stream. Validate the owner even when no event is sent.
+    pub async fn post_output_approval_request(
+        &self,
+        session_id: &str,
+        caller: &str,
+        payload: serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), RemoteCliError> {
+        let session = self.store.heartbeat(session_id, caller, now_ms).await?;
+        if session.phone_control {
+            self.post_cli_event(
+                session_id,
+                caller,
+                RemoteEventKind::ApprovalRequest,
+                payload,
+                None,
+                now_ms,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn post_cli_event(
@@ -2059,6 +2203,75 @@ impl RemoteCliService {
         Ok(ev)
     }
 
+    /// Server-side turn lifecycle bridge for Section 27: publishes a durable
+    /// `turn_lifecycle` progress event to phone-controlled sessions bound to
+    /// `chat_session_id` without modifying CLI online presence.
+    pub async fn publish_turn_lifecycle(
+        &self,
+        caller: &str,
+        chat_session_id: Uuid,
+        status: &str,
+        output_id: Option<Uuid>,
+        error_number: Option<u16>,
+        now_ms: u64,
+    ) {
+        if caller.trim().is_empty() {
+            return;
+        }
+        let Ok(sessions) = self
+            .store
+            .list_sessions(caller, now_ms, self.session_ttl_ms)
+            .await
+        else {
+            return;
+        };
+        let target = chat_session_id.to_string();
+        for rec in sessions
+            .into_iter()
+            .filter(|rec| rec.phone_control && rec.chat_session_id.as_deref() == Some(target.as_str()))
+        {
+            let message = match error_number {
+                Some(code) => format!("Turn {status} (error {code})"),
+                None => format!("Turn {status}"),
+            };
+            let (kind, mut payload) = match status {
+                "done" | "failed" | "cancelled" => (
+                    RemoteEventKind::TurnEnd,
+                    serde_json::json!({
+                        "status": status,
+                        "message": message,
+                    }),
+                ),
+                _ => (
+                    RemoteEventKind::Progress,
+                    serde_json::json!({
+                        "stage": "turn_lifecycle",
+                        "status": status,
+                        "message": message,
+                    }),
+                ),
+            };
+            if let Some(oid) = output_id {
+                payload["turn_id"] = serde_json::json!(oid.to_string());
+            }
+            if let Ok(ev) = self
+                .store
+                .post_cli_event(
+                    &rec.session_id,
+                    caller,
+                    kind,
+                    &payload,
+                    None,
+                    now_ms,
+                    self.session_ttl_ms,
+                )
+                .await
+            {
+                self.notify_ctrl(&rec.session_id, ev.id).await;
+            }
+        }
+    }
+
     pub async fn expire_pending_commands(&self, now_ms: u64) -> Result<usize, RemoteCliError> {
         let touched = self.store.expire_pending_commands(now_ms).await?;
         let count = touched.len();
@@ -2082,10 +2295,47 @@ impl RemoteCliService {
     ) -> Result<(Vec<RemoteCliEvent>, broadcast::Receiver<u64>), RemoteCliError> {
         self.store.require_phone_control(session_id, caller).await?;
         let rx = Self::local_subscribe(&self.local_cli_tx, session_id).await;
-        let replay = self
+        let mut replay = self
             .store
             .cli_commands_since(session_id, caller, after_cursor)
             .await?;
+        if let Some(source) = &self.file_metadata {
+            let ids = replay
+                .iter()
+                .filter(|ev| ev.kind == RemoteEventKind::Prompt)
+                .filter_map(|ev| ev.payload["file_ids"].as_array())
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>();
+            if !ids.is_empty() {
+                let scope = crate::domain::models::storage::AppUser {
+                    app_id: "cortex".into(),
+                    user_id: caller.into(),
+                };
+                // Display metadata must never consume the 10-second command delivery window.
+                if let Ok(found) = tokio::time::timeout(
+                    Duration::from_millis(700),
+                    source.attachment_refs(&scope, ids),
+                )
+                .await
+                {
+                    for event in replay
+                        .iter_mut()
+                        .filter(|ev| ev.kind == RemoteEventKind::Prompt)
+                    {
+                        if let Some(ids) = event.payload["file_ids"].as_array() {
+                            let files: Vec<_> = ids
+                                .iter()
+                                .filter_map(|id| found.get(id.as_str()?))
+                                .collect();
+                            if !files.is_empty() {
+                                event.payload["attachments"] = serde_json::json!(files);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok((replay, rx))
     }
 

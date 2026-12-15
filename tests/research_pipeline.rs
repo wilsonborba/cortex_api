@@ -104,6 +104,7 @@ impl ModelDriver for TestModelDriver {
                 inspection: None,
                 text,
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: input.role,

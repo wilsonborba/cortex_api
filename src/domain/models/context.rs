@@ -37,11 +37,20 @@ pub struct ContextInput {
     pub bot_persona: Option<ContextText>,
     pub named_personas: Vec<ContextText>,
     pub files: Vec<ContextText>,
+    /// Canonical excerpts explicitly attached to this input, allocated before history.
+    pub current_attachments: Vec<ContextText>,
     /// Required caller-selected project instructions, inserted before ranked files.
     pub workspace_context: Option<ContextText>,
     pub memories: Vec<ContextText>,
     pub web: Vec<ContextText>,
+    /// Tokens the later model call adds to the assembled system text and
+    /// prompt: the role instruction and the tool schemas. Assembly keeps
+    /// room for them, so the call keeps its output reserve.
+    pub call_tokens: u64,
 }
+/// The label before the question at the end of every prompt.
+pub const QUESTION_LABEL: &str = "\nQuestion: ";
+
 #[derive(Clone)]
 pub struct AssembledContext {
     pub question: String,

@@ -65,8 +65,9 @@ impl EventSink {
                 CallStreamRole::Thinking { role, round } => {
                     NativeEvent::Thinking { role, round, text }
                 }
-                CallStreamRole::Queries => return,
+                CallStreamRole::Queries | CallStreamRole::Context | CallStreamRole::Draft => return,
             },
+            DriverEvent::ToolValidationError(_) => return,
         };
         self.send(event);
     }

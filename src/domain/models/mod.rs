@@ -46,5 +46,12 @@ pub mod tools;
 pub mod loyalty;
 
 pub mod exchange_memory;
-
+pub mod harness;
 pub mod inspection;
+pub mod settings;
+
+pub mod provider;
+
+pub mod command_safety;
+pub mod execution_ledger;
+pub mod public_work;

@@ -116,6 +116,10 @@ impl WebRetriever {
         self.fast = self.fast.with_robots(enforce);
         self
     }
+    pub async fn fast_search(&self, query: &str, events: &EventSink) -> GatheredWeb {
+        self.fast.gather(query, true, events).await
+    }
+
     pub async fn gather(
         &self,
         input: WebInput<'_>,

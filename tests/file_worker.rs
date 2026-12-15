@@ -62,9 +62,21 @@ async fn text_and_docx_give_the_same_text_local_and_remote() {
         assert!(a.0.contains("HERON-42"), "{name}");
         assert_eq!(a, b, "{name}");
     }
-    // A worker error keeps its own number; the file fails, nothing else stops.
+    // Plain UTF-8 text with an unknown type is still read as text.
     let a = text(&local, file("facts.txt", "application/x-unknown")).await;
-    let b = text(&remote, file("facts.txt", "application/x-unknown")).await;
+    assert!(a.0.contains("HERON-42"));
+    assert_eq!(
+        a,
+        text(&remote, file("facts.txt", "application/x-unknown")).await
+    );
+    // A worker error keeps its own number; the file fails, nothing else stops.
+    let binary = || DocumentFile {
+        name: "blob.bin".into(),
+        content_type: "application/x-unknown".into(),
+        bytes: Arc::new(vec![0, 1, 2, 255]),
+    };
+    let a = text(&local, binary()).await;
+    let b = text(&remote, binary()).await;
     assert_eq!(a.1, Some(process_numbers::FILE_TYPE.number));
     assert_eq!(a, b);
 }
@@ -202,6 +214,7 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
     let input = CallInput {
         role: "answer".into(),
         system: String::new(),
+        conversation_history: vec![],
         prompt: "What is in the image?".into(),
         images: vec!["aW1hZ2U=".into()],
         temperature: 0.0,
@@ -209,6 +222,8 @@ async fn remote_vision_uses_the_other_ollama_url_and_still_counts() {
         context_tokens: config.model_context_tokens as u32,
         prefix: None,
         allow_tools: false,
+        allow_decisions: false,
+        tool_schema_options: Default::default(),
         tool_history: vec![],
     };
     let outcome = driver.call(&model, input, tx, cancel).await.unwrap();

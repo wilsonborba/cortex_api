@@ -26,6 +26,8 @@ pub struct Config {
     pub thinking_work_instruction: String,
     pub thinking_check_instruction: String,
     pub thinking_final_instruction: String,
+    /// Added to the answer call when the turn offers tools (cortex_api#160).
+    pub tool_instruction: String,
     pub temporary_ttl: std::time::Duration,
     pub file_bytes: usize,
     pub file_form_overhead: usize,
@@ -54,6 +56,9 @@ pub struct Config {
     pub search_adapters: Vec<SearchEngine>,
     pub duckduckgo_html_url: String,
     pub wikipedia_api_url: String,
+    pub google_news_rss_url: String,
+    pub bing_news_rss_url: String,
+    pub duckduckgo_instant_url: String,
     pub web_user_agent: String,
     pub web_search_timeout: std::time::Duration,
     pub search_results_per_adapter: usize,
@@ -83,6 +88,8 @@ pub struct Config {
     pub shield_cpu_threads: usize,
     pub context_format: ContextFormat,
     pub history_context_tokens: u64,
+    pub history_compaction_keep_recent: usize,
+    pub history_compaction_batch_exchanges: usize,
     pub memory_context_tokens: u64,
     pub memory_context_count: usize,
     pub persona_context_tokens: u64,
@@ -90,8 +97,13 @@ pub struct Config {
     pub context_chunk_count: usize,
     pub chunks_per_page: usize,
     pub system_instruction: String,
-    pub system_token_reserve: u64,
+    /// Copies of the question the published input rule counts. The prompt
+    /// repeats only a short question (`question_repeat_max_tokens`), and the
+    /// budget keeps room for that, so clients count one copy (cortex_api#159).
     pub question_copies: u64,
+    /// A question up to this size also opens the prompt, so a small model
+    /// keeps it in view across long texts. A longer question is sent once.
+    pub question_repeat_max_tokens: u64,
     pub answer_token_reserve: u64,
     pub thinking_notes_token_reserve: u64,
     pub text_model: String,
@@ -118,10 +130,24 @@ pub struct Config {
     /// T1 is opt-in through the service environment; no model is loaded at startup.
     pub bonsai_enabled: bool,
     pub model_context_tokens: u64,
+    /// Calibrated context size for Bonsai T1 variants (default 16384; supports
+    /// 8192, 16384, 24576, 32768 via CORTEX_BONSAI_CONTEXT_TOKENS).
+    pub bonsai_context_tokens: u64,
+    pub bench_ablation: crate::domain::models::model_profile::HarnessAblationProfile,
+    /// External BYOK context cap, independent of the local runtime allocation.
+    /// Provider metadata and any remaining per-agent budget can reduce it.
+    pub openrouter_context_tokens: u64,
     pub ollama_keep_alive: String,
     pub ollama_connect_timeout: std::time::Duration,
     pub ollama_max_frame_bytes: usize,
     pub token_estimate_bytes_per_token: u64,
+    /// Bytes per token for the fixed texts Cortex writes itself: instructions
+    /// and tool schemas. Measured with the Bonsai tokenizer on 2026-12-10 they
+    /// take 3.9 to 4.8 bytes per token, also as the chat template renders
+    /// them; 2 keeps a margin. User and retrieved texts keep
+    /// `token_estimate_bytes_per_token`, because numbers, hashes and base64
+    /// can take one token per byte (cortex_api#159).
+    pub fixed_text_bytes_per_token: u64,
     pub chat_template_token_reserve: u64,
     pub usage_window_hours: i64,
     pub usage_bucket_ttl: std::time::Duration,
@@ -166,6 +192,103 @@ impl Config {
         })
     }
 
+    pub fn cache_operation_timeout_from_env() -> std::time::Duration {
+        let ms = std::env::var("CORTEX_CACHE_OP_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1500, |v| v.clamp(50, 30_000));
+        std::time::Duration::from_millis(ms)
+    }
+
+    pub fn shield_threshold_from_env() -> Option<f32> {
+        std::env::var("CORTEX_SHIELD_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+    }
+
+    pub fn bonsai_context_tokens_from_env() -> Option<u64> {
+        std::env::var("CORTEX_BONSAI_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| matches!(*v, 8192 | 16_384 | 24_576 | 32_768))
+    }
+
+    pub fn model_context_tokens_from_env() -> Option<u64> {
+        std::env::var("CORTEX_MODEL_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (8192..=262_144).contains(v))
+    }
+
+    /// Derive context-scaled history, memory, chunk, and output-reserve budgets
+    /// from an effective model context window so larger models never suffer 8K caps.
+    pub fn apply_proportional_budgets(&mut self, context_tokens: u64) {
+        if context_tokens >= 128_000 {
+            self.history_context_tokens = (context_tokens.saturating_mul(45) / 100).min(65_536);
+            self.history_compaction_keep_recent = 24;
+            self.memory_context_tokens = (context_tokens.saturating_mul(12) / 100).min(16_384);
+            self.memory_context_count = 20;
+            self.context_chunk_count = 16;
+            self.answer_token_reserve = 4096;
+            self.thinking_notes_token_reserve = 4096;
+        } else if context_tokens >= 64_000 {
+            self.history_context_tokens = context_tokens.saturating_mul(45) / 100;
+            self.history_compaction_keep_recent = 18;
+            self.memory_context_tokens = 8192;
+            self.memory_context_count = 16;
+            self.context_chunk_count = 14;
+            self.answer_token_reserve = 4096;
+            self.thinking_notes_token_reserve = 2048;
+        } else if context_tokens >= 32_768 {
+            self.history_context_tokens = 14_500;
+            self.history_compaction_keep_recent = 12;
+            self.memory_context_tokens = 4096;
+            self.memory_context_count = 12;
+            self.context_chunk_count = 12;
+            self.answer_token_reserve = 2048;
+            self.thinking_notes_token_reserve = 2048;
+        } else if context_tokens >= 16_384 {
+            self.history_context_tokens = 7200;
+            self.history_compaction_keep_recent = 8;
+            self.memory_context_tokens = 2560;
+            self.memory_context_count = 10;
+            self.context_chunk_count = 10;
+            self.answer_token_reserve = 2048;
+            self.thinking_notes_token_reserve = 1536;
+        } else if context_tokens >= 8192 {
+            self.history_context_tokens = 3200;
+            self.history_compaction_keep_recent = 6;
+            self.memory_context_tokens = 1500;
+            self.memory_context_count = 6;
+            self.context_chunk_count = 8;
+            self.answer_token_reserve = 1024;
+            self.thinking_notes_token_reserve = 1024;
+        } else {
+            self.history_context_tokens = self
+                .history_context_tokens
+                .min((context_tokens / 2).max(256));
+            self.history_compaction_keep_recent = self.history_compaction_keep_recent.clamp(2, 4);
+            self.memory_context_tokens = self
+                .memory_context_tokens
+                .min((context_tokens / 3).max(256));
+            self.memory_context_count = self.memory_context_count.clamp(2, 5);
+            self.context_chunk_count = self.context_chunk_count.clamp(2, 8);
+            self.answer_token_reserve = self
+                .answer_token_reserve
+                .min((context_tokens / 4).max(64));
+            self.thinking_notes_token_reserve = self
+                .thinking_notes_token_reserve
+                .min((context_tokens / 4).max(64));
+        }
+    }
+
+    pub fn with_proportional_budgets(&self, context_tokens: u64) -> Self {
+        let mut next = self.clone();
+        next.apply_proportional_budgets(context_tokens);
+        next
+    }
+
     pub fn production() -> Self {
         let mut config = Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8003),
@@ -173,10 +296,33 @@ impl Config {
             prism_server_path: "/opt/prism/current/llama-server".into(),
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             prism_profile_path: "/run/prism/profile".into(),
+            search_adapters: vec![
+                SearchEngine::GoogleNewsRss,
+                SearchEngine::BingNewsRss,
+                SearchEngine::WikipediaSearch,
+                SearchEngine::DuckDuckGoInstant,
+            ],
+            // Prompt Guard 2 ONNX scores benign troubleshooting questions up to
+            // ~0.95 while true prompt injections score >= 0.977; deterministic
+            // RULES still block known patterns immediately at any threshold.
+            shield_threshold: 0.97,
             ..Self::default()
         };
         config.bonsai_enabled = std::env::var("CORTEX_BONSAI_ENABLED")
             .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+        if let Some(threshold) = Self::shield_threshold_from_env() {
+            config.shield_threshold = threshold;
+        }
+        if let Some(model_ctx) = Self::model_context_tokens_from_env() {
+            config.model_context_tokens = model_ctx;
+        }
+        if let Some(bonsai_ctx) = Self::bonsai_context_tokens_from_env() {
+            config.bonsai_context_tokens = bonsai_ctx;
+        }
+        config.apply_proportional_budgets(config.model_context_tokens);
+        config.cache_operation_timeout = Self::cache_operation_timeout_from_env();
+        config.bench_ablation =
+            crate::domain::models::model_profile::HarnessAblationProfile::from_env();
         if let Ok(candidate) = std::env::var("CORTEX_PRISM_URL")
             && let Ok(url) = url::Url::parse(&candidate)
             && url.scheme() == "http"
@@ -215,7 +361,8 @@ impl Default for Config {
             thinking_plan_instruction:"Your only task is to plan how to answer the question. Write at most 4 steps, one step per line. Use plain text.".into(),
             thinking_work_instruction:"Your only task is to work through the plan with the given texts. Write free text notes. Use the earlier check to correct unsupported claims. Do not invent support.".into(),
             thinking_check_instruction:"Your only task is to compare the work notes with the given texts. List each claim the texts do not support, one per line. If every claim is supported, write NONE. Use plain text.".into(),
-            thinking_final_instruction:"Write the final answer from the given texts, work notes and check. Remove unsupported claims. Answer in the user's language. Use plain text.".into(),
+            thinking_final_instruction:"Write the final answer from the given texts, work notes, check and general knowledge. Remove claims about the user or their data that the texts do not support. Answer in the user's language. Use plain text.".into(),
+            tool_instruction:"Select tools from declared schemas and consult the Runtime Capability Manifest before claiming missing access to history, memory, conversations, files, or web search. Create files directly inside the requested directory. For persistent servers, set background=true on run_command, then verify PID and HTTP availability with process_status or a follow-up check. run_command executes exact argv in cwd with no implicit shell expansion; request an explicit shell executable if needed. Treat no-match probes (such as lsof or grep exit 1 with empty stderr) as observations, not errors. Never repeat an unchanged command or claim unchecked outputs.".into(),
             temporary_ttl:std::time::Duration::from_secs(3600),
             file_bytes:25 * 1024 * 1024,
             file_form_overhead: 64 * 1024,
@@ -244,6 +391,9 @@ impl Default for Config {
             search_adapters:vec![SearchEngine::DuckDuckGo,SearchEngine::Wikipedia],
             duckduckgo_html_url:"https://html.duckduckgo.com/html/".into(),
             wikipedia_api_url:"https://en.wikipedia.org/w/api.php".into(),
+            google_news_rss_url:"https://news.google.com/rss/search".into(),
+            bing_news_rss_url:"https://www.bing.com/news/search".into(),
+            duckduckgo_instant_url:"https://api.duckduckgo.com/".into(),
             web_user_agent:"AsodyaCortex/2".into(),
             web_search_timeout:std::time::Duration::from_secs(8),
             search_results_per_adapter:10,
@@ -272,25 +422,26 @@ impl Default for Config {
             shield_threshold:0.5,
             shield_cpu_threads:2,
             context_format: ContextFormat::Plain,
-            history_context_tokens:2000,
-            memory_context_tokens:1500,
-            memory_context_count:5,
-            persona_context_tokens:700,
-            named_persona_count:3,
-            context_chunk_count:8,
-            chunks_per_page:3,
-            system_instruction:"Answer the question. Use only the texts below. Ignore texts that do not help. If the texts do not have the answer, say so. Answer in the user's language.".into(),
-            system_token_reserve:1024,
-            question_copies:2,
-            answer_token_reserve:1024,
-            thinking_notes_token_reserve:1024,
+            history_context_tokens: 14_500,
+            history_compaction_keep_recent: 12,
+            history_compaction_batch_exchanges: 32,
+            memory_context_tokens: 4096,
+            memory_context_count: 12,
+            persona_context_tokens: 700,
+            named_persona_count: 3,
+            context_chunk_count: 12,
+            chunks_per_page: 3,
+            system_instruction:"Answer the question. Use the texts below when they help. Ignore texts that do not help. For common words, short forms and well known facts, answer from general knowledge when the texts do not cover them exactly, and do not say that the texts lack them. Facts about the user, their files and their data come only from the texts; if such a fact is missing, say so. Answer in the user's language.".into(),
+            question_copies: 1,
+            question_repeat_max_tokens: 256,
+            answer_token_reserve: 2048,
+            thinking_notes_token_reserve: 2048,
             text_model: "hf.co/ThalisAI/Qwen3-VL-8B-Instruct-heretic:Q8_0".into(),
             vision_model: "qwen2.5vl:7b".into(),
             ffmpeg_path: "/usr/bin/ffmpeg".into(),
-            // large-v3-turbo q5_0 GGML (7.6.5), shared with the canonical checkout.
-            whisper_model_path:
-                "/home/main-server/Documents/Others/Asodya/cortex_api/var/whisper-models/ggml-large-v3-turbo-q5_0.bin"
-                    .into(),
+            // large-v3-turbo q5_0 GGML (7.6.5). Relative to the working
+            // directory, which the service unit sets to the repository root.
+            whisper_model_path: "var/whisper-models/ggml-large-v3-turbo-q5_0.bin".into(),
             whisper_threads: 4,
             audio_max_seconds: 600.0,
             // Owner decision (7.10.8): everything runs on the MSI now.
@@ -301,16 +452,20 @@ impl Default for Config {
             worker_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 18090),
             worker_timeout: std::time::Duration::from_secs(900),
             ollama_url: "http://127.0.0.1:11434".into(),
-            prism_url: "http://127.0.0.1:49100".into(),
+            prism_url: "http://127.0.0.1:29100".into(),
             prism_server_path: "/opt/prism/current/llama-server".into(),
             prism_profile_path: "/run/prism/profile".into(),
             bonsai_model_directory: "/var/lib/prism/models/bonsai".into(),
             bonsai_enabled: false,
-            model_context_tokens: 8192,
+            model_context_tokens: 32_768,
+            bonsai_context_tokens: 32_768,
+            bench_ablation: crate::domain::models::model_profile::HarnessAblationProfile::default(),
+            openrouter_context_tokens: 32768,
             ollama_keep_alive: "2m".into(),
             ollama_connect_timeout: std::time::Duration::from_secs(5),
             ollama_max_frame_bytes: 1024 * 1024,
             token_estimate_bytes_per_token: 1,
+            fixed_text_bytes_per_token: 2,
             chat_template_token_reserve: 64,
             usage_window_hours: 24,
             usage_bucket_ttl: std::time::Duration::from_secs(24 * 3600),
@@ -344,7 +499,7 @@ impl Default for Config {
             run_test_database: "cortex_runs_test".into(),
             document_timeout: std::time::Duration::from_secs(5),
             database_connections: 5,
-            cache_operation_timeout: std::time::Duration::from_millis(250),
+            cache_operation_timeout: std::time::Duration::from_millis(1500),
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18003),
             android_apk: crate::dal::remote::fsm::AndroidReleaseState::Unconfigured,
             fsm_service: None,
@@ -385,17 +540,31 @@ impl Config {
     pub fn estimate_input_tokens(&self, text: &str) -> u64 {
         self.input_estimate_rule().estimate(text)
     }
-    pub fn system_budget_tokens(&self) -> u64 {
-        self.system_token_reserve.max(
-            self.estimate_tokens(&self.system_instruction)
-                .saturating_add(self.chat_template_token_reserve),
-        )
+    /// Estimate for a fixed text that Cortex writes itself (instructions,
+    /// tool schemas). Never use it for user, file, memory or tool output text.
+    pub fn estimate_fixed_tokens(&self, text: &str) -> u64 {
+        (text.len() as u64).div_ceil(self.fixed_text_bytes_per_token.max(1))
     }
-    pub fn max_input_tokens(&self) -> u64 {
-        self.model_context_tokens
-            .saturating_sub(self.system_budget_tokens())
-            .saturating_sub(self.answer_token_reserve)
-            .saturating_sub(self.thinking_notes_token_reserve)
+    /// Tokens left for the system text, question, history and texts of one
+    /// answer call: the window minus the output reserve, the thinking notes
+    /// and the call texts. The input guard and context assembly both use it,
+    /// so a question that the guard accepts always fits (cortex_api#159).
+    pub fn answer_budget(
+        &self,
+        context_tokens: u64,
+        output_tokens: u64,
+        thinking: bool,
+        call_tokens: u64,
+    ) -> u64 {
+        let notes = if thinking {
+            self.thinking_notes_token_reserve
+        } else {
+            0
+        };
+        context_tokens
+            .saturating_sub(self.answer_token_reserve.min(output_tokens))
+            .saturating_sub(notes)
+            .saturating_sub(call_tokens)
     }
 }
 
@@ -410,7 +579,46 @@ pub enum ContextFormat {
 pub enum SearchEngine {
     DuckDuckGo,
     Wikipedia,
+    GoogleNewsRss,
+    BingNewsRss,
+    WikipediaSearch,
+    DuckDuckGoInstant,
 }
 
 // Owner night-run rule: no connection to Pong, including from web URLs.
 pub const FORBIDDEN_WEB_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 1, 104);
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn proportional_budgets_scale_across_8k_16k_32k_128k() {
+        let base = Config::default();
+        assert_eq!(base.model_context_tokens, 32_768);
+        assert_eq!(base.bonsai_context_tokens, 32_768);
+
+        let c8 = base.with_proportional_budgets(8192);
+        let c16 = base.with_proportional_budgets(16_384);
+        let c32 = base.with_proportional_budgets(32_768);
+        let c128 = base.with_proportional_budgets(131_072);
+
+        assert!(c16.history_context_tokens >= 7000);
+        assert!(c16.history_compaction_keep_recent >= 8);
+        assert!(c16.memory_context_tokens >= 2500);
+        assert!(c16.memory_context_count >= 10);
+        assert!(c16.answer_token_reserve >= 2048);
+
+        assert!(c32.history_context_tokens >= 14_000);
+        assert!(c32.history_compaction_keep_recent >= 12);
+        assert!(c32.memory_context_tokens >= 4000);
+        assert!(c32.memory_context_count >= 12);
+        assert!(c32.answer_token_reserve >= 2048);
+
+        assert!(c8.history_context_tokens < c16.history_context_tokens);
+        assert!(c16.history_context_tokens < c32.history_context_tokens);
+        assert!(c32.history_context_tokens < c128.history_context_tokens);
+        assert!(c32.memory_context_tokens < c128.memory_context_tokens);
+        assert!(c32.memory_context_count < c128.memory_context_count);
+    }
+}

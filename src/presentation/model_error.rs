@@ -12,5 +12,7 @@ pub fn number(error: DriverError) -> Option<ProcessNumber> {
         DriverError::Cancelled => None,
         DriverError::ToolTurnTimeout => Some(process_numbers::TOOL_TURN_TIMEOUT),
         DriverError::ToolIdleTimeout => Some(process_numbers::TOOL_IDLE_TIMEOUT),
+        DriverError::ToolNoProgress => Some(process_numbers::TOOL_NO_PROGRESS),
+        DriverError::Provider(error) => Some(error.process()),
     }
 }

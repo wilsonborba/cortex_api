@@ -20,6 +20,7 @@ pub struct Control {
     started_at: Instant,
     pub(crate) tool_gate: Arc<Mutex<bool>>,
     model_profile: Arc<Mutex<Option<crate::domain::models::model_profile::ModelProfile>>>,
+    provider_request: Arc<Mutex<Option<crate::domain::models::provider::ProviderRequest>>>,
     tools_protocol_v2: Arc<Mutex<bool>>,
     workspace_context: Arc<Mutex<Option<crate::domain::models::context::WorkspaceContextSnapshot>>>,
     event_sink: Arc<Mutex<Option<crate::domain::services::events::EventSink>>>,
@@ -54,6 +55,7 @@ impl Control {
             started_at: Instant::now(),
             tool_gate: Arc::new(Mutex::new(false)),
             model_profile: Arc::new(Mutex::new(None)),
+            provider_request: Arc::new(Mutex::new(None)),
             tools_protocol_v2: Arc::new(Mutex::new(false)),
             workspace_context: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
@@ -250,6 +252,21 @@ impl Control {
         *self.model_profile.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn set_provider_request(
+        &self,
+        request: Option<crate::domain::models::provider::ProviderRequest>,
+    ) {
+        *self
+            .provider_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = request;
+    }
+    pub fn provider_request(&self) -> Option<crate::domain::models::provider::ProviderRequest> {
+        self.provider_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
     pub fn set_tools_protocol_v2(&self, enabled: bool) {
         *self
             .tools_protocol_v2
@@ -301,6 +318,24 @@ impl Control {
         self.tools.mark_progress(call_id)
     }
 
+    /// Extends pending wait while an interactive approval prompt is open.
+    pub fn mark_approval_wait(&self, call_id: Uuid, duration: std::time::Duration) -> bool {
+        let cancelled = self.tool_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelled
+            || *self.cancel.borrow()
+            || !self.event_delivery_open.load(Ordering::Acquire)
+            || self
+                .accepted_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&call_id)
+        {
+            return false;
+        }
+        self.tools
+            .mark_approval_wait(call_id, tokio::time::Instant::now() + duration)
+    }
+
     /// Cancellation and a child tool result share one gate so no result can be
     /// accepted after cancellation has won the race.
     pub fn request_cancel(&self) {
@@ -320,7 +355,79 @@ impl Control {
                     .unwrap_or_else(|e| e.into_inner()) = reason;
             }
             *cancelled = true;
+            self.tools
+                .set_execution_state(crate::domain::models::events::ExecutionState::Running);
             let _ = self.cancel.send(true);
+        }
+    }
+
+    pub fn set_execution_state(&self, state: crate::domain::models::events::ExecutionState) {
+        self.tools.set_execution_state(state);
+    }
+
+    pub fn execution_state(&self) -> crate::domain::models::events::ExecutionState {
+        self.tools.execution_state()
+    }
+
+    pub fn push_steer(&self, cmd: crate::domain::models::events::SteerCommand) -> bool {
+        let abort_pending = matches!(
+            cmd.mode,
+            crate::domain::models::events::SteerMode::ReplanAbortPending
+        );
+        if !self.tools.push_steer(cmd.clone()) {
+            return false;
+        }
+        self.tools.update_ledger(|ledger| {
+            ledger.record_steer(&cmd.text, abort_pending);
+        });
+        if self.event_delivery_open.load(Ordering::Acquire)
+            && let Some(sink) = self
+                .event_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+        {
+            let text = if abort_pending {
+                "Execution steering queued with pending action abort.".to_owned()
+            } else {
+                "Execution steering queued for next step.".to_owned()
+            };
+            sink.send(crate::domain::models::events::NativeEvent::Commentary {
+                text,
+                source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                related_call_id: None,
+            });
+        }
+        true
+    }
+
+    pub fn emit_execution_state_commentary(
+        &self,
+        state: crate::domain::models::events::ExecutionState,
+    ) {
+        if self.event_delivery_open.load(Ordering::Acquire)
+            && let Some(sink) = self
+                .event_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+        {
+            let text = match state {
+                crate::domain::models::events::ExecutionState::Paused => {
+                    "Execution paused by user control."
+                }
+                crate::domain::models::events::ExecutionState::Running => {
+                    "Execution resumed by user control."
+                }
+            }
+            .to_owned();
+            sink.send(crate::domain::models::events::NativeEvent::Commentary {
+                text,
+                source: crate::domain::models::events::CommentarySource::HarnessGrounded,
+                related_call_id: None,
+            });
         }
     }
 
@@ -419,6 +526,7 @@ mod tests {
                     call_id: result.call_id,
                     name: result.name,
                     arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         assert!(control.submit_tool_if_active(result.clone()));
@@ -453,7 +561,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -495,7 +604,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         assert!(
@@ -555,7 +665,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -596,7 +707,8 @@ mod tests {
                 .set_pending(crate::domain::models::tools::PendingTool {
                     call_id,
                     name: ToolName::ViewFile,
-                    arguments: serde_json::Value::Null
+                    arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let waiter = control
@@ -678,6 +790,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::Value::Null,
+                    reason: None,
                 })
         );
         let mut waiter = control
@@ -734,6 +847,7 @@ mod tests {
                     call_id,
                     name: ToolName::RunCommand,
                     arguments: serde_json::json!({"command":"echo hi"}),
+                    reason: None,
                 })
         );
         let waiter = control
@@ -798,6 +912,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"src/lib.rs"}),
+                    reason: None,
                 })
         );
         let waiter = control
@@ -851,6 +966,7 @@ mod tests {
                     call_id,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"README.md","start_line":1,"end_line":2}),
+                    reason: None,
                 })
         );
         assert!(control.mark_tool_progress(call_id));
@@ -877,6 +993,7 @@ mod tests {
                     call_id: next_call,
                     name: ToolName::ViewFile,
                     arguments: serde_json::json!({"path":"README.md","start_line":3,"end_line":4}),
+                    reason: None,
                 })
         );
         control.request_cancel();

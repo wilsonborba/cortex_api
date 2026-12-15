@@ -12,6 +12,19 @@ fn text(label: &str, source: &str, value: &str) -> ContextText {
         text: value.into(),
     }
 }
+fn legacy_8k_config() -> Config {
+    Config {
+        model_context_tokens: 8192,
+        history_context_tokens: 2000,
+        history_compaction_keep_recent: 4,
+        memory_context_tokens: 1500,
+        memory_context_count: 5,
+        context_chunk_count: 8,
+        answer_token_reserve: 1024,
+        thinking_notes_token_reserve: 1024,
+        ..Config::default()
+    }
+}
 fn input() -> ContextInput {
     ContextInput {
         question: "What is the answer?".into(),
@@ -57,7 +70,7 @@ fn json_and_toon_encode_the_same_data() {
 }
 #[test]
 fn files_first_share_eight_chunks_and_three_per_page() {
-    let config = Config::default();
+    let config = legacy_8k_config();
     let mut data = input();
     data.files = (0..6)
         .map(|i| {
@@ -105,6 +118,55 @@ fn files_first_share_eight_chunks_and_three_per_page() {
     assert_eq!(result.texts.last().unwrap().label, "file1");
 }
 #[test]
+fn web_texts_keep_half_of_the_slots_when_earlier_files_fill_the_chat() {
+    let config = legacy_8k_config();
+    // A chat with six earlier files at high effort: one manifest, six file
+    // digests and six file chunks, all on different pages.
+    let files: Vec<_> = (0..13)
+        .map(|i| text(&format!("file{i}"), &format!("file:{i}"), "short"))
+        .collect();
+    let count = |result: &AssembledContext, prefix: &str| {
+        result
+            .texts
+            .iter()
+            .filter(|t| t.label.starts_with(prefix))
+            .count()
+    };
+
+    // Three pages read: all three reach the model, files take the rest.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..3)
+        .map(|i| text(&format!("web{i}"), &format!("https://page{i}"), "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (5, 3));
+
+    // Many pages read: web texts keep half of the eight slots.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..7)
+        .map(|i| text(&format!("web{i}"), &format!("https://page{i}"), "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (4, 4));
+
+    // Seven texts from one page count as three, so files keep five slots.
+    let mut data = input();
+    data.files = files.clone();
+    data.web = (0..7)
+        .map(|i| text(&format!("web{i}"), "https://page", "short"))
+        .collect();
+    let result = assemble(&config, data).unwrap();
+    assert_eq!((count(&result, "file"), count(&result, "web")), (5, 3));
+
+    // No web text: files keep all eight slots.
+    let mut data = input();
+    data.files = files;
+    let result = assemble(&config, data).unwrap();
+    assert_eq!(count(&result, "file"), 8);
+}
+#[test]
 fn oversized_sources_never_overflow_and_history_is_whole() {
     for format in [
         ContextFormat::Json,
@@ -114,7 +176,7 @@ fn oversized_sources_never_overflow_and_history_is_whole() {
         for thinking in [false, true] {
             let config = Config {
                 context_format: format,
-                ..Default::default()
+                ..legacy_8k_config()
             };
             let mut data = input();
             data.thinking = thinking;
@@ -146,9 +208,11 @@ fn oversized_sources_never_overflow_and_history_is_whole() {
                     + result.reserved_notes_tokens
                     <= 8192
             );
+            // Cortex's own system instruction counts at the fixed-text rate
+            // (cortex_api#159); the prompt keeps the safe rate.
             assert_eq!(
                 result.estimated_input_tokens,
-                config.estimate_tokens(&result.system)
+                cortex_api::domain::services::context::system_tokens(&config, &result.system)
                     + config.estimate_tokens(&result.prompt)
                     + config.chat_template_token_reserve
             );
@@ -183,8 +247,11 @@ fn personas_share_one_budget_and_named_precede_memories() {
 }
 #[test]
 fn maximum_accepted_question_leaves_reserves_and_drops_optional_data() {
-    let config = Config::default();
-    let question = "x".repeat((config.max_input_tokens() / config.question_copies) as usize);
+    let config = legacy_8k_config();
+    let question = "x".repeat(
+        cortex_api::domain::models::model_profile::ModelProfile::legacy_default()
+            .max_input_tokens(&config) as usize,
+    );
     let mut data = ContextInput {
         question,
         thinking: true,

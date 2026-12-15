@@ -173,7 +173,34 @@ impl ChatHistory {
                     })
                 })
         };
+        let external = record
+            .calls
+            .iter()
+            .filter(|call| call.model.starts_with("openrouter:"))
+            .collect::<Vec<_>>();
+        let reported = external
+            .iter()
+            .filter_map(|call| call.provider_cost_nanodollars)
+            .collect::<Vec<_>>();
+        let provider_cost = if external.is_empty() {
+            None
+        } else {
+            let total = if reported.is_empty() {
+                None
+            } else {
+                reported
+                    .iter()
+                    .try_fold(0u64, |sum, cost| sum.checked_add(*cost))
+            };
+            Some(OutputProviderCost {
+                usd: total
+                    .map(|nanos| format!("{}.{:09}", nanos / 1_000_000_000, nanos % 1_000_000_000)),
+                complete: total.is_some() && reported.len() == external.len(),
+            })
+        };
         Some(OutputRunMetadata {
+            stages: record.stages.clone(),
+            provider_cost,
             error_number,
             total_ms: record.total_ms,
             tokens,
@@ -193,7 +220,7 @@ impl ChatHistory {
         if chat.chat_origin != query.chat_origin {
             return Err(process_numbers::CHAT_NOT_FOUND);
         }
-        let inputs = self
+        let mut inputs = self
             .repo
             .page_inputs(&scope, session, query.before, limit)
             .await
@@ -233,6 +260,26 @@ impl ChatHistory {
                 }
             }
         }
+        // Audit restored 1014 blocked-input pairs so a blocked input never
+        // pairs with stray or partial assistant text on chat restore.
+        for item in &mut outputs {
+            let is_security_block = item
+                .run
+                .as_ref()
+                .and_then(|r| r.error_number)
+                == Some(process_numbers::SECURITY_BLOCK.number);
+            if is_security_block {
+                item.output.status = "failed".into();
+                item.output.text = process_numbers::SECURITY_BLOCK.message.into();
+                item.output.thinking_text = None;
+                if let Some(input) = inputs
+                    .iter_mut()
+                    .find(|i| i.input_id == item.output.input_id)
+                {
+                    input.text = "[Blocked by security policy]".into();
+                }
+            }
+        }
         let mut memory_node_id = None;
         // Context reads do not create resources. A remote outage must not hide SQL history.
         for memory in self
@@ -269,10 +316,14 @@ impl ChatHistory {
                 Err(_) => break,
             }
         }
+        let input_ids: Vec<_> = inputs.iter().map(|input| input.input_id).collect();
+        let input_origins = self
+            .repo
+            .page_origins(&scope, session, &input_ids)
+            .await
+            .map_err(error)?;
         let mut input_attachments = std::collections::HashMap::<Uuid, Vec<AttachmentRef>>::new();
-        if chat.chat_origin == crate::domain::models::storage::ChatOrigin::Cli && !inputs.is_empty()
-        {
-            use futures_util::{StreamExt, stream};
+        if !inputs.is_empty() {
             let ids = inputs
                 .iter()
                 .map(|input| input.input_id)
@@ -284,44 +335,45 @@ impl ChatHistory {
                 .map_err(error)?;
             let unique: std::collections::HashSet<_> =
                 files.iter().map(|f| f.file_id.clone()).collect();
-            let names = stream::iter(unique)
-                .map(|id| {
-                    let scope = &scope;
-                    async move {
-                        let graph = self
-                            .hippocampus
-                            .graph(scope, Some(&format!("resource:{id}")), Some(1), Some(0))
-                            .await
-                            .ok();
-                        let name = graph.and_then(|g| {
-                            g["node"]["label"]
-                                .as_str()
-                                .filter(|n| !n.is_empty())
-                                .map(str::to_owned)
-                        });
-                        (id, name)
-                    }
-                })
-                .buffer_unordered(4)
-                .collect::<std::collections::HashMap<_, _>>()
-                .await;
+            let metadata = self.hippocampus.attachment_refs(&scope, unique).await;
             for file in files {
-                input_attachments
-                    .entry(file.input_id)
-                    .or_default()
-                    .push(AttachmentRef {
-                        name: names.get(&file.file_id).cloned().flatten(),
-                        file_id: file.file_id,
-                    });
+                input_attachments.entry(file.input_id).or_default().push(
+                    metadata
+                        .get(&file.file_id)
+                        .cloned()
+                        .unwrap_or(AttachmentRef {
+                            file_id: file.file_id,
+                            name: None,
+                            content_type: None,
+                            size_bytes: None,
+                        }),
+                );
             }
         }
+        let (
+            effort_override,
+            memory_scope_override,
+            thinking_override,
+            needs_web_override,
+            web_mode_override,
+        ) = self
+            .repo
+            .chat_settings_overrides(&scope, session)
+            .await
+            .unwrap_or((None, None, None, None, None));
         Ok(ChatPage {
             chat: ChatWithMemory {
                 chat,
                 memory_node_id,
+                effort_override,
+                memory_scope_override,
+                thinking_override,
+                needs_web_override,
+                web_mode_override,
             },
             inputs,
             input_attachments,
+            input_origins,
             outputs,
         })
     }
@@ -358,6 +410,32 @@ impl ChatHistory {
         let (_, scope) = self.owned(user, session).await?;
         self.repo
             .patch_chat(&scope, session, &patch)
+            .await
+            .map_err(error)
+    }
+
+    pub async fn patch_settings(
+        &self,
+        user: &str,
+        session: Uuid,
+        patch: &crate::domain::models::settings::ChatSettingsOverrides,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+            Option<bool>,
+            Option<String>,
+        ),
+        ProcessNumber,
+    > {
+        let (_, scope) = self.owned(user, session).await?;
+        self.repo
+            .patch_chat_settings(&scope, session, patch)
+            .await
+            .map_err(error)?;
+        self.repo
+            .chat_settings_overrides(&scope, session)
             .await
             .map_err(error)
     }
@@ -421,6 +499,7 @@ mod run_metadata_tests {
 
     fn model_call(input_tokens: u64, output_tokens: u64) -> ModelCall {
         ModelCall {
+            provider_cost_nanodollars: None,
             images: None,
             audio: None,
             role: "answer".into(),
@@ -432,6 +511,57 @@ mod run_metadata_tests {
             started_at: Utc::now(),
             finished_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn provider_cost_is_measured_zero_unknown_or_partial_without_changing_run_documents() {
+        let id = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let scope = AppUser {
+            app_id: "cortex".into(),
+            user_id: "owner".into(),
+        };
+        let mut run = record(id, session, vec![stage("ok", None)]);
+        let mut paid = model_call(10, 4);
+        paid.model = "openrouter:fixture/model".into();
+        paid.provider_cost_nanodollars = Some(1234);
+        assert!(
+            serde_json::to_value(&paid)
+                .unwrap()
+                .get("provider_cost_nanodollars")
+                .is_none()
+        );
+        run.calls = vec![paid.clone()];
+        let cost = ChatHistory::run_metadata(&scope, &output("done", id, session), &run)
+            .unwrap()
+            .provider_cost
+            .unwrap();
+        assert_eq!(cost.usd.as_deref(), Some("0.000001234"));
+        assert!(cost.complete);
+        let mut unknown = paid.clone();
+        unknown.provider_cost_nanodollars = None;
+        run.calls.push(unknown.clone());
+        let cost = ChatHistory::run_metadata(&scope, &output("done", id, session), &run)
+            .unwrap()
+            .provider_cost
+            .unwrap();
+        assert_eq!(cost.usd.as_deref(), Some("0.000001234"));
+        assert!(!cost.complete);
+        run.calls = vec![unknown];
+        let cost = ChatHistory::run_metadata(&scope, &output("done", id, session), &run)
+            .unwrap()
+            .provider_cost
+            .unwrap();
+        assert!(cost.usd.is_none());
+        assert!(!cost.complete);
+        paid.provider_cost_nanodollars = Some(0);
+        run.calls = vec![paid];
+        let cost = ChatHistory::run_metadata(&scope, &output("done", id, session), &run)
+            .unwrap()
+            .provider_cost
+            .unwrap();
+        assert_eq!(cost.usd.as_deref(), Some("0.000000000"));
+        assert!(cost.complete);
     }
 
     #[test]

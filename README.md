@@ -62,6 +62,52 @@ The shield uses deterministic EN/PT/TH rules and the publisher ProtectAI
 is English-focused, and the publisher project is archived. No multilingual or
 jailbreak detection guarantee is made. Missing model files fail closed.
 
+## OpenRouter models
+
+The authenticated chat route accepts an explicit OpenRouter selection with
+`x-cortex-provider: openrouter`, `x-cortex-provider-model: <provider/model>` and
+`x-cortex-provider-key: <BYOK key>`. All three headers must occur exactly once.
+Temporary OpenRouter turns are rejected before generation. Credentials remain request-scoped; callers must supply them again for a later
+turn. The API accepts no caller-selected provider endpoint. Apply migration 23
+before starting this version.
+
+`GET /models?provider=openrouter` returns current advertised capabilities, usable
+Cortex limits and upstream limits. The OpenRouter context cap is 32768 tokens,
+independent of the 8192-token local allocation; the provider window and remaining
+per-agent budget can reduce it. The existing output reserve still applies. External models use the normal Cortex
+conversation and approval ledger without starting a local GPU model. Unsupported
+tool/image features are not sent. Private provider reasoning is never public
+activity; bounded provider-only continuation stays in memory for the active turn.
+
+Run metadata reports measured provider USD cost when available. Unknown and
+partially reported cost remain explicit, and the displayed sum covers the model
+calls in those output records. A provider output limit returns incomplete outcome
+1076 while preserving partial public text and measured usage/cost; unfinished
+tool arguments do not dispatch.
+
+## History compaction
+
+Permanent chats can reuse a lossy summary of older public inputs and final
+answers. Under cache/history pressure, one bounded model call processes an
+ordered prefix of whole exchanges, keeping the newest four exchanges raw.
+A checkpoint covers only its exact immutable source prefix; continuation
+requests exclude their source answer and all later content. Raw history is
+never replaced or deleted by compaction.
+
+Migration 24 declares the summary schema and relational ownership/source
+references before the private Couch payload is written. Failed writes use the
+existing cleanup reservation; deleting a chat queues its summary documents.
+Temporary chats do not create these checkpoints. Private thinking is excluded
+from compaction input and generated summary tokens are not public answer tokens.
+
+Compaction calls use the selected model, its context/output limits and remaining
+agent budget. The main answer keeps a protected reservation. At most 32 whole
+exchanges enter one call, and at most one call runs per turn; large histories can
+remain partially uncovered. An oversized source, incomplete generation or
+unavailable store leaves original records intact and produces a coverage notice.
+The client distinguishes raw, summarized and omitted turns. All measured calls
+and provider costs are included in normal run accounting.
+
 ## Optional Bonsai profiles
 
 Bonsai 2.5 T1 is disabled by default. To enable it, set the service-only
@@ -81,7 +127,7 @@ The production installer receives the verified runtime bundle and both pinned
 model files as explicit inputs before T1 is enabled. Their destinations are the
 versioned `/opt/prism/releases/` runtime (with `/opt/prism/current` as the stable
 alias), `/var/lib/prism/models/bonsai/` for model weights, and `/etc/prism/` for
-the pinned manifests. The service binds only to `127.0.0.1:49100`; no Prism API
+the pinned manifests. The service binds only to `127.0.0.1:29100`; no Prism API
 key is configured. `--prepare` and `--check` only stage and verify files; they do
 not install system users, change host paths, start the service, or load a model.
 
@@ -130,3 +176,41 @@ PostgreSQL owns the ordered event, session and command relationships, document I
 Migration 17 records the remote prompt source. Migration 18 installs the document references, schema definitions and cleanup queue. With the old writer stopped, run the explicit migrator with `cortex --prepare` to copy and read back every legacy payload while preserving its original columns. Running `migrate cortex` rechecks equality and applies migration 19. Use `test` for the isolated database pair. Existing migration files remain in the ledger for upgrades.
 
 Replay enforces session ownership and resolves only the documents referenced by the selected events. The cleanup queue retains failed-write reservations and follows event deletion on session expiry or unregister. Existing run-record validation and FSM retention are independent.
+
+### CLI prompt attachments
+
+The CLI command stream retains the ordered `file_ids` and can include `attachments` with `file_id`, `name`, `content_type` and `size_bytes`. These optional display fields come from the file's Hippocampus graph in the authenticated user's Cortex scope. The same fields are available under `input_attachments` in saved chat history. Missing metadata leaves the original association intact. File contents continue to use the authenticated `GET /files/{file_id}/content?app_id=cortex` route.
+
+### Accepted temporary output recovery and cleanup
+
+Trusted callers use the existing authenticated user identity and explicit app scope:
+
+- `GET /temporary/chats/{session_id}/outputs/{output_id}?app_id=annotations` reads an already accepted output. The envelope contains `temporary`, `app_id`, IDs, model, status, public text, timestamps and sources; it excludes the private input, thinking and file payloads. It cannot start a model.
+- `DELETE /temporary/chats/{session_id}?app_id=annotations` removes that scoped temporary context immediately and signals any live output controls. Missing, expired, foreign-owner and foreign-app records return 404. Repeated cleanup treats 404 as already absent; a late completion cannot recreate the record.
+- `DELETE /temporary/files/{file_id}?app_id=annotations` removes a separately uploaded temporary copy. Callers clean only copies they created after chat cleanup; originals and permanent files are untouched. File records have independent expiry and are not removed implicitly with a chat.
+
+These routes return `Cache-Control: no-store`. Reads, completions and deletes do not extend the original temporary TTL (3600 seconds); an accepted next input retains the existing renewal behavior. Persist accepted IDs from the `stage` SSE event with `stage=accept,status=started` before recovery. An interrupted or ambiguous start without those IDs must not be executed automatically again. Existing cancellation remains `PATCH /chats/{session_id}/outputs/{output_id}` with `{"status":"cancelled"}`; terminal conflicts require reading the existing result. Temporary processing does not enter permanent conversation history or global memory, and temporary OpenRouter calls remain explicitly unsupported before generation.
+
+## Saved public work
+
+Permanent chats use the existing history setting to retain redacted public tool
+proposals and observed executor results, including actual diff hunks and command
+output. PostgreSQL migration26 registers `public_work` v1 and stores structural
+references/approval facts; immutable content uses the existing private CouchDB
+payload store. Apply the migration before starting the new writer. Temporary
+chats keep their existing cache-only behavior.
+
+`GET /chats/{session}/outputs/{output}/work?app_id=cortex&after=0&after_actions=0&limit=32`
+is an owner/app-scoped, finite, view-only replay; follow both returned cursors.
+JSON and finite SSE share the sanitized payload and `Cache-Control: no-store`.
+Reading never dispatches tools or attaches an executor. Each serialized page is
+bounded to96KiB; long individual results show explicit UTF-8 omission boundaries.
+Known credentials, sensitive file contents and terminal control strings are
+withheld before storage and replay. Provider reasoning is excluded.
+
+Approval, claim, observed result and delivery acknowledgement are distinct facts.
+Missing duration/results are labeled unavailable. Validated same-owner/app child
+links preserve failed child status and recorded results after executor expiry;
+traversal has depth/count/cycle guards. Legacy links/results are never inferred
+from text or timestamps. Deleting permanent history cascades these references
+and uses the existing durable private-document cleanup queue.

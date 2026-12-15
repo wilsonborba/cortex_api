@@ -46,3 +46,7 @@ var/whisper-models/
 /var/deploy/
 /var/deploy.*/
 /var/deploy.lock
+/var/bench-venv/
+/var/build-target/
+/var/bench-runs/
+/.cache/

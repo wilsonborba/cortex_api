@@ -145,6 +145,7 @@ impl ModelDriver for AnswerDouble {
                 inspection: None,
                 text: "Bangkok is the capital.".into(),
                 usage: ModelCall {
+                    provider_cost_nanodollars: None,
                     images: None,
                     audio: None,
                     role: "answer".into(),
@@ -185,7 +186,7 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(gathered.pages_read, 5);
     assert!(!gathered.texts.is_empty());
-    assert!(gathered.texts.len() <= 8);
+    assert!(gathered.texts.len() <= config.context_chunk_count);
     assert!(!gathered.sources.is_empty());
     assert!(gathered.notices.is_empty());
     for source in &gathered.sources {
@@ -230,6 +231,7 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
             CallInput {
                 role: "answer".into(),
                 system: assembled.system,
+                conversation_history: vec![],
                 prompt: assembled.prompt,
                 images: vec![],
                 temperature: 0.0,
@@ -237,6 +239,8 @@ async fn fast_gather_assembly_one_answer_and_native_source_events() {
                 context_tokens: Config::default().model_context_tokens as u32,
                 prefix: None,
                 allow_tools: false,
+                allow_decisions: false,
+                tool_schema_options: Default::default(),
                 tool_history: vec![],
             },
             tx,

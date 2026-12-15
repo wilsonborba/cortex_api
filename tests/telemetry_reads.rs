@@ -253,6 +253,7 @@ fn record(user: &str, total_ms: u64, success: bool) -> RunRecord {
         }],
         calls: (0..2)
             .map(|i| ModelCall {
+                provider_cost_nanodollars: None,
                 images: None,
                 audio: None,
                 role: if i == 0 { "queries" } else { "answer" }.into(),
@@ -316,6 +317,7 @@ async fn real_couch_views_stats_scope_admin_a2a_and_stable_call_paging() {
         "strategy_id",
         "cost",
         "user_id",
+        "user_uuid_id",
     ] {
         assert!(!raw.contains(field));
     }
@@ -325,7 +327,7 @@ async fn real_couch_views_stats_scope_admin_a2a_and_stable_call_paging() {
         let rows = body["data"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r["output_id"] == id.to_string()));
-        assert!(rows.iter().all(|r| r.get("user_id").is_none()));
+        assert!(rows.iter().all(|r| r.get("user_uuid_id").is_none()));
     }
     let (status, body) = request(&router, "/telemetry/events", Some("admin"), true).await;
     assert_eq!(status, StatusCode::OK);
@@ -334,7 +336,7 @@ async fn real_couch_views_stats_scope_admin_a2a_and_stable_call_paging() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row["user_id"].as_str().unwrap())
+        .map(|row| row["user_uuid_id"].as_str().unwrap())
         .collect();
     assert_eq!(owners, ["user-a", "user-b", ""].into_iter().collect());
     assert_eq!(

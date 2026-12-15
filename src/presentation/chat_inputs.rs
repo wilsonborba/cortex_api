@@ -34,6 +34,10 @@ pub fn router(runtime: Arc<ChatRuntime>) -> Router {
         .route("/chats", post(create))
         .route("/chats/{session_id}/inputs", post(next))
         .route(
+            "/chats/{session_id}/outputs/{output_id}/work",
+            get(super::public_work::get),
+        )
+        .route(
             "/chats/{session_id}/outputs/{output_id}/events",
             get(events),
         )
@@ -151,9 +155,45 @@ fn requested_tool_protocol(
         Some("") => Ok(None),
         Some("mapped-v1") => Ok(Some("mapped-v1")),
         Some("mapped-v2") => Ok(Some("mapped-v2")),
+        // mapped-v2 plus request_decision (Cortex 1.8).
+        Some("mapped-v3") => Ok(Some("mapped-v3")),
         _ => Err(InvalidToolProtocol),
     }
 }
+fn requested_provider(
+    headers: &HeaderMap,
+) -> Result<Option<crate::domain::models::provider::ProviderRequest>, ProcessNumber> {
+    let names = [
+        "x-cortex-provider",
+        "x-cortex-provider-model",
+        "x-cortex-provider-key",
+    ];
+    if names.iter().all(|name| !headers.contains_key(*name)) {
+        return Ok(None);
+    }
+    if names
+        .iter()
+        .any(|name| headers.get_all(*name).iter().count() != 1)
+    {
+        return Err(process_numbers::INVALID_DATA);
+    }
+    let value = |name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(process_numbers::INVALID_DATA)
+    };
+    if value("x-cortex-provider")? != "openrouter" {
+        return Err(process_numbers::PROVIDER_MODEL);
+    }
+    crate::domain::models::provider::ProviderRequest::openrouter(
+        value("x-cortex-provider-model")?.to_owned(),
+        value("x-cortex-provider-key")?.to_owned(),
+    )
+    .map(Some)
+    .ok_or(process_numbers::INVALID_DATA)
+}
+
 async fn create(
     State(runtime): State<Arc<ChatRuntime>>,
     context: CallerContext,
@@ -180,10 +220,27 @@ async fn create(
             process_numbers::INVALID_DATA,
         ));
     }
+    let provider = requested_provider(&headers)
+        .map_err(|process| response::error(StatusCode::BAD_REQUEST, process))?;
+    if provider.is_some() && caller.user_id.is_none() {
+        return Err(response::error(
+            StatusCode::UNAUTHORIZED,
+            process_numbers::PROVIDER_UNAUTHORIZED,
+        ));
+    }
     let mut turn = Turn::new(caller, TurnRequest::New(body));
+    turn.provider_request = provider;
     turn.tools_enabled = tools_requested;
-    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
-    Ok(respond(&runtime, turn, stream, "Chat created", accepted_tools).await)
+    turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
+    turn.decision_tool = accepted_tools == Some("mapped-v3");
+    let external = turn.provider_request.is_some();
+    let mut response = respond(&runtime, turn, stream, "Chat created", accepted_tools).await;
+    if external {
+        response
+            .headers_mut()
+            .insert("x-cortex-provider-accepted", "openrouter".parse().unwrap());
+    }
+    Ok(response)
 }
 async fn next(
     State(runtime): State<Arc<ChatRuntime>>,
@@ -245,10 +302,27 @@ async fn next(
             process_numbers::INVALID_DATA,
         ));
     }
+    let provider = requested_provider(&headers)
+        .map_err(|process| response::error(StatusCode::BAD_REQUEST, process))?;
+    if provider.is_some() && caller.user_id.is_none() {
+        return Err(response::error(
+            StatusCode::UNAUTHORIZED,
+            process_numbers::PROVIDER_UNAUTHORIZED,
+        ));
+    }
     let mut turn = Turn::new(caller, TurnRequest::Next(session, body));
+    turn.provider_request = provider;
     turn.tools_enabled = tools_requested;
-    turn.tools_protocol_v2 = accepted_tools == Some("mapped-v2");
-    Ok(respond(&runtime, turn, stream, "Input accepted", accepted_tools).await)
+    turn.tools_protocol_v2 = matches!(accepted_tools, Some("mapped-v2" | "mapped-v3"));
+    turn.decision_tool = accepted_tools == Some("mapped-v3");
+    let external = turn.provider_request.is_some();
+    let mut response = respond(&runtime, turn, stream, "Input accepted", accepted_tools).await;
+    if external {
+        response
+            .headers_mut()
+            .insert("x-cortex-provider-accepted", "openrouter".parse().unwrap());
+    }
+    Ok(response)
 }
 
 /// x-uuid must own the chat and the output (10.4.5). Returns true for a
@@ -440,9 +514,12 @@ async fn events(
 struct OutputPatch {
     status: Option<String>,
     thinking: Option<bool>,
+    execution: Option<crate::domain::models::events::ExecutionState>,
+    steer: Option<crate::domain::models::events::SteerCommand>,
 }
 /// `{"status": "cancelled"}` stops the output (10.5). `{"thinking": false}`
-/// ends thinking and goes to the final answer (11).
+/// ends thinking and goes to the final answer (11). `execution` (`paused` |
+/// `running`) and `steer` control mid-execution tool boundaries.
 async fn control(
     State(runtime): State<Arc<ChatRuntime>>,
     UserId(user): UserId,
@@ -451,31 +528,95 @@ async fn control(
     Json(patch): Json<OutputPatch>,
 ) -> Result<Envelope<serde_json::Value>, Response> {
     let failure = |process: ProcessNumber| response::error(status(process), process);
-    let cancel = match (patch.status.as_deref(), patch.thinking) {
-        (Some("cancelled"), None) => true,
-        (None, Some(false)) => false,
+    enum Action {
+        Cancel,
+        StopThinking,
+        ExecutionOrSteer {
+            execution: Option<crate::domain::models::events::ExecutionState>,
+            steer: Option<crate::domain::models::events::SteerCommand>,
+        },
+    }
+    let action = match (
+        patch.status.as_deref(),
+        patch.thinking,
+        patch.execution,
+        patch.steer,
+    ) {
+        (Some("cancelled"), None, None, None) => Action::Cancel,
+        (None, Some(false), None, None) => Action::StopThinking,
+        (None, None, execution, steer) if execution.is_some() || steer.is_some() => {
+            Action::ExecutionOrSteer { execution, steer }
+        }
         _ => return Err(failure(process_numbers::INVALID_DATA)),
     };
-    owned_output(&runtime, &context, &user, session, output)
+    let temporary = owned_output(&runtime, &context, &user, session, output)
         .await
         .map_err(failure)?;
     let control = runtime
         .controls
         .get(output)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let data = json!({"session_id": session, "output_id": output});
-    if cancel {
-        control.request_cancel();
-        runtime
-            .agent_runs
-            .store
-            .cancel_output_actions(&user, session, output, chrono::Utc::now())
-            .await
-            .map_err(|_| failure(process_numbers::REMOTE_CLI_UNAVAILABLE))?;
-        Ok(Envelope::new("Output cancel sent", data))
-    } else {
-        let _ = control.stop_thinking.send(true);
-        Ok(Envelope::new("Thinking stop sent", data))
+    let mut data = json!({"session_id": session, "output_id": output});
+    match action {
+        Action::Cancel => {
+            control.request_cancel();
+            runtime
+                .agent_runs
+                .store
+                .cancel_output_actions(&user, session, output, chrono::Utc::now())
+                .await
+                .map_err(|_| failure(process_numbers::REMOTE_CLI_UNAVAILABLE))?;
+            Ok(Envelope::new("Output cancel sent", data))
+        }
+        Action::StopThinking => {
+            let _ = control.stop_thinking.send(true);
+            Ok(Envelope::new("Thinking stop sent", data))
+        }
+        Action::ExecutionOrSteer { execution, steer } => {
+            if let Some(cmd) = &steer {
+                if !control.push_steer(cmd.clone()) {
+                    return Err(failure(process_numbers::INVALID_DATA));
+                }
+                if !temporary
+                    && let Ok(Some(chat)) = runtime.chats.owned_chat(&user, session).await
+                {
+                    let scope = crate::domain::models::storage::AppUser {
+                        app_id: chat.app_id.clone(),
+                        user_id: user.clone(),
+                    };
+                    let mode_str = match cmd.mode {
+                        crate::domain::models::events::SteerMode::InjectNextStep => {
+                            "inject_next_step"
+                        }
+                        crate::domain::models::events::SteerMode::ReplanAbortPending => {
+                            "replan_abort_pending"
+                        }
+                    };
+                    let audit_text = format!("[steer:{mode_str}] {}", cmd.text.trim());
+                    let _ = runtime
+                        .chats
+                        .record_steer_input(&scope, session, &chat.model_id, &audit_text)
+                        .await;
+                }
+                if matches!(
+                    cmd.mode,
+                    crate::domain::models::events::SteerMode::ReplanAbortPending
+                ) {
+                    let _ = runtime
+                        .agent_runs
+                        .store
+                        .cancel_output_actions(&user, session, output, chrono::Utc::now())
+                        .await;
+                }
+                data["steer_accepted"] = json!(true);
+            }
+            if let Some(state) = execution {
+                control.set_execution_state(state);
+                control.emit_execution_state_commentary(state);
+                data["execution"] = json!(state);
+            }
+            Ok(Envelope::new("Output execution control updated", data))
+        }
     }
 }
 
@@ -537,6 +678,43 @@ async fn tool_result(
         ToolResultValue::Output(value) => {
             if value.output.len() > crate::domain::models::tools::MAX_RESULT_BYTES {
                 return Err(failure(process_numbers::INVALID_DATA));
+            }
+            if !temporary {
+                let chat = runtime
+                    .chats
+                    .owned_chat(&user, session)
+                    .await
+                    .map_err(|_| failure(process_numbers::HISTORY_FAILED))?
+                    .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_FOUND))?;
+                if let Some(store) = runtime.public_work_store() {
+                    let provider = control.provider_request();
+                    let request = crate::domain::models::tools::ToolRequest {
+                        call_id: pending.call_id,
+                        name: pending.name,
+                        arguments: pending.arguments.clone(),
+                        reason: None,
+                    };
+                    let payload = crate::domain::models::public_work::PublicWorkPayload::observed(
+                        &request,
+                        &value.output,
+                        provider.as_ref().map(|provider| provider.key()),
+                    );
+                    store
+                        .append(
+                            &crate::domain::models::storage::AppUser {
+                                app_id: chat.app_id,
+                                user_id: user.clone(),
+                            },
+                            session,
+                            output,
+                            body.call_id,
+                            "observed",
+                            body.name.as_str(),
+                            &payload,
+                        )
+                        .await
+                        .map_err(|_| failure(process_numbers::EVENT_JOURNAL_UNAVAILABLE))?;
+                }
             }
             (
                 crate::domain::models::tools::ToolResult::output(
@@ -657,46 +835,26 @@ async fn tool_progress(
         .pending()
         .filter(|pending| pending.call_id == body.call_id && pending.name == body.name)
         .ok_or_else(|| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    let action = runtime
-        .agent_runs
-        .store
-        .output_action_for_call(&user, session, output, body.call_id)
-        .await
-        .map_err(|_| failure(process_numbers::OUTPUT_NOT_RUNNING))?;
-    if action.tool_name != body.name.as_str()
-        || action.chat_session_id != session
-        || action.output_id != output
-        || action.call_id != body.call_id
-        || action.action_digest
-            != crate::domain::models::tools::action_digest(
-                body.call_id,
-                body.name,
-                &pending.arguments,
-            )
-    {
-        return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
-    }
-    let now = chrono::Utc::now();
-    let action_state = action.status(now);
-    let state = match action_state {
-        "pending" => "awaiting_approval",
-        "approved" | "claimed" => "running",
-        _ => return Err(failure(process_numbers::OUTPUT_NOT_RUNNING)),
-    };
-    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
-    if remaining_ms == 0 {
-        return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
-    }
-    if state == "awaiting_approval" {
-        let approval_ms = (action.expires_at - now)
-            .to_std()
-            .unwrap_or_default()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        remaining_ms = remaining_ms.min(approval_ms);
-        if remaining_ms == 0 {
-            return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
-        }
+    // A question to the user has no output action: it waits for an answer,
+    // and the turn deadline still applies (Cortex 1.8).
+    let (state, remaining_ms) =
+        if let Some(waiting_state) = nonexecuting_approval_state(pending.name) {
+            let remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+            if remaining_ms == 0 {
+                return Err(failure(process_numbers::TOOL_TURN_TIMEOUT));
+            }
+            (waiting_state, remaining_ms)
+        } else {
+            action_progress(&runtime, &control, &user, session, output, &body, &pending)
+                .await
+                .map_err(failure)?
+        };
+    if matches!(
+        state,
+        "awaiting_approval" | "awaiting_decision" | "awaiting_delegation"
+    ) {
+        let hold = std::time::Duration::from_millis(remaining_ms.min(600_000));
+        let _ = control.mark_approval_wait(body.call_id, hold);
     }
     if !control.mark_tool_progress(body.call_id) {
         return Err(failure(process_numbers::OUTPUT_NOT_RUNNING));
@@ -719,9 +877,101 @@ async fn tool_progress(
         .into_response())
 }
 
+/// Questions and unstarted delegation approvals have no OS action claim. Their
+/// exact pending call and owner are checked above; only the accepted turn lease
+/// is refreshed, and no child/model/tool is dispatched by this heartbeat.
+fn nonexecuting_approval_state(
+    name: crate::domain::models::tools::ToolName,
+) -> Option<&'static str> {
+    use crate::domain::models::tools::ToolName;
+    match name {
+        ToolName::RequestDecision => Some("awaiting_decision"),
+        ToolName::InvokeSubagent => Some("awaiting_delegation"),
+        _ => None,
+    }
+}
+
+/// The approval state of an action call and the time it may still wait.
+async fn action_progress(
+    runtime: &ChatRuntime,
+    control: &crate::domain::services::output_controls::Control,
+    user: &str,
+    session: Uuid,
+    output: Uuid,
+    body: &ToolProgressBody,
+    pending: &crate::domain::models::tools::PendingTool,
+) -> Result<(&'static str, u64), ProcessNumber> {
+    let action = runtime
+        .agent_runs
+        .store
+        .output_action_for_call(user, session, output, body.call_id)
+        .await
+        .map_err(|_| process_numbers::OUTPUT_NOT_RUNNING)?;
+    if action.tool_name != body.name.as_str()
+        || action.chat_session_id != session
+        || action.output_id != output
+        || action.call_id != body.call_id
+        || action.action_digest
+            != crate::domain::models::tools::action_digest(
+                body.call_id,
+                body.name,
+                &pending.arguments,
+            )
+    {
+        return Err(process_numbers::OUTPUT_NOT_RUNNING);
+    }
+    let now = chrono::Utc::now();
+    let state = match action.status(now) {
+        "pending" => "awaiting_approval",
+        "approved" | "claimed" => "running",
+        _ => return Err(process_numbers::OUTPUT_NOT_RUNNING),
+    };
+    let mut remaining_ms = control.remaining_ms(runtime.config.worker_timeout);
+    if remaining_ms == 0 {
+        return Err(process_numbers::TOOL_TURN_TIMEOUT);
+    }
+    if state == "awaiting_approval" {
+        let approval_ms = (action.expires_at - now)
+            .to_std()
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        remaining_ms = remaining_ms.min(approval_ms);
+        if remaining_ms == 0 {
+            return Err(process_numbers::OUTPUT_NOT_RUNNING);
+        }
+    }
+    Ok((state, remaining_ms))
+}
+
 #[cfg(test)]
 mod tool_protocol_tests {
     use super::*;
+
+    #[test]
+    fn provider_headers_require_one_explicit_complete_selection() {
+        let mut headers = HeaderMap::new();
+        assert!(requested_provider(&headers).unwrap().is_none());
+        headers.insert("x-cortex-provider", "openrouter".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+        headers.insert("x-cortex-provider-model", "fixture/model".parse().unwrap());
+        headers.insert(
+            "x-cortex-provider-key",
+            "synthetic-provider-key".parse().unwrap(),
+        );
+        let request = requested_provider(&headers).unwrap().unwrap();
+        assert_eq!(request.model, "fixture/model");
+        assert_eq!(request.key(), "synthetic-provider-key");
+        headers.append("x-cortex-provider-key", "another-key".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+        headers.remove("x-cortex-provider-key");
+        headers.insert(
+            "x-cortex-provider-key",
+            "synthetic-provider-key".parse().unwrap(),
+        );
+        headers.insert("x-cortex-provider", "unknown-provider".parse().unwrap());
+        assert!(requested_provider(&headers).is_err());
+    }
 
     #[test]
     fn mapped_protocol_is_explicit_and_unknown_values_are_rejected() {
@@ -740,7 +990,13 @@ mod tool_protocol_tests {
             requested_tool_protocol(&headers).unwrap(),
             Some("mapped-v2")
         );
+        // mapped-v3 adds request_decision (Cortex 1.8).
         headers.insert("x-cortex-tools", "mapped-v3".parse().unwrap());
+        assert_eq!(
+            requested_tool_protocol(&headers).unwrap(),
+            Some("mapped-v3")
+        );
+        headers.insert("x-cortex-tools", "mapped-v4".parse().unwrap());
         assert!(requested_tool_protocol(&headers).is_err());
     }
 

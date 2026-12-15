@@ -28,6 +28,8 @@ pub struct HippoUnavailable;
 struct ExchangeMemory<'a> {
     workspace_id: &'a str,
     app_id: &'a str,
+    /// The user UUID (gateway `x-uuid`), named `user_uuid_id` by Hippocampus.
+    #[serde(rename = "user_uuid_id")]
     user_id: Option<&'a str>,
     title: &'a str,
     content: String,
@@ -46,9 +48,13 @@ struct ChatResource<'a> {
 struct Search<'a> {
     workspace_id: &'a str,
     app_id: &'a str,
+    /// The user UUID (gateway `x-uuid`), named `user_uuid_id` by Hippocampus.
+    #[serde(rename = "user_uuid_id")]
     user_id: Option<&'a str>,
     text: &'a str,
     tags: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
     expand: u8,
     limit: usize,
 }
@@ -68,6 +74,17 @@ impl Hippocampus {
         topic: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RecalledMemory>, HippoUnavailable> {
+        self.search_scoped(scope, text, topic, None, limit).await
+    }
+
+    pub async fn search_scoped(
+        &self,
+        scope: &AppUser,
+        text: &str,
+        topic: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecalledMemory>, HippoUnavailable> {
         let body = Search {
             workspace_id: &self.workspace,
             app_id: &scope.app_id,
@@ -78,6 +95,7 @@ impl Hippocampus {
             },
             text,
             tags: topic.into_iter().collect(),
+            session_id: session_id.filter(|s| !s.trim().is_empty()),
             expand: 0,
             limit,
         };
@@ -202,6 +220,51 @@ impl Hippocampus {
             .map(str::to_owned)
             .ok_or(HippoUnavailable)
     }
+    /// Metadata for file references already linked to an authorized prompt.
+    /// Scope comes from the authenticated session. No file contents are read.
+    pub async fn attachment_refs(
+        &self,
+        scope: &AppUser,
+        ids: std::collections::HashSet<String>,
+    ) -> std::collections::HashMap<String, crate::domain::models::chat_history::AttachmentRef> {
+        use crate::domain::models::chat_history::AttachmentRef;
+        use futures_util::{StreamExt, stream};
+        let mut refs = stream::iter(ids)
+            .map(|id| async move {
+                let target = format!("resource:{id}");
+                let data = self
+                    .graph(scope, Some(&target), Some(1), Some(0))
+                    .await
+                    .ok()?;
+                let node = &data["node"];
+                if node["id"] != target || node["node_type"] != "file" {
+                    return None;
+                }
+                let metadata = &node["metadata"];
+                let file = AttachmentRef {
+                    file_id: id.clone(),
+                    name: node["label"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    content_type: metadata["content_type"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    size_bytes: metadata["size_bytes"].as_u64(),
+                };
+                Some((id, file))
+            })
+            .buffer_unordered(4);
+        let mut found = std::collections::HashMap::new();
+        while let Some(result) = refs.next().await {
+            if let Some((id, file)) = result {
+                found.insert(id, file);
+            }
+        }
+        found
+    }
+
     pub async fn graph(
         &self,
         scope: &AppUser,
@@ -248,7 +311,7 @@ impl Hippocampus {
                 && (n["node_type"] != "memory"
                     || (n["metadata"]["workspace_id"] == self.workspace
                         && n["metadata"]["app_id"] == scope.app_id.as_str()
-                        && n["metadata"]["user_id"].as_str() == user))
+                        && n["metadata"]["user_uuid_id"].as_str() == user))
         });
         if !in_scope || !data["edges"].is_array() || (node.is_some() && !data["node"].is_object()) {
             return Err(GraphError::Unavailable);
@@ -259,7 +322,7 @@ impl Hippocampus {
         url.query_pairs_mut()
             .append_pair("workspace_id", &self.workspace)
             .append_pair("app_id", &scope.app_id)
-            .append_pair("user_id", &scope.user_id);
+            .append_pair("user_uuid_id", &scope.user_id);
     }
     /// One call: the file, the scope and the extracted text (8.3).
     pub async fn save_file(
@@ -280,7 +343,7 @@ impl Hippocampus {
         let form = reqwest::multipart::Form::new()
             .text("workspace_id", self.workspace.clone())
             .text("app_id", scope.app_id.clone())
-            .text("user_id", scope.user_id.clone())
+            .text("user_uuid_id", scope.user_id.clone())
             .text("extracted_text", text.to_owned())
             .part("file", part);
         let url = self
@@ -438,7 +501,7 @@ impl Hippocampus {
             .json(&serde_json::json!({
                 "workspace_id": self.workspace,
                 "app_id": scope.app_id,
-                "user_id": user,
+                "user_uuid_id": user,
                 "memory_ids": ids,
             }))
             .send()
@@ -473,7 +536,7 @@ impl Hippocampus {
         if let Some(mut body) = body {
             body["workspace_id"] = self.workspace.clone().into();
             body["app_id"] = scope.app_id.clone().into();
-            body["user_id"] = scope.user_id.clone().into();
+            body["user_uuid_id"] = scope.user_id.clone().into();
             request = request.json(&body);
         }
         let response = request.send().await.map_err(|_| HippoUnavailable)?;
