@@ -1,3 +1,7 @@
+## 2.27.0
+
+- Return native Whisper phrase timestamps in voice transcriptions and through the remote file worker while preserving the existing text response.
+
 ## 2.16.0
 
 - Add an optional scalar model preference to existing account defaults (migration25), with explicit clearing and current-catalog validation. New requests with no explicit model honor it; a missing provider key or retired profile never silently selects another provider. Existing explicit selections, saved conversations and other defaults retain their behavior.
