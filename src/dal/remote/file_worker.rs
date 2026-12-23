@@ -3,7 +3,7 @@ use crate::{
         config::Config,
         process_numbers::{self, ProcessNumber},
     },
-    domain::models::extraction::TextPage,
+    domain::models::extraction::{TextPage, VoiceSegment},
 };
 use serde::Deserialize;
 /// HTTP client of the file worker binary (7.10.3). The worker answers in the
@@ -25,6 +25,8 @@ struct Data {
     pages: Vec<Page>,
     #[serde(default)]
     audio_s: f64,
+    #[serde(default)]
+    segments: Vec<VoiceSegment>,
     error_number: Option<u16>,
 }
 #[derive(Deserialize)]
@@ -34,6 +36,7 @@ struct Answer {
 pub struct WorkerText {
     pub pages: Vec<TextPage>,
     pub audio_s: f64,
+    pub segments: Vec<VoiceSegment>,
 }
 impl FileWorker {
     pub fn new(config: &Config, base: &str) -> Self {
@@ -89,6 +92,7 @@ impl FileWorker {
                 })
                 .collect(),
             audio_s: answer.data.audio_s,
+            segments: answer.data.segments,
         })
     }
 }

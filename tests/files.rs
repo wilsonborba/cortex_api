@@ -140,6 +140,32 @@ impl cortex_api::domain::services::transcription::AudioTranscriber for Speech {
             }
         })
     }
+    fn transcribe_voice<'a>(
+        &'a self,
+        caller: &'a cortex_api::domain::models::identity::Caller,
+        name: &'a str,
+        bytes: Arc<Vec<u8>>,
+        events: &'a cortex_api::domain::services::events::EventSink,
+    ) -> cortex_api::domain::models::usage::Pending<
+        'a,
+        Result<
+            cortex_api::domain::models::extraction::VoiceTranscript,
+            cortex_api::core::process_numbers::ProcessNumber,
+        >,
+    > {
+        use cortex_api::domain::models::extraction::{VoiceSegment, VoiceTranscript};
+        Box::pin(async move {
+            let text = self.transcribe(caller, name, bytes, events).await?;
+            Ok(VoiceTranscript {
+                segments: vec![VoiceSegment {
+                    start_ms: 120,
+                    end_ms: 1800,
+                    text: text.clone(),
+                }],
+                text,
+            })
+        })
+    }
     fn transcribe_selected<'a>(
         &'a self,
         _: &'a cortex_api::domain::models::identity::Caller,
@@ -257,13 +283,17 @@ async fn voice_transcription_returns_text_without_creating_a_file() {
         Some("alice"),
         &config,
         &[
-            ("app_id", None, "cortex"),
+            ("app_id", None, "annotations"),
             ("file", Some("audio/wav"), "ok audio"),
         ],
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["text"], "spoken text");
+    assert_eq!(
+        body["data"]["segments"],
+        json!([{"start_ms":120,"end_ms":1800,"text":"spoken text"}])
+    );
     assert!(double.calls.lock().unwrap().is_empty());
 }
 
