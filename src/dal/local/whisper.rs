@@ -333,6 +333,5 @@ mod cpu_smoke_tests {
             normalized.contains("country"),
             "recognizes JFK sample speech: {text}"
         );
-        println!("CPU_WHISPER_TEXT={text}");
     }
 }

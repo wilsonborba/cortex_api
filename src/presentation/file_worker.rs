@@ -106,6 +106,18 @@ async fn job(
             })
             .await
             .unwrap_or(Err(process_numbers::AUDIO_FAILED));
+            tracing::info!(
+                ok = result.is_ok(),
+                audio_s = result
+                    .as_ref()
+                    .map(|(_, seconds)| *seconds)
+                    .unwrap_or_default(),
+                segments = result
+                    .as_ref()
+                    .map(|(voice, _)| voice.segments.len())
+                    .unwrap_or_default(),
+                "File worker transcription finished"
+            );
             match result {
                 Ok((result, seconds)) => Envelope::new(
                     "Job done",
