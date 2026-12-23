@@ -7,7 +7,7 @@ use crate::{
     domain::{
         models::{
             events::{NativeEvent, StepName, StepProgress},
-            extraction::AudioRange,
+            extraction::{AudioRange, VoiceTranscript},
             identity::Caller,
             pipeline::StageName,
             usage::{Pending, QueueError, Usage},
@@ -25,6 +25,21 @@ pub trait AudioTranscriber: Send + Sync {
         bytes: Arc<Vec<u8>>,
         events: &'a EventSink,
     ) -> Pending<'a, Result<String, ProcessNumber>>;
+    fn transcribe_voice<'a>(
+        &'a self,
+        caller: &'a Caller,
+        name: &'a str,
+        bytes: Arc<Vec<u8>>,
+        events: &'a EventSink,
+    ) -> Pending<'a, Result<VoiceTranscript, ProcessNumber>> {
+        Box::pin(async move {
+            let text = self.transcribe(caller, name, bytes, events).await?;
+            Ok(VoiceTranscript {
+                text,
+                segments: Vec::new(),
+            })
+        })
+    }
     fn transcribe_selected<'a>(
         &'a self,
         caller: &'a Caller,
@@ -83,7 +98,7 @@ impl LocalTranscriber {
         samples: Vec<f32>,
         usage_seconds: f64,
         events: &'a EventSink,
-    ) -> Result<String, ProcessNumber> {
+    ) -> Result<VoiceTranscript, ProcessNumber> {
         if usage_seconds > self.config.audio_max_seconds {
             return Err(process_numbers::AUDIO_LIMIT);
         }
@@ -155,6 +170,19 @@ impl AudioTranscriber for LocalTranscriber {
         events: &'a EventSink,
     ) -> Pending<'a, Result<String, ProcessNumber>> {
         Box::pin(async move {
+            self.transcribe_voice(caller, name, bytes, events)
+                .await
+                .map(|result| result.text)
+        })
+    }
+    fn transcribe_voice<'a>(
+        &'a self,
+        caller: &'a Caller,
+        name: &'a str,
+        bytes: Arc<Vec<u8>>,
+        events: &'a EventSink,
+    ) -> Pending<'a, Result<VoiceTranscript, ProcessNumber>> {
+        Box::pin(async move {
             let config = self.config.clone();
             let samples = tokio::task::spawn_blocking(move || whisper::decode(&config, &bytes))
                 .await
@@ -189,6 +217,7 @@ impl AudioTranscriber for LocalTranscriber {
             }
             self.transcribe_samples(caller, name, samples, total, events)
                 .await
+                .map(|result| result.text)
         })
     }
 }
@@ -229,6 +258,19 @@ impl AudioTranscriber for RemoteTranscriber {
         events: &'a EventSink,
     ) -> Pending<'a, Result<String, ProcessNumber>> {
         Box::pin(async move {
+            self.transcribe_voice(caller, name, bytes, events)
+                .await
+                .map(|result| result.text)
+        })
+    }
+    fn transcribe_voice<'a>(
+        &'a self,
+        caller: &'a Caller,
+        name: &'a str,
+        bytes: Arc<Vec<u8>>,
+        events: &'a EventSink,
+    ) -> Pending<'a, Result<VoiceTranscript, ProcessNumber>> {
+        Box::pin(async move {
             events.send(step(name, 0.0, 0.0));
             let answer = self
                 .worker
@@ -252,12 +294,15 @@ impl AudioTranscriber for RemoteTranscriber {
                     chrono::Utc::now(),
                 )
                 .await;
-            Ok(answer
-                .pages
-                .into_iter()
-                .map(|p| p.text)
-                .collect::<Vec<_>>()
-                .join("\n"))
+            Ok(VoiceTranscript {
+                text: answer
+                    .pages
+                    .into_iter()
+                    .map(|p| p.text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                segments: answer.segments,
+            })
         })
     }
     fn transcribe_selected<'a>(

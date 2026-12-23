@@ -16,6 +16,18 @@ pub struct AudioRange {
     pub start_ms: u64,
     pub end_ms: u64,
 }
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct VoiceSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+pub struct VoiceTranscript {
+    pub text: String,
+    pub segments: Vec<VoiceSegment>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileSelection {
     All,
