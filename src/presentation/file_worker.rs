@@ -107,14 +107,15 @@ async fn job(
             .await
             .unwrap_or(Err(process_numbers::AUDIO_FAILED));
             match result {
-                Ok((text, seconds)) => pages(
-                    vec![TextPage {
-                        number: 1,
-                        text,
-                        ocr: false,
-                    }],
-                    seconds,
-                ),
+                Ok((result, seconds)) => Envelope::new(
+                    "Job done",
+                    json!({
+                        "pages": [{"number": 1, "text": result.text, "ocr": false}],
+                        "audio_s": seconds,
+                        "segments": result.segments,
+                    }),
+                )
+                .into_response(),
                 Err(process) => failed(process),
             }
         }

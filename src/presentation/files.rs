@@ -339,7 +339,7 @@ async fn transcribe(
         let output_task = tokio::spawn(async move { while output.recv().await.is_some() {} });
         let result = state
             .transcriber
-            .transcribe(&caller, &file.name, file.bytes, &events)
+            .transcribe_voice(&caller, &file.name, file.bytes, &events)
             .await;
         drop(events);
         let _ = event_task.await;
@@ -349,13 +349,16 @@ async fn transcribe(
     .await
     .unwrap_or(Err(process_numbers::AUDIO_FAILED));
     match result {
-        Ok(text) if text.trim().is_empty() => Err(response::error(
+        Ok(result) if result.text.trim().is_empty() => Err(response::error(
             StatusCode::UNPROCESSABLE_ENTITY,
             process_numbers::AUDIO_NO_SPEECH,
         )),
-        Ok(text) => Ok((
+        Ok(result) => Ok((
             StatusCode::OK,
-            Envelope::new("Audio transcribed", json!({"text": text})),
+            Envelope::new(
+                "Audio transcribed",
+                json!({"text": result.text, "segments": result.segments}),
+            ),
         )
             .into_response()),
         Err(process) => Err(response::error(transcription_status(process), process)),
