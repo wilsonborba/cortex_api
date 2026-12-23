@@ -1,3 +1,7 @@
+## 2.27.1
+
+- Keep native Whisper transcript content out of service logs while retaining app and worker diagnostics.
+
 ## 2.27.0
 
 - Return native Whisper phrase timestamps in voice transcriptions and through the remote file worker while preserving the existing text response.
