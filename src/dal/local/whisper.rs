@@ -2,6 +2,7 @@ use crate::core::{
     config::Config,
     process_numbers::{self, ProcessNumber},
 };
+use crate::domain::models::extraction::{VoiceSegment, VoiceTranscript};
 use std::{io::Write, process::Stdio, sync::mpsc};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -201,7 +202,7 @@ pub fn transcribe(
     config: &Config,
     samples: &[f32],
     progress: mpsc::Sender<i32>,
-) -> Result<String, ProcessNumber> {
+) -> Result<VoiceTranscript, ProcessNumber> {
     transcribe_with_device(config, samples, progress, true)
 }
 
@@ -210,7 +211,7 @@ fn transcribe_cpu_for_test(
     config: &Config,
     samples: &[f32],
     progress: mpsc::Sender<i32>,
-) -> Result<String, ProcessNumber> {
+) -> Result<VoiceTranscript, ProcessNumber> {
     transcribe_with_device(config, samples, progress, false)
 }
 
@@ -219,7 +220,7 @@ fn transcribe_with_device(
     samples: &[f32],
     progress: mpsc::Sender<i32>,
     use_gpu: bool,
-) -> Result<String, ProcessNumber> {
+) -> Result<VoiceTranscript, ProcessNumber> {
     let parameters = WhisperContextParameters {
         use_gpu,
         ..Default::default()
@@ -246,14 +247,36 @@ fn transcribe_with_device(
     state
         .full(params, samples)
         .map_err(|_| process_numbers::AUDIO_FAILED)?;
-    let mut text = String::new();
+    let mut text = Vec::new();
+    let mut segments = Vec::new();
+    let duration_ms = (samples.len() as u64 * 1000) / RATE as u64;
     for segment in state.as_iter() {
-        if let Ok(part) = segment.to_str_lossy() {
-            text.push_str(part.trim());
-            text.push(' ');
+        let Ok(part) = segment.to_str_lossy() else {
+            continue;
+        };
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        text.push(part.to_owned());
+        // Whisper timestamps are centiseconds from the decoded recording start.
+        let start_ms = (segment.start_timestamp().max(0) as u64).saturating_mul(10);
+        let end_ms = (segment.end_timestamp().max(0) as u64)
+            .saturating_mul(10)
+            .min(duration_ms);
+        if start_ms < end_ms {
+            segments.push(VoiceSegment {
+                start_ms,
+                end_ms,
+                text: part.to_owned(),
+            });
         }
     }
-    Ok(text.trim().to_owned())
+    segments.sort_by_key(|segment| segment.start_ms);
+    Ok(VoiceTranscript {
+        text: text.join(" "),
+        segments,
+    })
 }
 
 #[cfg(test)]
@@ -288,8 +311,19 @@ mod cpu_smoke_tests {
             "pinned sample remains within the smoke duration bound"
         );
         let (progress, _receiver) = mpsc::channel();
-        let text =
+        let result =
             transcribe_cpu_for_test(&config, &samples, progress).expect("CPU Whisper inference");
+        assert!(
+            !result.segments.is_empty(),
+            "native Whisper segments are present"
+        );
+        let duration_ms = (super::seconds(&samples) * 1000.0) as u64;
+        for segment in result.segments {
+            assert!(segment.start_ms < segment.end_ms);
+            assert!(segment.end_ms <= duration_ms);
+            assert!(!segment.text.is_empty());
+        }
+        let text = result.text;
         let normalized = text.to_ascii_lowercase();
         assert!(!normalized.trim().is_empty(), "real transcript is nonempty");
         assert!(
