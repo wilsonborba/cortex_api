@@ -5,6 +5,7 @@ use cortex_api::core::config::Config;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::default();
+    let _logs = cortex_api::core::logs::init(&config);
     let listener = tokio::net::TcpListener::bind(config.worker_listen).await?;
     eprintln!("File worker started on {}", config.worker_listen);
     axum::serve(

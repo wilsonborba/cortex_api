@@ -221,6 +221,9 @@ fn transcribe_with_device(
     progress: mpsc::Sender<i32>,
     use_gpu: bool,
 ) -> Result<VoiceTranscript, ProcessNumber> {
+    // Native diagnostics can include recognized text despite the print options.
+    static INSTALL_LOG_HOOK: std::sync::Once = std::sync::Once::new();
+    INSTALL_LOG_HOOK.call_once(whisper_rs::install_logging_hooks);
     let parameters = WhisperContextParameters {
         use_gpu,
         ..Default::default()
@@ -330,6 +333,5 @@ mod cpu_smoke_tests {
             normalized.contains("country"),
             "recognizes JFK sample speech: {text}"
         );
-        println!("CPU_WHISPER_TEXT={text}");
     }
 }
