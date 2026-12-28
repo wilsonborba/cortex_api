@@ -167,7 +167,11 @@ async fn stream_github_apk(
         reqwest::Method::GET
     };
     let mut req = client.request(req_method, &gh.download_url);
-    if let Some(range) = headers.get(header::RANGE) {
+    let expected_etag = format!("\"{}\"", gh.sha256);
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == expected_etag.as_bytes());
+    if if_range_matches && let Some(range) = headers.get(header::RANGE) {
         req = req.header(header::RANGE, range);
     }
     let upstream = req
@@ -178,8 +182,18 @@ async fn stream_github_apk(
         return Err(AndroidReleaseServiceError::Unavailable);
     }
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
-    let content_length = upstream
-        .content_length()
+    let header_len = upstream
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| !(method == Method::HEAD && status == StatusCode::OK && n == 0));
+    let content_length = header_len
+        .or_else(|| {
+            upstream
+                .content_length()
+                .filter(|&n| !(method == Method::HEAD && status == StatusCode::OK && n == 0))
+        })
         .or_else(|| (status == StatusCode::OK).then_some(gh.size_bytes));
     let content_range = upstream.headers().get(header::CONTENT_RANGE).cloned();
     let mut response = if method == Method::HEAD {
