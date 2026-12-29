@@ -24,6 +24,18 @@ pub struct Hippocampus {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct HippoUnavailable;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddingBatch {
+    pub model: String,
+    #[serde(default)]
+    pub model_version: String,
+    pub dimensions: usize,
+    pub embeddings: Vec<Vec<f64>>,
+}
+#[derive(Deserialize)]
+struct EmbedResponse {
+    data: EmbeddingBatch,
+}
 #[derive(Serialize)]
 struct ExchangeMemory<'a> {
     workspace_id: &'a str,
@@ -546,5 +558,37 @@ impl Hippocampus {
     }
     pub fn workspace(&self) -> &str {
         &self.workspace
+    }
+    /// Stateless semantic embeddings via Hippocampus (AS3.AI.SEMANTIC.TOPOLOGY.01).
+    pub async fn embed(
+        &self,
+        texts: &[String],
+        mode: &str,
+    ) -> Result<EmbeddingBatch, HippoUnavailable> {
+        if texts.is_empty() {
+            return Err(HippoUnavailable);
+        }
+        let url = self
+            .base
+            .join("api/v1/embed")
+            .map_err(|_| HippoUnavailable)?;
+        let response = self
+            .client
+            .post(url)
+            .json(&serde_json::json!({
+                "texts": texts,
+                "mode": mode,
+            }))
+            .send()
+            .await
+            .map_err(|_| HippoUnavailable)?;
+        if !response.status().is_success() {
+            return Err(HippoUnavailable);
+        }
+        let parsed: EmbedResponse = response.json().await.map_err(|_| HippoUnavailable)?;
+        if parsed.data.embeddings.len() != texts.len() {
+            return Err(HippoUnavailable);
+        }
+        Ok(parsed.data)
     }
 }

@@ -66,6 +66,7 @@ pub mod android_downloads;
 pub mod chat_delete;
 pub mod chat_inputs;
 pub mod chats;
+pub mod embeddings;
 pub mod file_worker;
 pub mod files;
 pub mod logs;
@@ -113,6 +114,7 @@ pub fn app_router(services: AppServices) -> Router {
         services.runtime.temporary.clone(),
         services.runtime.controls.clone(),
     );
+    let embeddings_router = embeddings::router(services.personas.hippocampus.clone());
     let routes = models::router(services.config.clone())
         .merge(android_router)
         .merge(version::router())
@@ -120,6 +122,7 @@ pub fn app_router(services: AppServices) -> Router {
             crate::domain::services::apple_releases::AppleReleaseReader::from_env(),
         ))
         .merge(temporary_router)
+        .merge(embeddings_router)
         .merge(chat_inputs::router(services.runtime))
         .merge(personas::router(services.personas))
         .merge(chat_delete::router_with_sync(
