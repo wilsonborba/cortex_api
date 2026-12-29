@@ -320,7 +320,12 @@ pub const HISTORY_COMPACTION_INCOMPLETE: ProcessNumber = ProcessNumber {
     number: 1077,
     message: "Earlier history could not be fully summarized; original messages are retained and context coverage may be incomplete",
 };
+pub const EMBEDDINGS_UNAVAILABLE: ProcessNumber = ProcessNumber {
+    number: 1078,
+    message: "Semantic embeddings are temporarily unavailable",
+};
 pub const REGISTRY: &[ProcessNumber] = &[
+    EMBEDDINGS_UNAVAILABLE,
     HISTORY_COMPACTION_INCOMPLETE,
     PROVIDER_OUTPUT_LIMIT,
     PROVIDER_UNAUTHORIZED,
