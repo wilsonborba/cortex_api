@@ -1,3 +1,25 @@
+# Changelog
+
+
+## v2.28.0 - 2026-12-29
+
+
+### Bug Fixes
+
+- Return real Content-Length on HEAD and validate If-Range
+
+
+### Chores
+
+- Synchronize development with v2.27.1
+
+- Synchronize feature line with v2.27.1
+
+
+### Features
+
+- Add POST /embeddings gateway delegating to hippocampus (#169)
+
 ## 2.27.1
 
 - Keep native Whisper transcript content out of service logs while retaining app and worker diagnostics.
@@ -69,8 +91,6 @@
 
 - Preserve verified Remote Phone/Web input provenance in owner-scoped history. Accept receipts must match the command, exact prompt and bound owned chat. PostgreSQL operational metadata survives Remote session cleanup and is deleted with the owning chat. Legacy and local origins remain unspecified (#28).
 - Explicit migration 0022 creates and backfills the operational provenance table; registered document schemas are unchanged.
-
-# Changelog
 
 
 ## 2.13.0
